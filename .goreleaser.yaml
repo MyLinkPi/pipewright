@@ -199,12 +199,7 @@ release:
     ---
     ## 安装
 
-    一行命令(Linux / macOS,自动下载本 Release 的平台二进制并安装):
-    ```sh
-    curl -fsSL https://raw.githubusercontent.com/{{ .Env.RELEASE_REPO }}/{{ .Tag }}/install.sh | sh
-    ```
-
-    直接装为 systemd 服务(开机自启 + 一键自更新;Linux,需 root):
+    直接装为 systemd 服务(开机自启 + 一键自更新;Linux,需 root;不注册 systemd 服务则去掉 `SETUP_SERVICE=1` 环境变量):
     ```sh
     curl -fsSL https://raw.githubusercontent.com/{{ .Env.RELEASE_REPO }}/{{ .Tag }}/install.sh | SETUP_SERVICE=1 sh
     ```
