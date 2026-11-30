@@ -7,9 +7,11 @@
 #   方式二(本地编译):make build && sh install.sh
 #
 # 流程:定位二进制(本地产物优先,缺失自动下载)→ 装到 /usr/local/bin → 可选装为
-# systemd 服务 + Docker 检测。
+# systemd 服务 + Docker 检测。目标路径已装同版本时跳过下载与替换(幂等重跑),仍可
+# 用 SETUP_SERVICE=1 重配服务。
 # 升级:检测到已有二进制或已装 systemd 服务时自动进入升级模式 —— 仅替换二进制并重启
 # 已有服务,零交互(不询问 Docker 安装与服务安装);SETUP_SERVICE=1 可在升级时重建服务配置。
+# 同版本重跑不替换二进制、不重启服务(除非显式 SETUP_SERVICE=1)。
 # 下载安装即「二进制部署」:会清除源码部署标记(.pipewright-source 与 env 里的
 # PIPEWRIGHT_SOURCE_DIR),Web 端自升级转为直接下载 Release(小内存机器也能一键升级)。
 # 可配环境变量:
@@ -19,7 +21,7 @@
 #   PIPEWRIGHT_RELEASE_MIRROR 镜像,两种形态:GitHub 路径兼容反代(须按 GitHub 路径布局转发)
 #                      或前缀式代理(如 https://gh-proxy.com/https://github.com,自动派生下载/解析地址);
 #                      缺省 GitHub 官方。
-#   PIPEWRIGHT_NO_DOWNLOAD=1  禁止自动下载:本地无产物时报错(旧行为)。
+#   PIPEWRIGHT_NO_DOWNLOAD=1  禁止自动下载:本地无产物且目标路径未安装同版本时报错。
 #   INSTALL_DIR     安装目录;缺省 /usr/local/bin(不可写时自动 sudo)。
 #   INSTALL_DOCKER  =1 时,Linux 下若缺 Docker 自动经官方 get.docker.com 安装(隔离构建/容器部署需要)。
 #   SETUP_SERVICE   =1 装为 systemd 服务(开机自启 + 崩溃重启 + 自更新可用;Linux,需 root);=0 强制跳过;
@@ -49,11 +51,10 @@ err() {
 }
 
 # ── 下载模式:从 Release 获取平台资产 ─────────────────────────────────
-# download_binary:下载当前平台资产并做 sha256 校验,置 BIN_PATH 指向解包产物。
+# resolve_release_tag:解析目标 tag / 资产名。下载前先调用,好与已安装版本比对;
 # 仓库/镜像语义与后端 internal/version/source.go 一致:PIPEWRIGHT_RELEASE_MIRROR 须按
 # GitHub 路径布局转发;PIPEWRIGHT_RELEASE_REPO 缺省上游仓库(fork 发版时指向自己仓库)。
-# 完整性由 Release 附带的 checksums.txt 把关(与 Web 端自升级同一防线)。
-download_binary() {
+resolve_release_tag() {
 	RELEASE_REPO="${PIPEWRIGHT_RELEASE_REPO:-MyLinkPi/pipewright}"
 	MIRROR="${PIPEWRIGHT_RELEASE_MIRROR:-}"
 	DL_BASE="https://github.com"      # 官方下载 base(github.com 形态)
@@ -85,13 +86,13 @@ download_binary() {
 			API_BASE="$MIRROR"
 		fi
 	fi
-	command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
-		err "自动下载需要 curl 或 wget(或在内存充足的机器 make build 后用 BIN_PATH=<路径> 安装)。"
 
 	# 解析目标 tag:PIPEWRIGHT_VERSION 钉版本;缺省先试 /releases/latest 的 302 重定向
 	# (免 API、无限流),失败再走 API JSON 兜底(前缀式代理的页面路径通常被拒,API 是可靠路径)。
 	TAG="${PIPEWRIGHT_VERSION:-}"
 	if [ -z "$TAG" ]; then
+		command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
+			err "解析最新版本需要 curl 或 wget(或用 PIPEWRIGHT_VERSION=v1.2.3 钉版本)。"
 		if command -v curl >/dev/null 2>&1; then
 			TAG="$(curl -fsSIL -o /dev/null -w '%{url_effective}' "${DL_BASE}/${RELEASE_REPO}/releases/latest" 2>/dev/null |
 				sed 's|.*/tag/||' | tr -d '\r')"
@@ -119,6 +120,21 @@ download_binary() {
 	fi
 	VER="${TAG#v}"
 	ASSET="pipewright_${VER}_${OS}_${ARCH}.tar.gz"
+}
+
+# installed_version:目标安装路径上的版本号(去掉 v 前缀);无可用二进制则为空。
+installed_version() {
+	[ -x "${INSTALL_DIR}/${BIN}" ] || return 0
+	"${INSTALL_DIR}/${BIN}" --version 2>/dev/null |
+		awk '$1=="'"${BIN}"'" && $2 ~ /^v?[0-9]/ { v=$2; sub(/^v/, "", v); print v; exit }'
+}
+
+# download_binary:下载当前平台资产并做 sha256 校验,置 BIN_PATH 指向解包产物。
+# 完整性由 Release 附带的 checksums.txt 把关(与 Web 端自升级同一防线)。
+download_binary() {
+	[ -n "$TAG" ] || resolve_release_tag
+	command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
+		err "自动下载需要 curl 或 wget(或在内存充足的机器 make build 后用 BIN_PATH=<路径> 安装)。"
 
 	info "下载 ${RELEASE_REPO} ${TAG}(${ASSET})"
 	DL_DIR="$(mktemp -d)"
@@ -176,50 +192,63 @@ aarch64 | arm64) ARCH="arm64" ;;
 *) err "不支持的架构:$ARCH(发布资产仅覆盖 linux/darwin × amd64/arm64)。" ;;
 esac
 
-# 获取二进制:本地产物优先;缺失时自动下载 Release(PIPEWRIGHT_NO_DOWNLOAD=1 恢复旧行为)。
-# curl|sh 管道安装即走此路径 —— 当前目录通常没有构建产物。
+# 获取二进制:本地产物优先;缺失时自动下载 Release。目标路径已装同版本时连下载都省,
+# 直接复用现有二进制(仍可继续走后面的服务配置流程)。
 DOWNLOAD=0
+LOCAL_BUILD=0
+ALREADY_CURRENT=0
 if [ ! -f "$BIN_PATH" ]; then
-	if [ "${PIPEWRIGHT_NO_DOWNLOAD:-}" = "1" ]; then
+	resolve_release_tag
+	INSTALLED_VER="$(installed_version)"
+	if [ "$INSTALLED_VER" = "$VER" ]; then
+		ALREADY_CURRENT=1
+		info "已安装 ${BIN} ${TAG},与目标版本一致 → 跳过下载与替换。"
+	elif [ "${PIPEWRIGHT_NO_DOWNLOAD:-}" = "1" ]; then
 		err "找不到 ${BIN_PATH}。请先在仓库根目录执行 make build,或用 BIN_PATH=<路径> 指定。"
+	else
+		DOWNLOAD=1
+		download_binary
 	fi
-	DOWNLOAD=1
-	download_binary
 else
 	[ -x "$BIN_PATH" ] || err "${BIN_PATH} 不可执行。请确认是 make build 产出的二进制。"
+	LOCAL_BUILD=1
 fi
 
-if [ "$DOWNLOAD" = "1" ]; then
+if [ "$ALREADY_CURRENT" = "1" ]; then
+	info "复用已安装的 ${INSTALL_DIR}/${BIN} ${TAG}。"
+elif [ "$DOWNLOAD" = "1" ]; then
 	info "安装下载的 ${BIN} ${TAG}(${BIN_PATH})"
 else
 	info "安装本地编译的 ${BIN}(${BIN_PATH})"
 fi
 
-# 安装:目录不可写则用 sudo。
-info "安装到 ${INSTALL_DIR}…"
-if [ -w "$INSTALL_DIR" ]; then
-	cp "$BIN_PATH" "${INSTALL_DIR}/${BIN}.tmp" && mv "${INSTALL_DIR}/${BIN}.tmp" "${INSTALL_DIR}/${BIN}"
-elif command -v sudo >/dev/null 2>&1; then
-	sudo cp "$BIN_PATH" "${INSTALL_DIR}/${BIN}.tmp" && sudo mv "${INSTALL_DIR}/${BIN}.tmp" "${INSTALL_DIR}/${BIN}"
-else
-	err "${INSTALL_DIR} 不可写且无 sudo。可设 INSTALL_DIR=\$HOME/.local/bin 重试。"
-fi
-chmod +x "${INSTALL_DIR}/${BIN}" 2>/dev/null || sudo chmod +x "${INSTALL_DIR}/${BIN}"
-
-# 部署形态标记:本地编译安装记录源码仓库根,平台自升级据此走 git pull + make build
-# (每次安装/升级都刷新,仓库可能被移动)。下载安装是二进制部署 —— 不写标记,且清掉
-# 旧标记与 env 残留,Web 自升级转为直接下载 Release。
-if [ "$DOWNLOAD" = "1" ]; then
-	if [ -f "${INSTALL_DIR}/.pipewright-source" ]; then
-		rm -f "${INSTALL_DIR}/.pipewright-source" 2>/dev/null ||
-			sudo rm -f "${INSTALL_DIR}/.pipewright-source" 2>/dev/null || true
-		info "已清除源码部署标记:本次起为二进制部署,Web 端自升级将直接下载 Release。"
+# 安装:目录不可写则用 sudo。同版本跳过时不碰二进制,避免无谓的替换/服务抖动。
+if [ "$ALREADY_CURRENT" != "1" ]; then
+	info "安装到 ${INSTALL_DIR}…"
+	if [ -w "$INSTALL_DIR" ]; then
+		cp "$BIN_PATH" "${INSTALL_DIR}/${BIN}.tmp" && mv "${INSTALL_DIR}/${BIN}.tmp" "${INSTALL_DIR}/${BIN}"
+	elif command -v sudo >/dev/null 2>&1; then
+		sudo cp "$BIN_PATH" "${INSTALL_DIR}/${BIN}.tmp" && sudo mv "${INSTALL_DIR}/${BIN}.tmp" "${INSTALL_DIR}/${BIN}"
+	else
+		err "${INSTALL_DIR} 不可写且无 sudo。可设 INSTALL_DIR=\$HOME/.local/bin 重试。"
 	fi
-else
+	chmod +x "${INSTALL_DIR}/${BIN}" 2>/dev/null || sudo chmod +x "${INSTALL_DIR}/${BIN}"
+fi
+
+# 同版本跳过时保持现有部署形态不变(二进制可能是源码构建,擅自改成二进制部署会让
+# Web 自升级走错渠道)。本地编译安装记录源码仓库根;下载安装是二进制部署 —— 不写标记,
+# 且清掉旧标记与 env 残留,Web 自升级转为直接下载 Release。
+if [ "$LOCAL_BUILD" = "1" ]; then
 	if [ -w "$INSTALL_DIR" ]; then
 		printf '%s\n' "$SCRIPT_DIR" >"${INSTALL_DIR}/.pipewright-source" 2>/dev/null || true
 	elif command -v sudo >/dev/null 2>&1; then
 		printf '%s\n' "$SCRIPT_DIR" | sudo tee "${INSTALL_DIR}/.pipewright-source" >/dev/null 2>&1 || true
+	fi
+elif [ "$DOWNLOAD" = "1" ]; then
+	if [ -f "${INSTALL_DIR}/.pipewright-source" ]; then
+		rm -f "${INSTALL_DIR}/.pipewright-source" 2>/dev/null ||
+			sudo rm -f "${INSTALL_DIR}/.pipewright-source" 2>/dev/null || true
+		info "已清除源码部署标记:本次起为二进制部署,Web 端自升级将直接下载 Release。"
 	fi
 fi
 
@@ -305,10 +334,15 @@ setup_service() {
 
 	# 部署形态记入 env:源码部署记仓库根路径(平台据此识别源码部署并定位仓库做自升级,
 	# 已存在则不重复写;仓库移动后改此项即可);下载安装改记发布仓库,使 Web 自升级与
-	# 安装渠道一致(源码残留的清理已在主流程做过)。
-	if [ "$DOWNLOAD" = "0" ]; then
+	# 安装渠道一致(源码残留的清理已在主流程做过)。同版本复用时按现有标记沿用原形态。
+	if [ "$LOCAL_BUILD" = "1" ]; then
 		if ! grep -q '^PIPEWRIGHT_SOURCE_DIR=' "$ENV_FILE" 2>/dev/null; then
 			echo "PIPEWRIGHT_SOURCE_DIR=${SCRIPT_DIR}" | $SUDO tee -a "$ENV_FILE" >/dev/null
+		fi
+	elif [ "$ALREADY_CURRENT" = "1" ] && [ -f "${INSTALL_DIR}/.pipewright-source" ]; then
+		SOURCE_DIR="$(cat "${INSTALL_DIR}/.pipewright-source" 2>/dev/null || true)"
+		if [ -n "$SOURCE_DIR" ] && ! grep -q '^PIPEWRIGHT_SOURCE_DIR=' "$ENV_FILE" 2>/dev/null; then
+			echo "PIPEWRIGHT_SOURCE_DIR=${SOURCE_DIR}" | $SUDO tee -a "$ENV_FILE" >/dev/null
 		fi
 	elif ! grep -q '^PIPEWRIGHT_RELEASE_REPO=' "$ENV_FILE" 2>/dev/null; then
 		echo "PIPEWRIGHT_RELEASE_REPO=${RELEASE_REPO}" | $SUDO tee -a "$ENV_FILE" >/dev/null
@@ -429,8 +463,18 @@ if [ -f /etc/systemd/system/pipewright.service ]; then
 fi
 
 if [ "$UPGRADE" = "1" ]; then
-	info "检测到已有安装 → 升级模式:仅替换二进制并重启服务(跳过 Docker 检测与安装询问)。"
-	if [ "${SETUP_SERVICE:-}" = "1" ]; then
+	if [ "$ALREADY_CURRENT" != "1" ]; then
+		info "检测到已有安装 → 升级模式:仅替换二进制并重启服务(跳过 Docker 检测与安装询问)。"
+	fi
+	if [ "$ALREADY_CURRENT" = "1" ]; then
+		# 同版本重跑:二进制没变,不必打断正在跑的服务;显式要求装服务时仍重配并重启。
+		if [ "${SETUP_SERVICE:-}" = "1" ]; then
+			maybe_setup_service
+			info "完成 ✓  已是 ${TAG},服务配置已更新(未替换二进制)。"
+		else
+			info "完成 ✓  已是 ${TAG},无需下载、替换或重启。"
+		fi
+	elif [ "${SETUP_SERVICE:-}" = "1" ]; then
 		# 显式要求:幂等重建服务配置(master key / env 文件复用)并重启。
 		maybe_setup_service
 		info "完成 ✓  升级完成,服务已重启,新版本已生效。"
