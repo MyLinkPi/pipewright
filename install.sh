@@ -22,6 +22,9 @@
 #                      或前缀式代理(如 https://gh-proxy.com/https://github.com,自动派生下载/解析地址);
 #                      缺省 GitHub 官方。
 #   PIPEWRIGHT_NO_DOWNLOAD=1  禁止自动下载:本地无产物且目标路径未安装同版本时报错。
+#   PIPEWRIGHT_DOWNLOAD_RETRIES  下载失败后的尝试次数,缺省 5(0/1 表示只试一次)。
+#                       checksums.txt 尝试用尽仍失败时,输出本地资产 sha256 供人工与
+#                       Release 页核对:交互终端确认后继续,非交互则报错退出。
 #   INSTALL_DIR     安装目录;缺省 /usr/local/bin(不可写时自动 sudo)。
 #   INSTALL_DOCKER  =1 时,Linux 下若缺 Docker 自动经官方 get.docker.com 安装(隔离构建/容器部署需要)。
 #   SETUP_SERVICE   =1 装为 systemd 服务(开机自启 + 崩溃重启 + 自更新可用;Linux,需 root);=0 强制跳过;
@@ -129,6 +132,49 @@ installed_version() {
 		awk '$1=="'"${BIN}"'" && $2 ~ /^v?[0-9]/ { v=$2; sub(/^v/, "", v); print v; exit }'
 }
 
+# sha256_file:输出单个文件的 sha256(小写十六进制);无可用工具时报错。
+sha256_file() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | cut -d' ' -f1
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | cut -d' ' -f1
+	else
+		err "需要 sha256sum 或 shasum 校验下载完整性。"
+	fi
+}
+
+# 下载尝试次数:非数字回落缺省 5;0/1 表示只尝试一次。
+DL_RETRIES="${PIPEWRIGHT_DOWNLOAD_RETRIES:-5}"
+case "$DL_RETRIES" in '' | *[!0-9]*) DL_RETRIES=5 ;; esac
+
+# fetch_file:带重试下载。$1=URL $2=输出路径 $3=1 显示进度条/0 静默。
+# 每次失败清掉半成品再重试 —— 覆盖 SSL 对端断流(curl 56 unexpected eof)这类瞬时错误;
+# 次数用尽返回 1,由调用方决定报错还是降级为人工核对。
+fetch_file() {
+	f_url="$1"
+	f_out="$2"
+	f_progress="$3"
+	f_attempt=1
+	while :; do
+		if command -v curl >/dev/null 2>&1; then
+			if [ "$f_progress" = "1" ]; then
+				curl -fSL --progress-bar -o "$f_out" "$f_url" && return 0
+			else
+				curl -fsSL -o "$f_out" "$f_url" && return 0
+			fi
+		elif [ "$f_progress" = "1" ]; then
+			wget -q --show-progress -O "$f_out" "$f_url" && return 0
+		else
+			wget -qO "$f_out" "$f_url" && return 0
+		fi
+		rm -f "$f_out"
+		[ "$f_attempt" -ge "$DL_RETRIES" ] && return 1
+		warn "下载失败(第 ${f_attempt}/${DL_RETRIES} 次),2 秒后重试:${f_url}"
+		f_attempt=$((f_attempt + 1))
+		sleep 2
+	done
+}
+
 # download_binary:下载当前平台资产并做 sha256 校验,置 BIN_PATH 指向解包产物。
 # 完整性由 Release 附带的 checksums.txt 把关(与 Web 端自升级同一防线)。
 download_binary() {
@@ -141,26 +187,36 @@ download_binary() {
 	trap 'rm -rf "$DL_DIR"' EXIT
 	base_url="${DL_BASE}/${RELEASE_REPO}/releases/download/${TAG}"
 	# 下载走进度条(curl --progress-bar / wget --show-progress,任何详细度下都显示),
-	# 版本解析等元数据请求仍静默 —— 只有大文件才值得展示进度。
-	if command -v curl >/dev/null 2>&1; then
-		curl -fSL --progress-bar -o "${DL_DIR}/${ASSET}" "${base_url}/${ASSET}" || err "下载失败:${base_url}/${ASSET}"
-		curl -fsSL -o "${DL_DIR}/checksums.txt" "${base_url}/checksums.txt" || err "下载失败:${base_url}/checksums.txt"
-	else
-		wget -q --show-progress -O "${DL_DIR}/${ASSET}" "${base_url}/${ASSET}" || err "下载失败:${base_url}/${ASSET}"
-		wget -qO "${DL_DIR}/checksums.txt" "${base_url}/checksums.txt" || err "下载失败:${base_url}/checksums.txt"
-	fi
+	# 版本解析等元数据请求仍静默 —— 只有大文件才值得展示进度;瞬时断流自动重试。
+	fetch_file "${base_url}/${ASSET}" "${DL_DIR}/${ASSET}" 1 ||
+		err "下载失败:${base_url}/${ASSET}"
 
-	# sha256 校验(checksums.txt 行格式:<sha256>  <文件名>)。
-	want="$(awk -v f="$ASSET" '$NF==f {print $1; exit}' "${DL_DIR}/checksums.txt")"
-	[ -n "$want" ] || err "checksums.txt 中没有 ${ASSET} 的条目。"
-	if command -v sha256sum >/dev/null 2>&1; then
-		got="$(sha256sum "${DL_DIR}/${ASSET}" | cut -d' ' -f1)"
-	elif command -v shasum >/dev/null 2>&1; then
-		got="$(shasum -a 256 "${DL_DIR}/${ASSET}" | cut -d' ' -f1)"
+	# checksums.txt 是自动校验的信任根;尝试用尽仍拿不到时不能静默放行无校验安装:
+	# 输出本地资产 sha256,由用户与 Release 页人工核对,交互终端确认后继续。
+	if ! fetch_file "${base_url}/checksums.txt" "${DL_DIR}/checksums.txt" 0; then
+		got="$(sha256_file "${DL_DIR}/${ASSET}")"
+		printf '\n' >&2
+		warn "checksums.txt 下载失败(已尝试 ${DL_RETRIES} 次),无法自动校验完整性。"
+		printf '  本地 %s 的 sha256:\n    %s\n' "$ASSET" "$got" >&2
+		printf '  请到 %s/%s/releases/tag/%s 核对 checksums.txt 中 %s 的取值。\n' \
+			"${DL_BASE}" "$RELEASE_REPO" "$TAG" "$ASSET" >&2
+		if [ -t 0 ]; then
+			printf '  核对一致后输入 yes 继续安装(其他输入中止):' >&2
+			read -r ans || ans=""
+			case "$ans" in
+			yes | YES | Yes) info "已人工确认 sha256,跳过自动校验。" ;;
+			*) err "未确认 sha256,已中止安装。" ;;
+			esac
+		else
+			err "非交互环境无法人工确认:请重跑、设置 PIPEWRIGHT_RELEASE_MIRROR 换下载源,或手动下载后经 BIN_PATH 安装。"
+		fi
 	else
-		err "需要 sha256sum 或 shasum 校验下载完整性。"
+		# sha256 校验(checksums.txt 行格式:<sha256>  <文件名>)。
+		want="$(awk -v f="$ASSET" '$NF==f {print $1; exit}' "${DL_DIR}/checksums.txt")"
+		[ -n "$want" ] || err "checksums.txt 中没有 ${ASSET} 的条目。"
+		got="$(sha256_file "${DL_DIR}/${ASSET}")"
+		[ "$got" = "$want" ] || err "sha256 校验失败:期望 ${want},实际 ${got}。"
 	fi
-	[ "$got" = "$want" ] || err "sha256 校验失败:期望 ${want},实际 ${got}。"
 
 	tar -xzf "${DL_DIR}/${ASSET}" -C "$DL_DIR" || err "解压 ${ASSET} 失败。"
 	BIN_PATH="${DL_DIR}/pipewright"
