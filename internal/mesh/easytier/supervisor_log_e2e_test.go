@@ -88,12 +88,12 @@ func TestSuperviseLogsCommandAndOutput(t *testing.T) {
 	}
 	for _, want := range []string{
 		"easytier: 启动",
-		"--credential ***",            // 命令行凭据旗子值打码(尾部位置参也打码)
+		"--credential cred***oken",    // 命令行凭据旗子值打码(尾部位置参也打码)
 		"--manual-routes 10.5.0.0/16", // 非敏感参数完整保留
 		"--hostname h1",
 		"--network-name net",
-		"listener ready on 11010",                       // stderr 全文进日志
-		"easytier-core(stdout): tunnel established ***", // stdout 明文密钥打码
+		"listener ready on 11010", // stderr 全文进日志
+		"easytier-core(stdout): tunnel established supe***cret", // stdout 明文密钥打码
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("日志缺少 %q,实际:\n%s", want, out)
