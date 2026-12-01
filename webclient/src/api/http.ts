@@ -46,6 +46,15 @@ export function hasToken(): boolean {
   return getToken() !== ''
 }
 
+/**
+ * 序列化请求体。FormData 必须原样交给 fetch,由浏览器生成 multipart boundary;
+ * 若走 JSON.stringify 会被压成 "{}" 并按 application/json 发出,后端收不到文件字段。
+ */
+function encodeBody(body: unknown): BodyInit | undefined {
+  if (body === undefined) return undefined
+  return body instanceof FormData ? body : JSON.stringify(body)
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -56,10 +65,9 @@ async function request<T>(
   const timer = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
     const headers: Record<string, string> = { 'X-PW-Token': getToken() }
-    let payload: string | undefined
-    if (body !== undefined) {
+    const payload = encodeBody(body)
+    if (payload !== undefined && !(payload instanceof FormData)) {
       headers['Content-Type'] = 'application/json'
-      payload = JSON.stringify(body)
     }
     const resp = await fetch(path, {
       method,

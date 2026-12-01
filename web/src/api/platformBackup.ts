@@ -92,7 +92,7 @@ export async function stageRestore(
   form.append('file', file)
   if (opts.passphrase) form.append('passphrase', opts.passphrase)
   if (opts.force) form.append('force', '1')
-  return http.post<RestoreStageResult>('/api/backup/restore', form)
+  return http.postForm<RestoreStageResult>('/api/backup/restore', form)
 }
 
 /** 从对象存储直接拉取归档恢复(服务端下载到暂存区后走同一校验/重启流程)。 */

@@ -35,6 +35,15 @@ function getCookie(name: string): string {
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
+/**
+ * 序列化请求体。FormData 必须原样交给 fetch,由浏览器生成 multipart boundary;
+ * 若走 JSON.stringify 会被压成 "{}" 并按 application/json 发出,后端收不到文件字段。
+ */
+function encodeBody(data: unknown): BodyInit | undefined {
+  if (data === undefined) return undefined
+  return data instanceof FormData ? data : JSON.stringify(data)
+}
+
 async function request<T>(
   url: string,
   options: RequestInit = {},
@@ -123,21 +132,21 @@ export const http = {
     return request<T>(url, {
       ...options,
       method: 'POST',
-      body: data !== undefined ? JSON.stringify(data) : undefined,
+      body: encodeBody(data),
     })
   },
   put<T>(url: string, data?: unknown, options?: RequestInit): Promise<T> {
     return request<T>(url, {
       ...options,
       method: 'PUT',
-      body: data !== undefined ? JSON.stringify(data) : undefined,
+      body: encodeBody(data),
     })
   },
   patch<T>(url: string, data?: unknown, options?: RequestInit): Promise<T> {
     return request<T>(url, {
       ...options,
       method: 'PATCH',
-      body: data !== undefined ? JSON.stringify(data) : undefined,
+      body: encodeBody(data),
     })
   },
   delete<T>(url: string, options?: RequestInit): Promise<T> {

@@ -60,6 +60,29 @@ describe('http client', () => {
     expect(init.body).toBe(JSON.stringify({ name: 'x' }))
   })
 
+  it('passes FormData through untouched (browser sets the multipart boundary)', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }))
+    const form = new FormData()
+    form.append('file', new Blob(['x']), 'a.pwb')
+    await http.post('/api/backup/restore', form)
+
+    const init = fetchMock.mock.calls[0][1]
+    expect(init.body).toBe(form)
+    // Content-Type 必须留给浏览器生成(含 boundary),不能写成 application/json。
+    expect((init.headers as Headers).get('Content-Type')).toBeNull()
+  })
+
+  it('postForm sends FormData as multipart', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }))
+    const form = new FormData()
+    form.append('file', new Blob(['x']), 'a.pwb')
+    await http.postForm('/api/backup/restore', form)
+
+    const init = fetchMock.mock.calls[0][1]
+    expect(init.body).toBe(form)
+    expect((init.headers as Headers).get('Content-Type')).toBeNull()
+  })
+
   it('attaches X-CSRF-Token from the pipewright_csrf cookie on write methods', async () => {
     document.cookie = 'pipewright_csrf=tok123'
     fetchMock.mockResolvedValue(jsonResponse(200, {}))

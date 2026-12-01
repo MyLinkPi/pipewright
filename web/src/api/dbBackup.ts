@@ -85,7 +85,7 @@ export async function restoreDBBackupFromCloud(
 export async function restoreDBBackupUpload(kind: DBBackupKind, id: string, file: File): Promise<DBRestoreResult> {
   const form = new FormData()
   form.append('file', file)
-  return http.post<DBRestoreResult>(`${prefix(kind)}/${encodeURIComponent(id)}/restore`, form)
+  return http.postForm<DBRestoreResult>(`${prefix(kind)}/${encodeURIComponent(id)}/restore`, form)
 }
 
 export function dbBackupDownloadUrl(bid: string): string {

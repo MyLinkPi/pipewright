@@ -82,4 +82,38 @@ describe('http', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('boom')))
     await expect(http.get('/api/status')).rejects.toMatchObject({ status: 0, message: 'boom' })
   })
+
+  it('FormData 原样透传,Content-Type 交给浏览器生成 boundary', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const form = new FormData()
+    form.append('file', new Blob(['x']), 'a.bin')
+
+    await http.post('/api/upload', form)
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.body).toBe(form)
+    expect((init.headers as Record<string, string>)['Content-Type']).toBeUndefined()
+  })
+
+  it('普通对象仍按 JSON 发送', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await http.post('/api/config', { a: 1 })
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.body).toBe(JSON.stringify({ a: 1 }))
+    expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json')
+  })
 })
