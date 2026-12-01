@@ -144,6 +144,10 @@ type Supervisor struct {
 	lastErr     string
 	startedAt   time.Time
 	restarts    int
+	// coreHint 是最近一次 easytier-core 自己输出的 TUN/DHCP 建链失败行(已打码)。
+	// 环境自检(tunhint)只能预判设备/能力,这里来自真实进程日志,能覆盖 cgroup/
+	// seccomp 等预判覆盖不到的原因;每次重新拉起子进程时清空,避免陈旧错误残留。
+	coreHint string
 
 	// argsFn 生成启动参数(恒为 cfg.args;留作测试钩子,验证 Stop 对不响应
 	// 温和信号的子进程兜底强杀)。nil 回落 cfg.args。
@@ -412,11 +416,11 @@ func (s *Supervisor) supervise(ctx context.Context) {
 		// 完整命令行与子进程输出都进平台日志;密钥/凭据由 maskArgs/sensitive 打码
 		// 后再落日志(仍不写入任何配置/状态文件,见 Config 注释)。
 		log.Printf("easytier: 启动 %s", strings.Join(maskArgs(s.cfg, cmd.Args), " "))
-		outPipe, err := logPipe(cmd, "stdout", s.cfg)
+		outPipe, err := logPipe(cmd, "stdout", s.cfg, s.noteCoreOutput)
 		if err != nil {
 			log.Printf("easytier: %v(该路输出不进日志)", err)
 		}
-		errPipe, err := logPipe(cmd, "stderr", s.cfg)
+		errPipe, err := logPipe(cmd, "stderr", s.cfg, s.noteCoreOutput)
 		if err != nil {
 			log.Printf("easytier: %v(该路输出不进日志)", err)
 		}
@@ -429,6 +433,7 @@ func (s *Supervisor) supervise(ctx context.Context) {
 		s.childExited = make(chan struct{})
 		s.cmd = cmd
 		s.startedAt = time.Now()
+		s.coreHint = ""   // 新一轮子进程:丢弃上一轮的 TUN 错误行
 		err = cmd.Start() // cmd.Process 的写入在此、在持 mu 时完成
 		// 子进程已继承管道写端(或 Start 失败、根本未创建),本端副本此时一律可关;
 		// 不关会占住写端让读不到 EOF,扫日志协程挂死。
@@ -546,6 +551,26 @@ func (s *Supervisor) PID() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastPID
+}
+
+// noteCoreOutput 采集子进程输出中的 TUN/DHCP 建链失败行(scanOutput 落日志前已打码,
+// 这里拿到的是同一份打码内容)。
+func (s *Supervisor) noteCoreOutput(line string) {
+	if !coreTunFailureLine(line) {
+		return
+	}
+	s.mu.Lock()
+	s.coreHint = tailAbbrev(line, 400)
+	s.mu.Unlock()
+}
+
+// CoreHint 返回最近一次子进程自报的 TUN/DHCP 失败行(空 = 未见;重新拉起子进程时清空)。
+// 与 TunReadinessHint 的区别:这是真实进程日志,能覆盖 cgroup/seccomp 等预判覆盖
+// 不到的原因,展示时优先采用。
+func (s *Supervisor) CoreHint() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coreHint
 }
 
 // Runtime 是托管进程的运行快照(状态页展示)。

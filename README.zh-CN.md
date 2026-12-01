@@ -172,6 +172,8 @@ cp .env.example .env       # 生成 MASTER_KEY:openssl rand -base64 32;管理员
 docker compose up -d       # 数据持久化在具名卷 pipewright-data;切 MySQL 见 .env 注释
 ```
 
+> **容器内启用集群(EasyTier)**:托管 easytier-core 需要创建 TUN,容器侧三件套缺一不可——挂载 `/dev/net/tun`、授予 `NET_ADMIN`、并以 root 运行(`docker compose` 加 `user: "0:0"`)。镜像默认是 distroless nonroot(UID 65532),内核在 execve 时会清掉非 root 进程的 permitted/effective 能力,**只加 devices + cap_add 不够**;此时 EasyTier 进程照常运行、也能看到对端通告网段,但本机虚拟 IP 恒为空(集群页会给出对应提示)。`docker run` 形态对应 `--user 0:0 --device /dev/net/tun --cap-add NET_ADMIN`;不愿以 root 运行容器时,可把 EasyTier 装在宿主(systemd)并以宿主网络 + 外部模式接入。
+
 ### ④ docker run(最快试用)
 
 ```bash

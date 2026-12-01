@@ -174,6 +174,8 @@ onUnmounted(() => {
         </div>
         <p v-if="!overview.settings.enabled" class="et-hint">{{ t('cluster.et.disabledHint') }}</p>
         <p v-else-if="overview.easytier.err" class="et-hint warn-text">{{ overview.easytier.err }}</p>
+        <!-- 环境自检:进程在跑但拿不到虚拟 IP(容器缺 TUN 设备/权限时 EasyTier 只在自己日志里报错)。 -->
+        <p v-else-if="overview.easytier.hint" class="et-hint warn-text">{{ overview.easytier.hint }}</p>
       </section>
 
       <!-- 通告网段:网段 → 主/备网关(同网段多通告者互为备份,主失联自动切换) -->

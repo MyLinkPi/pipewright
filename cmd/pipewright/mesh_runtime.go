@@ -77,12 +77,36 @@ func (rt *meshRuntime) SetAfterDiscover(f func(ctx context.Context)) { rt.afterD
 // EasyTierStatus 实现 httpapi.meshRuntimeView。
 func (rt *meshRuntime) EasyTierStatus(ctx context.Context) *easytier.Status {
 	rt.mu.Lock()
-	sp := rt.status
+	sp, external, sup := rt.status, rt.external, rt.supervisor
 	rt.mu.Unlock()
 	if sp == nil {
 		return &easytier.Status{}
 	}
-	return sp.Get(ctx)
+	st := sp.Get(ctx)
+	if st == nil {
+		return &easytier.Status{}
+	}
+	// 状态可查但本机无虚拟 IP:EasyTier 的 DHCP 地址没能写进 TUN。原因取两路:
+	//   1) 子进程自己报的 TUN/DHCP 失败行(真实日志,优先级最高,能覆盖 cgroup/
+	//      seccomp 等环境预判覆盖不到的原因);
+	//   2) 环境预判(缺 /dev/net/tun、非 root 丢了 CAP_NET_ADMIN)补上可操作的修复建议。
+	// 外部模式的核心不在本进程托管,两者都不适用。Get 返回共享缓存指针,补提示时
+	// 浅拷贝另返回,避免并发读写竞态。
+	if sup != nil && !external && st.SelfIP == "" && st.Err == "" {
+		hint := easytier.TunReadinessHint()
+		if core := sup.CoreHint(); core != "" {
+			if hint != "" {
+				hint += "; "
+			}
+			hint += "easytier-core:" + core
+		}
+		if hint != "" {
+			cp := *st
+			cp.Hint = hint
+			return &cp
+		}
+	}
+	return st
 }
 
 // statusSnapshot 取当前路由表通告清单(白名单发现远端网关用;不可用时返回 nil)。
@@ -424,6 +448,11 @@ func (rt *meshRuntime) reconcile(ctx context.Context) {
 	}
 	log.Printf("[mesh] EasyTier 托管进程已启动(网络 %s,虚拟 IP %s,peers %d,子网代理 %d,secureMode %s)",
 		st.NetworkName, orDash(st.VirtualIP), len(st.Peers), len(proxies), secure)
+	// 启动成功 ≠ 能建 TUN:EasyTier 会照常连对端、照常跑,但 DHCP 地址写不进 TUN 时
+	// 虚拟 IP 恒为空且只有它自己的日志有线索。这里提前把环境原因打到平台日志。
+	if hint := easytier.TunReadinessHint(); hint != "" {
+		log.Printf("[mesh] 本机无法创建 TUN,将拿不到虚拟 IP:%s", hint)
+	}
 }
 
 func orDash(s string) string {

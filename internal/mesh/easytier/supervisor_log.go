@@ -94,13 +94,14 @@ func (p stdioPipe) closeWrite() {
 }
 
 // logPipe 为 cmd 的一路输出(stdout/stderr)建立打码日志管道并挂到 cmd 上;失败时
-// 返回错误且该路输出保持丢弃(行为等同改造前)。
-func logPipe(cmd *exec.Cmd, desc string, cfg Config) (stdioPipe, error) {
+// 返回错误且该路输出保持丢弃(行为等同改造前)。sink 非 nil 时逐行收到**已打码**
+// 的内容(监督器据此提取 TUN/DHCP 失败行;日志落盘与状态展示共用同一份打码结果)。
+func logPipe(cmd *exec.Cmd, desc string, cfg Config, sink func(string)) (stdioPipe, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return stdioPipe{}, fmt.Errorf("easytier: 创建 %s 日志管道:%w", desc, err)
 	}
-	go scanOutput(pr, desc, cfg.sensitive())
+	go scanOutput(pr, desc, cfg.sensitive(), sink)
 	if desc == "stderr" {
 		cmd.Stderr = pw
 	} else {
@@ -112,13 +113,35 @@ func logPipe(cmd *exec.Cmd, desc string, cfg Config) (stdioPipe, error) {
 // scanOutput 扫读管道并逐行打码落日志(不截断,保留完整输出;行尾换行由 log
 // 自带)。写端的全部副本(子进程继承的那份由 OS 随其退出关闭)关闭后读到 EOF
 // 退出;自己持的读端在退出时关闭。超 64KB 默认上限的长行经 Buffer 放宽到 1MB。
-func scanOutput(pr *os.File, desc string, secrets []string) {
+func scanOutput(pr *os.File, desc string, secrets []string, sink func(string)) {
 	defer pr.Close()
 	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		if line := strings.TrimSpace(sc.Text()); line != "" {
-			log.Printf("easytier-core(%s): %s", desc, maskValue(line, secrets))
+			masked := maskValue(line, secrets)
+			log.Printf("easytier-core(%s): %s", desc, masked)
+			if sink != nil {
+				sink(masked)
+			}
 		}
 	}
+}
+
+// coreTunFailureLine 判定一行子进程输出是否为 TUN/DHCP 建链失败。只收 EasyTier
+// 实际会打的三类错误行(小写匹配),避免把 "tun device created" 之类信息行误报成故障。
+func coreTunFailureLine(line string) bool {
+	l := strings.ToLower(line)
+	return strings.Contains(l, "dhcp apply failed") ||
+		strings.Contains(l, "failed to create native interface") ||
+		strings.Contains(l, "failed to create tun")
+}
+
+// tailAbbrev 保留尾部 n 个字符(错误详情通常写在行尾),超长时加省略前缀。
+func tailAbbrev(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return "…" + string(r[len(r)-n:])
 }

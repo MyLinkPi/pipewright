@@ -178,6 +178,8 @@ cp .env.example .env       # generate MASTER_KEY with: openssl rand -base64 32; 
 docker compose up -d       # data persists in the named volume pipewright-data; see .env comments to switch to MySQL
 ```
 
+> **Enabling the cluster (EasyTier) inside Docker**: the managed `easytier-core` must create a TUN device, so all three are required — mount `/dev/net/tun`, grant `NET_ADMIN`, and run as root (`user: "0:0"` in compose). The image defaults to distroless **nonroot** (UID 65532); the kernel clears permitted/effective capabilities for a non-root process on `execve`, so **`devices` + `cap_add` alone are not enough** — EasyTier keeps running and peer-advertised routes stay visible, but the node never gets a virtual IP (the cluster page shows a matching hint). For `docker run` use `--user 0:0 --device /dev/net/tun --cap-add NET_ADMIN`. If you don't want a root container, run EasyTier on the host (systemd) and attach the container over host networking in external mode.
+
 ### ④ docker run (fastest trial)
 
 ```bash

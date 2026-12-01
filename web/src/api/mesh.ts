@@ -107,6 +107,8 @@ export interface EasyTierStatus {
   version: string
   proxyCidrs: string[]
   proxyRoutes: ProxyRoute[]
+  /** 宿主环境诊断提示(如容器缺 TUN 权限导致拿不到虚拟 IP;空 = 无)。 */
+  hint?: string
 }
 
 export interface MeshSupervisorRuntime {

@@ -81,6 +81,10 @@ type Status struct {
 	// ProxyRoutes 是 网段→网关节点 映射(客户端展示「路由到哪去」;无通告时为空数组)。
 	// 同网段多通告者(互为备份)时 Vias 收录全部网关,ViaIP/ViaName 为主网关。
 	ProxyRoutes []ProxyRoute `json:"proxyRoutes"`
+	// Hint 是宿主环境诊断提示(典型:容器缺 /dev/net/tun 或非 root 丢了 CAP_NET_ADMIN,
+	// 导致 DHCP 地址写不进 TUN、本机虚拟 IP 恒为空;空 = 无提示)。不来自 easytier-cli
+	// 输出,由装配层在「状态可查但 SelfIP 为空」时补齐。
+	Hint string `json:"hint,omitempty"`
 }
 
 // statusTTL 是快照缓存窗口;窗口内直接回缓存,过期后台单飞刷新(stale-while-revalidate)。

@@ -56,7 +56,11 @@ func TestScanOutputMasksSecrets(t *testing.T) {
 		t.Fatalf("pipe: %v", err)
 	}
 	done := make(chan struct{})
-	go func() { scanOutput(pr, "stderr", secrets); close(done) }()
+	var sunk []string
+	go func() {
+		scanOutput(pr, "stderr", secrets, func(line string) { sunk = append(sunk, line) })
+		close(done)
+	}()
 
 	_, _ = pw.WriteString("tunnel: established to peer super-secret\n")
 	_, _ = pw.WriteString("credential cred-token rejected\n")
@@ -71,6 +75,10 @@ func TestScanOutputMasksSecrets(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("缺少打码行 %q,got:%s", want, out)
 		}
+	}
+	// sink 与日志共用同一份打码结果(状态展示不得比日志更泄露)。
+	if len(sunk) != 2 || strings.Contains(strings.Join(sunk, "\n"), "super-secret") || strings.Contains(strings.Join(sunk, "\n"), "cred-token") {
+		t.Fatalf("sink 行数/打码不符:%v", sunk)
 	}
 }
 
