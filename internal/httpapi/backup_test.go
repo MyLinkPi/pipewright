@@ -57,6 +57,9 @@ func TestBackupRestoreMultipartUploadReachesArchiveValidation(t *testing.T) {
 	if err := mw.WriteField("passphrase", "pw"); err != nil {
 		t.Fatalf("write passphrase: %v", err)
 	}
+	if err := mw.WriteField("adminPasswordPolicy", "keep"); err != nil {
+		t.Fatalf("write admin policy: %v", err)
+	}
 	if err := mw.Close(); err != nil {
 		t.Fatalf("close multipart: %v", err)
 	}
@@ -118,5 +121,27 @@ func TestBackupRestoreJSONRequiresSource(t *testing.T) {
 	}
 	if got := decodeErrCode(t, rec); got != "backup_restore_source" {
 		t.Fatalf("error code = %q, want backup_restore_source", got)
+	}
+}
+
+// 恢复必须显式二选一:带来源但缺管理员密码策略 → 400,且不进入下载/暂存。
+func TestBackupRestoreRequiresAdminPasswordPolicy(t *testing.T) {
+	h, dataDir := newBackupRestoreTestHandler(t)
+
+	body := `{"providerId":"prov-1","objectKey":"platform-backups/a.pwb"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/backup/restore", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := decodeErrCode(t, rec); got != "backup_restore_admin_policy" {
+		t.Fatalf("error code = %q, want backup_restore_admin_policy", got)
+	}
+	staged := backup.StagingDir(dataDir)
+	if entries, rerr := os.ReadDir(staged); rerr == nil && len(entries) != 0 {
+		t.Fatalf("缺少策略时不应落暂存文件,残留 %v", entries)
 	}
 }

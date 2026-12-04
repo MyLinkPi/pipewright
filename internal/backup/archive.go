@@ -11,6 +11,9 @@
 // 恢复入口有二,共用同一恢复核心(ApplyRestore):
 //   - CLI:pipewright restore <archive>(停服离线,main 在打开存储前分派);
 //   - UI 在线:上传→校验→暂存+pending 标记→空闲后自重启,启动期应用(restore.go)。
+//
+// 两个入口都必须显式选择管理员密码处理方式(restore=采用归档中的 / keep=保留当前实例的),
+// 没有默认值;选择后仍需二次确认。
 package backup
 
 import (

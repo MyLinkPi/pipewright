@@ -55,6 +55,19 @@ export interface RestorePendingState {
   createdAt?: string
 }
 
+/**
+ * 管理员密码处理方式(恢复时必选,无默认值):
+ *  - restore:采用归档中的管理员账号与口令;
+ *  - keep:保留当前实例的管理员账号与口令。
+ */
+export type RestoreAdminPasswordPolicy = 'restore' | 'keep'
+
+export interface RestoreStageOptions {
+  passphrase?: string
+  force?: boolean
+  adminPasswordPolicy: RestoreAdminPasswordPolicy
+}
+
 export async function getBackupConfig(): Promise<BackupConfigState> {
   return http.get<BackupConfigState>('/api/backup/config')
 }
@@ -86,10 +99,11 @@ export async function uploadBackupToObjectStore(id: string, providerId: string):
 
 export async function stageRestore(
   file: File,
-  opts: { passphrase?: string; force?: boolean },
+  opts: RestoreStageOptions,
 ): Promise<RestoreStageResult> {
   const form = new FormData()
   form.append('file', file)
+  form.append('adminPasswordPolicy', opts.adminPasswordPolicy)
   if (opts.passphrase) form.append('passphrase', opts.passphrase)
   if (opts.force) form.append('force', '1')
   return http.postForm<RestoreStageResult>('/api/backup/restore', form)
@@ -99,11 +113,12 @@ export async function stageRestore(
 export async function stageRestoreFromCloud(
   providerId: string,
   objectKey: string,
-  opts: { passphrase?: string; force?: boolean } = {},
+  opts: RestoreStageOptions,
 ): Promise<RestoreStageResult> {
   return http.post<RestoreStageResult>('/api/backup/restore', {
     providerId,
     objectKey,
+    adminPasswordPolicy: opts.adminPasswordPolicy,
     passphrase: opts.passphrase || undefined,
     force: opts.force || undefined,
   })

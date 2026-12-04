@@ -130,9 +130,10 @@ func TestBackupRoundtripAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep, err := ApplyRestore(filepath.Join(restoreDir, filepath.Base(archive)), RestoreOptions{
-		Driver:  "sqlite",
-		DataDir: restoreDir,
-		DBPath:  filepath.Join(restoreDir, "pipewright.db"),
+		Driver:              "sqlite",
+		DataDir:             restoreDir,
+		DBPath:              filepath.Join(restoreDir, "pipewright.db"),
+		AdminPasswordPolicy: AdminPasswordRestore,
 	})
 	if err != nil {
 		t.Fatalf("apply restore: %v", err)
@@ -236,12 +237,15 @@ func TestPendingRestoreMarker(t *testing.T) {
 	if err != nil || p != nil {
 		t.Fatalf("no marker expected: %v %v", p, err)
 	}
-	if err := WritePendingRestore(dir, "restore-staging/x.pwb", ""); err != nil {
+	if err := WritePendingRestore(dir, "restore-staging/x.pwb", "", AdminPasswordKeep); err != nil {
 		t.Fatalf("write marker: %v", err)
 	}
 	p, err = ReadPendingRestore(dir)
 	if err != nil || p == nil || p.Archive != "restore-staging/x.pwb" {
 		t.Fatalf("marker readback failed: %v %v", p, err)
+	}
+	if p.AdminPasswordPolicy != string(AdminPasswordKeep) {
+		t.Fatalf("admin policy not persisted: %q", p.AdminPasswordPolicy)
 	}
 	if pass, err := p.ResolvePassphrase(); err != nil || pass != "" {
 		t.Fatalf("empty passphrase should resolve empty: %q %v", pass, err)
@@ -252,6 +256,219 @@ func TestPendingRestoreMarker(t *testing.T) {
 	if p, _ := ReadPendingRestore(dir); p != nil {
 		t.Fatal("marker should be gone")
 	}
+
+	// 没有策略就不允许写标记(恢复接口没有默认项)。
+	if err := WritePendingRestore(dir, "restore-staging/y.pwb", "", ""); err == nil {
+		t.Fatal("empty admin policy should be rejected")
+	}
+	// 旧版本标记缺字段:ApplyPendingRestore 必须拒绝并清理,不能替用户默认。
+	oldMarker := `{"archive":"restore-staging/x.pwb","createdAt":"2026-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, pendingMarkerName), []byte(oldMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPendingRestore(RestoreOptions{DataDir: dir, Driver: "sqlite"}); err == nil {
+		t.Fatal("pending marker without admin policy should be rejected")
+	}
+	if p, _ := ReadPendingRestore(dir); p != nil {
+		t.Fatal("invalid marker should be cleared after rejection")
+	}
+}
+
+// TestRestoreAdminPasswordPolicy 验证两种策略:keep 保留当前管理员行,
+// restore 采用归档中的管理员行。
+func TestRestoreAdminPasswordPolicy(t *testing.T) {
+	srcDir := t.TempDir()
+	srcSt, err := store.Open(filepath.Join(srcDir, "pipewright.db"))
+	if err != nil {
+		t.Fatalf("open source store: %v", err)
+	}
+	defer func() { _ = srcSt.Close() }()
+	setAdminRow(t, srcSt, "archived-admin", "hash-archived")
+	setAdminTOTP(t, srcSt, "enc-archived")
+	setAdminMFAAux(t, srcSt)
+
+	svc := newTestService(t, srcDir, srcSt)
+	rec0, err := svc.CreateBackup(context.Background(), CreateInput{Kind: "manual"})
+	if err != nil {
+		t.Fatalf("create backup: %v", err)
+	}
+	rec := waitForBackup(t, svc, rec0.ID)
+	archive := svc.ArchivePath(&rec)
+
+	t.Run("keep preserves current admin", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(filepath.Join(dir, "pipewright.db"))
+		if err != nil {
+			t.Fatalf("open target store: %v", err)
+		}
+		setAdminRow(t, st, "current-admin", "hash-current")
+		setAdminTOTP(t, st, "enc-current")
+		_ = st.Close() // ApplyRestore 要替换库文件,连接必须关闭
+
+		rep, err := ApplyRestore(archive, RestoreOptions{
+			Driver: "sqlite", DataDir: dir, DBPath: filepath.Join(dir, "pipewright.db"),
+			AdminPasswordPolicy: AdminPasswordKeep,
+		})
+		if err != nil {
+			t.Fatalf("apply restore: %v", err)
+		}
+		if rep.AdminPasswordAction != "kept" {
+			t.Fatalf("admin action = %q, want kept", rep.AdminPasswordAction)
+		}
+		got := readAdminRow(t, dir)
+		if got.Username != "current-admin" || got.PasswordHash != "hash-current" {
+			t.Fatalf("current admin not preserved: %+v", got)
+		}
+		// 旧备份/当前库的管理员 MFA 都不能留下,否则会与新口令组合锁死登录。
+		if counts := adminMFAOwnerCounts(t, dir); counts["totp_credentials"] != 0 ||
+			counts["totp_backup_codes"] != 0 || counts["webauthn_credentials"] != 0 {
+			t.Fatalf("admin MFA rows should all be cleared on keep, got %v", counts)
+		}
+	})
+
+	t.Run("restore adopts archived admin", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(filepath.Join(dir, "pipewright.db"))
+		if err != nil {
+			t.Fatalf("open target store: %v", err)
+		}
+		setAdminRow(t, st, "current-admin", "hash-current")
+		_ = st.Close()
+
+		rep, err := ApplyRestore(archive, RestoreOptions{
+			Driver: "sqlite", DataDir: dir, DBPath: filepath.Join(dir, "pipewright.db"),
+			AdminPasswordPolicy: AdminPasswordRestore,
+		})
+		if err != nil {
+			t.Fatalf("apply restore: %v", err)
+		}
+		if rep.AdminPasswordAction != "restored" {
+			t.Fatalf("admin action = %q, want restored", rep.AdminPasswordAction)
+		}
+		got := readAdminRow(t, dir)
+		if got.Username != "archived-admin" || got.PasswordHash != "hash-archived" {
+			t.Fatalf("archived admin not restored: %+v", got)
+		}
+	})
+
+	t.Run("keep with no current admin clears archived admin", func(t *testing.T) {
+		dir := t.TempDir()
+		rep, err := ApplyRestore(archive, RestoreOptions{
+			Driver: "sqlite", DataDir: dir, DBPath: filepath.Join(dir, "pipewright.db"),
+			AdminPasswordPolicy: AdminPasswordKeep,
+		})
+		if err != nil {
+			t.Fatalf("apply restore: %v", err)
+		}
+		if rep.AdminPasswordAction != "recreated" {
+			t.Fatalf("admin action = %q, want recreated", rep.AdminPasswordAction)
+		}
+		var n int
+		st, err := store.Open(filepath.Join(dir, "pipewright.db"))
+		if err != nil {
+			t.Fatalf("open restored store: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.DB.QueryRow(`SELECT COUNT(1) FROM admin_user`).Scan(&n); err != nil {
+			t.Fatalf("count admin: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("archived admin should be cleared, got %d rows", n)
+		}
+	})
+}
+
+// TestApplyRestoreRequiresAdminPasswordPolicy 确认恢复核心没有默认策略。
+func TestApplyRestoreRequiresAdminPasswordPolicy(t *testing.T) {
+	_, err := ApplyRestore(filepath.Join(t.TempDir(), "missing.pwb"), RestoreOptions{Driver: "sqlite"})
+	if err == nil || !strings.Contains(err.Error(), "管理员密码处理方式") {
+		t.Fatalf("missing policy should be rejected, got %v", err)
+	}
+	if _, err := ApplyRestore(filepath.Join(t.TempDir(), "missing.pwb"), RestoreOptions{
+		Driver: "sqlite", AdminPasswordPolicy: "whatever",
+	}); err == nil {
+		t.Fatal("invalid policy should be rejected")
+	}
+}
+
+func setAdminRow(t *testing.T, st *store.Store, username, hash string) {
+	t.Helper()
+	if _, err := st.DB.Exec(`DELETE FROM admin_user`); err != nil {
+		t.Fatalf("clear admin: %v", err)
+	}
+	if _, err := st.DB.Exec(
+		`INSERT INTO admin_user (id, username, password_hash, created_at, updated_at)
+		 VALUES (1, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+		username, hash,
+	); err != nil {
+		t.Fatalf("insert admin: %v", err)
+	}
+}
+
+func setAdminTOTP(t *testing.T, st *store.Store, secretEnc string) {
+	t.Helper()
+	if _, err := st.DB.Exec(
+		`INSERT INTO totp_credentials (owner_key, secret_enc, enabled, created_at, updated_at)
+		 VALUES ('admin', ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+		secretEnc,
+	); err != nil {
+		t.Fatalf("insert admin totp: %v", err)
+	}
+}
+
+// setAdminMFAAux 给管理员补上备用码与 Passkey 行,验证 keep 会把三张 MFA 表一起清空。
+func setAdminMFAAux(t *testing.T, st *store.Store) {
+	t.Helper()
+	if _, err := st.DB.Exec(
+		`INSERT INTO totp_backup_codes (owner_key, code_hash, created_at)
+		 VALUES ('admin', 'code-hash-x', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		t.Fatalf("insert admin backup code: %v", err)
+	}
+	if _, err := st.DB.Exec(
+		`INSERT INTO webauthn_credentials (credential_id, owner_key, public_key, created_at)
+		 VALUES ('cred-x', 'admin', 'pubkey-x', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		t.Fatalf("insert admin passkey: %v", err)
+	}
+}
+
+// adminMFAOwnerCounts 统计恢复库三张 MFA 表中属于管理员的行数(表名固定,非用户输入)。
+func adminMFAOwnerCounts(t *testing.T, dir string) map[string]int {
+	t.Helper()
+	st, err := store.Open(filepath.Join(dir, "pipewright.db"))
+	if err != nil {
+		t.Fatalf("open restored store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	counts := make(map[string]int, 3)
+	for _, table := range []string{"totp_credentials", "totp_backup_codes", "webauthn_credentials"} {
+		var n int
+		if err := st.DB.QueryRow(
+			`SELECT COUNT(1) FROM ` + table + ` WHERE owner_key = 'admin'`,
+		).Scan(&n); err != nil {
+			t.Fatalf("count admin rows in %s: %v", table, err)
+		}
+		counts[table] = n
+	}
+	return counts
+}
+
+func readAdminRow(t *testing.T, dir string) adminCredential {
+	t.Helper()
+	st, err := store.Open(filepath.Join(dir, "pipewright.db"))
+	if err != nil {
+		t.Fatalf("open restored store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	got, err := queryAdmin(st.DB)
+	if err != nil {
+		t.Fatalf("query admin: %v", err)
+	}
+	if got == nil {
+		t.Fatal("admin row missing")
+	}
+	return *got
 }
 
 func TestFormatMySQLValue(t *testing.T) {

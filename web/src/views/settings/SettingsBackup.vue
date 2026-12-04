@@ -6,9 +6,9 @@
  *  1. 备份策略:定时开关/间隔/保留份数/是否含制品库/是否携带 master key(需口令)/
  *     对象存储自动上传(异地容灾)。
  *  2. 立即备份 + 备份列表:状态轮询(running→completed/failed)、下载、删除、传对象存储。
- *  3. 恢复:上传归档或从对象存储(S3 兼容/OSS)直接拉取 → 服务端校验 → 空闲后自动重启
- *     应用(启动期应用数据);同时展示等价 CLI 命令(pipewright restore)作为离线替代;
- *     master key 归档需输入口令。
+ *  3. 恢复:上传归档或从对象存储(S3 兼容/OSS)直接拉取 → 必须二选一管理员密码处理方式
+ *     (无默认)→ 二次确认 → 服务端校验 → 空闲后自动重启应用(启动期应用数据);
+ *     同时展示等价 CLI 命令(pipewright restore)作为离线替代;master key 归档需输入口令。
  *  4. 待恢复横幅:有 pending 标记时显示,可取消。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
@@ -17,8 +17,8 @@ import { useConfirm } from '../../composables/useConfirm'
 import {
   getBackupConfig, saveBackupConfig, runBackup, listBackups, backupDownloadUrl,
   deleteBackup, uploadBackupToObjectStore, stageRestore, stageRestoreFromCloud,
-  getRestorePending, cancelRestorePending,
-  type BackupConfig, type BackupRecord,
+  cancelRestorePending,
+  type BackupConfig, type BackupRecord, type RestoreAdminPasswordPolicy,
 } from '../../api/platformBackup'
 import { listObjectStores, browseObjectStore, type ObjectStore, type ObjectStoreEntry } from '../../api/objectStores'
 import { HttpError } from '../../api/http'
@@ -157,6 +157,14 @@ const restoring = ref(false)
 const restoreMsg = ref('')
 const restoreError = ref('')
 const restorePending = ref(false)
+// 管理员密码处理方式:无默认值,必须由用户显式二选一。
+const adminPasswordPolicy = ref<RestoreAdminPasswordPolicy | ''>('')
+
+const adminPolicyLabel = computed(() => {
+  if (adminPasswordPolicy.value === 'restore') return t('settingsBackup.adminPolicyRestore')
+  if (adminPasswordPolicy.value === 'keep') return t('settingsBackup.adminPolicyKeep')
+  return ''
+})
 
 function pickFile(e: Event): void {
   const input = e.target as HTMLInputElement
@@ -164,22 +172,39 @@ function pickFile(e: Event): void {
   restoreError.value = ''
 }
 
-async function doRestore(): Promise<void> {
-  if (!restoreFile.value) return
-  const ok = await confirm.open({
+/** 二选一之后的二次确认;未选择策略时直接拦截,不弹确认框。 */
+async function confirmRestore(): Promise<boolean> {
+  if (!adminPasswordPolicy.value) {
+    restoreError.value = t('settingsBackup.adminPolicyRequired')
+    return false
+  }
+  return confirm.open({
     title: t('settingsBackup.restoreTitle'),
-    body: t('settingsBackup.restoreBody'),
+    body: t('settingsBackup.restoreBodyWithPolicy', { policy: adminPolicyLabel.value }),
     confirmLabel: t('settingsBackup.restoreConfirm'),
   })
-  if (!ok) return
+}
+
+async function doRestore(): Promise<void> {
+  if (!restoreFile.value) return
+  const policy = adminPasswordPolicy.value
+  if (!policy) {
+    restoreError.value = t('settingsBackup.adminPolicyRequired')
+    return
+  }
+  if (!(await confirmRestore())) return
   restoring.value = true
   restoreError.value = ''
   restoreMsg.value = ''
   try {
-    const res = await stageRestore(restoreFile.value, { passphrase: passphrase.value || undefined })
+    const res = await stageRestore(restoreFile.value, {
+      passphrase: passphrase.value || undefined,
+      adminPasswordPolicy: policy,
+    })
     restoreMsg.value = res.message
     restorePending.value = true
     restoreFile.value = null
+    adminPasswordPolicy.value = ''
     if (restoreInput.value) restoreInput.value.value = ''
   } catch (err) {
     restoreError.value = err instanceof HttpError ? err.message : t('settingsBackup.errRestore')
@@ -224,21 +249,23 @@ async function loadCloudObjects(): Promise<void> {
 
 async function doRestoreFromCloud(): Promise<void> {
   if (!cloudSel.value) return
-  const ok = await confirm.open({
-    title: t('settingsBackup.restoreTitle'),
-    body: t('settingsBackup.restoreBody'),
-    confirmLabel: t('settingsBackup.restoreConfirm'),
-  })
-  if (!ok) return
+  const policy = adminPasswordPolicy.value
+  if (!policy) {
+    restoreError.value = t('settingsBackup.adminPolicyRequired')
+    return
+  }
+  if (!(await confirmRestore())) return
   restoring.value = true
   restoreError.value = ''
   restoreMsg.value = ''
   try {
     const res = await stageRestoreFromCloud(cloudProvider.value, cloudSel.value, {
       passphrase: passphrase.value || undefined,
+      adminPasswordPolicy: policy,
     })
     restoreMsg.value = res.message
     restorePending.value = true
+    adminPasswordPolicy.value = ''
   } catch (err) {
     restoreError.value = err instanceof HttpError ? err.message : t('settingsBackup.errRestore')
   } finally {
@@ -384,11 +411,34 @@ onBeforeUnmount(() => {
       <div class="sb-card">
         <h3 class="sb-card-title">{{ t('settingsBackup.restoreCardTitle') }}</h3>
         <p class="sb-notice">{{ t('settingsBackup.restoreNotice') }}</p>
+
+        <!-- 管理员密码处理:必选、无默认;选定后点恢复按钮还会再弹一次确认。 -->
+        <fieldset class="sb-policy">
+          <legend class="sb-policy-title">{{ t('settingsBackup.adminPolicyTitle') }}</legend>
+          <p class="sb-hint">{{ t('settingsBackup.adminPolicyHint') }}</p>
+          <div class="sb-policy-options">
+            <label class="sb-radio" :class="{ 'sb-radio--active': adminPasswordPolicy === 'restore' }">
+              <input v-model="adminPasswordPolicy" type="radio" name="admin-password-policy" value="restore" />
+              <span class="sb-radio-text">
+                <span class="sb-radio-label">{{ t('settingsBackup.adminPolicyRestore') }}</span>
+                <span class="sb-hint">{{ t('settingsBackup.adminPolicyRestoreHint') }}</span>
+              </span>
+            </label>
+            <label class="sb-radio" :class="{ 'sb-radio--active': adminPasswordPolicy === 'keep' }">
+              <input v-model="adminPasswordPolicy" type="radio" name="admin-password-policy" value="keep" />
+              <span class="sb-radio-text">
+                <span class="sb-radio-label">{{ t('settingsBackup.adminPolicyKeep') }}</span>
+                <span class="sb-hint">{{ t('settingsBackup.adminPolicyKeepHint') }}</span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+
         <div class="sb-restore">
           <input ref="restoreInput" type="file" accept=".pwb" class="sb-file" :aria-label="t('settingsBackup.pickFile')" @change="pickFile" />
           <input v-model="passphrase" type="password" autocomplete="off" class="sb-input sb-restore-pass"
             :placeholder="t('settingsBackup.cfgPassphraseHint')" :aria-label="t('settingsBackup.cfgPassphrase')" />
-          <AppButton variant="danger" :disabled="!restoreFile || restoring" :loading="restoring" @click="doRestore">
+          <AppButton variant="danger" :disabled="!restoreFile || restoring || !adminPasswordPolicy" :loading="restoring" @click="doRestore">
             {{ t('settingsBackup.restoreGo') }}
           </AppButton>
         </div>
@@ -406,7 +456,7 @@ onBeforeUnmount(() => {
             :aria-label="t('settingsBackup.cloudObject')">
             <option v-for="o in cloudObjects" :key="o.key" :value="o.key">{{ o.key.slice(o.key.lastIndexOf('/') + 1) }}</option>
           </select>
-          <AppButton v-if="cloudObjects.length" variant="danger" :disabled="!cloudSel || restoring" @click="doRestoreFromCloud">
+          <AppButton v-if="cloudObjects.length" variant="danger" :disabled="!cloudSel || restoring || !adminPasswordPolicy" @click="doRestoreFromCloud">
             {{ t('settingsBackup.cloudGo') }}
           </AppButton>
         </div>
@@ -415,7 +465,7 @@ onBeforeUnmount(() => {
           <p v-if="restoreMsg" class="sb-ok">{{ restoreMsg }}</p>
         <details class="sb-cli">
           <summary>{{ t('settingsBackup.cliSummary') }}</summary>
-          <pre class="sb-code">pipewright restore /path/to/pw-backup-xxx.pwb [--passphrase-file &lt;file&gt;]</pre>
+          <pre class="sb-code">pipewright restore /path/to/pw-backup-xxx.pwb --admin-password-policy restore|keep [--passphrase-file &lt;file&gt;] [--yes]</pre>
           <p class="sb-hint">{{ t('settingsBackup.cliHint') }}</p>
         </details>
       </div>
@@ -458,6 +508,14 @@ onBeforeUnmount(() => {
 .sb-notice { margin: 0; font-size: 12.5px; opacity: 0.78; }
 .sb-restore { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .sb-restore-pass { max-width: 260px; }
+.sb-policy { margin: 0; padding: 12px; border: 1px solid var(--border, #e2e2e2); border-radius: 8px; }
+.sb-policy-title { padding: 0 4px; font-size: 13px; font-weight: 650; }
+.sb-policy-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin-top: 8px; }
+.sb-radio { display: flex; gap: 8px; align-items: flex-start; padding: 10px; border: 1px solid var(--border, #e2e2e2); border-radius: 7px; cursor: pointer; font-size: 13px; }
+.sb-radio--active { border-color: var(--accent, #3b82f6); background: var(--bg-subtle, #f6f8ff); }
+.sb-radio input { margin-top: 2px; }
+.sb-radio-text { display: flex; flex-direction: column; gap: 3px; }
+.sb-radio-label { font-weight: 600; }
 .sb-cloud-sel { max-width: 340px; }
 .sb-file { font-size: 12.5px; }
 .sb-cli summary { cursor: pointer; font-size: 12.5px; opacity: 0.8; }

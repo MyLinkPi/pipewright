@@ -27,6 +27,23 @@ import (
 	"github.com/huangchengsir/pipewright/internal/config"
 )
 
+// AdminPasswordPolicy 决定恢复数据库时管理员账号/口令的处理方式。
+// 必须由调用方显式选择,零值不是默认项——恢复入口在缺省时直接拒绝。
+type AdminPasswordPolicy string
+
+const (
+	// AdminPasswordRestore 采用归档中的管理员账号与口令哈希。
+	AdminPasswordRestore AdminPasswordPolicy = "restore"
+	// AdminPasswordKeep 保留当前实例的管理员账号与口令哈希;当前实例没有管理员时,
+	// 清空归档中的管理员行,由下次启动的 Bootstrap 重新创建。
+	AdminPasswordKeep AdminPasswordPolicy = "keep"
+)
+
+// Valid 报告策略是否为受支持的显式取值。
+func (p AdminPasswordPolicy) Valid() bool {
+	return p == AdminPasswordRestore || p == AdminPasswordKeep
+}
+
 // RestoreOptions 是恢复的落点参数(由调用方按部署形态给出)。
 type RestoreOptions struct {
 	Driver     string // sqlite|mysql
@@ -34,6 +51,9 @@ type RestoreOptions struct {
 	DBPath     string // sqlite 库文件路径
 	MySQLDSN   string // mysql 模式回放/安全备份用
 	Passphrase string
+	// AdminPasswordPolicy 必填:restore=采用归档中的管理员账号/口令,
+	// keep=保留当前实例的管理员账号/口令(无默认值)。
+	AdminPasswordPolicy AdminPasswordPolicy
 }
 
 // RestoreReport 汇报恢复结果与告警(直出前端/CLI 输出)。
@@ -42,6 +62,9 @@ type RestoreReport struct {
 	DBSafetyPath     string // 恢复前现库的安全备份位置
 	AppliedAcme      bool
 	AppliedArtifacts bool
+	// AdminPasswordAction: "restored"(采用归档)/"kept"(保留当前)/"recreated"
+	//(当前无管理员,已清空归档中的管理员,首次启动重新创建)/"not_applicable"(归档无数据库)。
+	AdminPasswordAction string
 	// MasterKeyAction: "written"(已写 master.key.txt)/"present"(包里有但没给口令,
 	// 未恢复)/"absent"(包里没有)/"skipped"(恢复选项未要求)。
 	MasterKeyAction   string
@@ -52,6 +75,11 @@ type RestoreReport struct {
 // ApplyRestore 校验并应用一份备份归档。任一关键步骤失败即返回错误(已完成的
 // 替换不回滚——安全备份在手,由管理员决定回退方式)。
 func ApplyRestore(archivePath string, opt RestoreOptions) (*RestoreReport, error) {
+	// 管理员密码处理方式没有默认值:调用方必须显式二选一。
+	if !opt.AdminPasswordPolicy.Valid() {
+		return nil, fmt.Errorf("backup: 必须显式选择管理员密码处理方式(%s=恢复备份中的,%s=保留当前实例的)",
+			AdminPasswordRestore, AdminPasswordKeep)
+	}
 	m, err := ValidateArchive(archivePath)
 	if err != nil {
 		return nil, err
@@ -71,6 +99,14 @@ func ApplyRestore(archivePath string, opt RestoreOptions) (*RestoreReport, error
 	if m.Contains.DB {
 		switch {
 		case m.DBDriver == "mysql" && opt.Driver == "mysql":
+			// keep:先读当前管理员(回放会 DROP 整库),回放后再写回归档库。
+			var adminSnap *adminCredential
+			if opt.AdminPasswordPolicy == AdminPasswordKeep {
+				adminSnap, err = readAdminMySQL(opt.MySQLDSN)
+				if err != nil {
+					return nil, err
+				}
+			}
 			safety, err := safetyBackupMySQL(opt, tmp)
 			if err != nil {
 				return nil, err
@@ -79,8 +115,25 @@ func ApplyRestore(archivePath string, opt RestoreOptions) (*RestoreReport, error
 			if err := replayMySQLDump(opt.MySQLDSN, filepath.Join(tmp, dbMySQLPath)); err != nil {
 				return nil, err
 			}
+			if opt.AdminPasswordPolicy == AdminPasswordKeep {
+				if err := applyAdminMySQL(opt.MySQLDSN, adminSnap); err != nil {
+					return nil, err
+				}
+				rep.AdminPasswordAction = adminActionFor(adminSnap)
+				appendAdminKeepWarning(rep, adminSnap)
+			} else {
+				rep.AdminPasswordAction = "restored"
+			}
 			rep.AppliedDB = true
 		case m.DBDriver == "sqlite" && opt.Driver == "sqlite":
+			// keep:在文件被移走前读当前管理员,替换库文件、清理 WAL/SHM 后再写回。
+			var adminSnap *adminCredential
+			if opt.AdminPasswordPolicy == AdminPasswordKeep {
+				adminSnap, err = readAdminSQLite(opt.DBPath)
+				if err != nil {
+					return nil, err
+				}
+			}
 			safety, err := safetyBackupSQLite(opt)
 			if err != nil {
 				return nil, err
@@ -92,12 +145,22 @@ func ApplyRestore(archivePath string, opt RestoreOptions) (*RestoreReport, error
 			if err := copyFile(filepath.Join(tmp, dbSQLitePath), opt.DBPath, 0o600); err != nil {
 				return nil, fmt.Errorf("backup: restore sqlite: %w", err)
 			}
+			if opt.AdminPasswordPolicy == AdminPasswordKeep {
+				if err := applyAdminSQLite(opt.DBPath, adminSnap); err != nil {
+					return nil, err
+				}
+				rep.AdminPasswordAction = adminActionFor(adminSnap)
+				appendAdminKeepWarning(rep, adminSnap)
+			} else {
+				rep.AdminPasswordAction = "restored"
+			}
 			rep.AppliedDB = true
 		default:
 			return nil, fmt.Errorf("%w: 备份来自 %s 模式,当前平台为 %s 模式,数据库不可跨驱动恢复", ErrBadArchive, m.DBDriver, opt.Driver)
 		}
 	} else {
-		rep.Warnings = append(rep.Warnings, "归档不含数据库快照")
+		rep.AdminPasswordAction = "not_applicable"
+		rep.Warnings = append(rep.Warnings, "归档不含数据库快照,管理员密码处理方式未生效")
 	}
 
 	// 2. acme/ 与 artifacts/(合并覆盖:同名覆盖,其余保留)。
@@ -394,18 +457,24 @@ const (
 type PendingRestore struct {
 	Archive    string `json:"archive"`              // 相对数据目录的归档路径
 	PassSealed []byte `json:"passSealed,omitempty"` // 口令密文(当前 master key 密封)
-	CreatedAt  string `json:"createdAt"`
+	// AdminPasswordPolicy 是恢复时管理员密码处理方式(restore|keep,无默认值)。
+	AdminPasswordPolicy string `json:"adminPasswordPolicy"`
+	CreatedAt           string `json:"createdAt"`
 }
 
 // StagingDir 返回暂存目录路径。
 func StagingDir(dataDir string) string { return filepath.Join(dataDir, stagingDirName) }
 
-// WritePendingRestore 写标记(暂存归档已就位)。passphrase 非空时必须能取到当前
-// master key 做密封;取不到则报错(调用方 UI 提前拦)。
-func WritePendingRestore(dataDir, archiveRel, passphrase string) error {
+// WritePendingRestore 写标记(暂存归档已就位)。管理员密码处理方式必填。
+// passphrase 非空时必须能取到当前 master key 做密封;取不到则报错(调用方 UI 提前拦)。
+func WritePendingRestore(dataDir, archiveRel, passphrase string, adminPolicy AdminPasswordPolicy) error {
+	if !adminPolicy.Valid() {
+		return fmt.Errorf("backup: 管理员密码处理方式必须显式选择(%s|%s)", AdminPasswordRestore, AdminPasswordKeep)
+	}
 	p := PendingRestore{
-		Archive:   filepath.ToSlash(archiveRel),
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Archive:             filepath.ToSlash(archiveRel),
+		AdminPasswordPolicy: string(adminPolicy),
+		CreatedAt:           time.Now().UTC().Format(time.RFC3339),
 	}
 	if strings.TrimSpace(passphrase) != "" {
 		key, err := config.LoadMasterKey()
@@ -477,6 +546,13 @@ func ApplyPendingRestore(opt RestoreOptions) (*RestoreReport, error) {
 	if p == nil {
 		return nil, nil
 	}
+	adminPolicy := AdminPasswordPolicy(p.AdminPasswordPolicy)
+	if !adminPolicy.Valid() {
+		// 旧版本标记没有该字段。没有默认项,宁可放弃本次恢复也不替用户做选择。
+		_ = ClearPendingRestore(opt.DataDir)
+		return nil, fmt.Errorf("backup: 待恢复标记未包含管理员密码处理方式(%s|%s),已放弃本次在线恢复;请重新发起恢复并二选一",
+			AdminPasswordRestore, AdminPasswordKeep)
+	}
 	pass, err := p.ResolvePassphrase()
 	if err != nil {
 		_ = ClearPendingRestore(opt.DataDir)
@@ -488,7 +564,7 @@ func ApplyPendingRestore(opt RestoreOptions) (*RestoreReport, error) {
 	}
 	rep, err := ApplyRestore(archive, RestoreOptions{
 		Driver: opt.Driver, DataDir: opt.DataDir, DBPath: opt.DBPath,
-		MySQLDSN: opt.MySQLDSN, Passphrase: pass,
+		MySQLDSN: opt.MySQLDSN, Passphrase: pass, AdminPasswordPolicy: adminPolicy,
 	})
 	_ = ClearPendingRestore(opt.DataDir)
 	return rep, err

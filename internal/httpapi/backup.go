@@ -7,7 +7,7 @@
 //	GET    /api/backup/{id}/download            下载归档
 //	DELETE /api/backup/{id}                     删除记录与归档
 //	POST   /api/backup/{id}/upload-objectstore  上传归档到对象存储
-//	POST   /api/backup/restore                  上传归档并安排在线恢复(空闲后自重启)
+//	POST   /api/backup/restore                  上传归档并安排在线恢复(adminPasswordPolicy 必填;空闲后自重启)
 //	GET    /api/backup/restore/pending          待恢复状态(前端横幅)
 //	DELETE /api/backup/restore/pending          取消待恢复
 //
@@ -299,6 +299,7 @@ func makeBackupRestoreHandler(svc *backup.Service, stores objectstore.Service, g
 		}
 		staged := filepath.Join(staging, "restore-"+uuid.NewString()+".pwb")
 		var passphrase, auditSource string
+		var adminPolicy backup.AdminPasswordPolicy
 		var force bool
 		var auditDetail map[string]any
 
@@ -316,6 +317,13 @@ func makeBackupRestoreHandler(svc *backup.Service, stores objectstore.Service, g
 			}
 			passphrase = strings.TrimSpace(r.FormValue("passphrase"))
 			force = r.FormValue("force") == "1"
+			adminPolicy = backup.AdminPasswordPolicy(strings.TrimSpace(r.FormValue("adminPasswordPolicy")))
+			if !adminPolicy.Valid() {
+				_ = file.Close()
+				writeError(w, http.StatusBadRequest, "backup_restore_admin_policy",
+					"必须显式选择管理员密码处理方式:restore=恢复备份中的,keep=保留当前实例的")
+				return
+			}
 			out, err := os.OpenFile(staged, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				_ = file.Close()
@@ -338,10 +346,11 @@ func makeBackupRestoreHandler(svc *backup.Service, stores objectstore.Service, g
 				return
 			}
 			var in struct {
-				ProviderID string `json:"providerId"`
-				ObjectKey  string `json:"objectKey"`
-				Passphrase string `json:"passphrase"`
-				Force      bool   `json:"force"`
+				ProviderID          string `json:"providerId"`
+				ObjectKey           string `json:"objectKey"`
+				Passphrase          string `json:"passphrase"`
+				AdminPasswordPolicy string `json:"adminPasswordPolicy"`
+				Force               bool   `json:"force"`
 			}
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in); err != nil {
 				writeError(w, http.StatusBadRequest, "invalid_body", "请求体不是合法 JSON")
@@ -354,6 +363,12 @@ func makeBackupRestoreHandler(svc *backup.Service, stores objectstore.Service, g
 			}
 			if !strings.HasSuffix(in.ObjectKey, ".pwb") {
 				writeError(w, http.StatusBadRequest, "backup_restore_source", "objectKey 须指向 .pwb 备份归档")
+				return
+			}
+			adminPolicy = backup.AdminPasswordPolicy(strings.TrimSpace(in.AdminPasswordPolicy))
+			if !adminPolicy.Valid() {
+				writeError(w, http.StatusBadRequest, "backup_restore_admin_policy",
+					"必须显式选择管理员密码处理方式:restore=恢复备份中的,keep=保留当前实例的")
 				return
 			}
 			passphrase, force = strings.TrimSpace(in.Passphrase), in.Force
@@ -389,7 +404,7 @@ func makeBackupRestoreHandler(svc *backup.Service, stores objectstore.Service, g
 			return
 		}
 		rel, _ := filepath.Rel(svc.DataDir(), staged)
-		if err := backup.WritePendingRestore(svc.DataDir(), rel, passphrase); err != nil {
+		if err := backup.WritePendingRestore(svc.DataDir(), rel, passphrase, adminPolicy); err != nil {
 			_ = os.Remove(staged)
 			writeError(w, http.StatusBadRequest, "backup_restore_passphrase", err.Error())
 			return
@@ -405,6 +420,8 @@ func makeBackupRestoreHandler(svc *backup.Service, stores objectstore.Service, g
 				"masterKeySealed":   m.Contains.MasterKeySealed,
 				"backupCreatedAt":   m.CreatedAt,
 				"dbDriver":          m.DBDriver,
+				// 管理员密码处理方式是恢复的关键决策,必须留痕(值不含任何凭据)。
+				"adminPasswordPolicy": string(adminPolicy),
 			},
 		}
 		for k, v := range auditDetail {
