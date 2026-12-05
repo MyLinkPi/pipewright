@@ -611,17 +611,17 @@ async function submitImport(): Promise<void> {
           </label>
           <label class="field">
             <span class="field__lbl">{{ t('certMgmt.create.provider') }}</span>
-            <AppSelect v-model="createForm.dnsProviderId" :options="providerOptions" />
+            <AppSelect v-model="createForm.dnsProviderId" :options="providerOptions" portal />
             <span v-if="dnsProviders.length === 0" class="field__hint">{{ t('certMgmt.create.errNoProvider') }}</span>
           </label>
           <div class="modal__row">
             <label class="field">
               <span class="field__lbl">{{ t('certMgmt.create.ca') }}</span>
-              <AppSelect v-model="createForm.ca" :options="caOptions" />
+              <AppSelect v-model="createForm.ca" :options="caOptions" portal />
             </label>
             <label class="field">
               <span class="field__lbl">{{ t('certMgmt.create.keyType') }}</span>
-              <AppSelect v-model="createForm.keyType" :options="keyTypeOptions" />
+              <AppSelect v-model="createForm.keyType" :options="keyTypeOptions" portal />
             </label>
           </div>
           <label class="check">
@@ -685,7 +685,8 @@ async function submitImport(): Promise<void> {
           </label>
           <label class="field">
             <span class="field__lbl">{{ t('certMgmt.rekey.new') }}</span>
-            <AppSelect v-model="rekeyType" :options="rekeyOptions" />
+            <!-- portal:菜单挂到 body 并 fixed 定位,避免被 .modal__body 的 overflow 裁剪。 -->
+            <AppSelect v-model="rekeyType" :options="rekeyOptions" portal />
           </label>
           <p class="modal__hint">{{ t('certMgmt.rekey.hint') }}</p>
         </div>
