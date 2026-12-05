@@ -196,6 +196,23 @@ func (s *Store) setAutoRenew(ctx context.Context, id string, on bool) error {
 	return nil
 }
 
+// setKeyType 更新目标密钥类型(切换加密算法重新申请;行不存在 → ErrNotFound)。
+// key_type 是目标算法(期望状态):签发协程见「库内证书算法 ≠ 目标算法」即全新签发;若签发
+// 失败,库内旧证书继续生效,之后的续期仍按该判定重试切换,直到成功。旧算法产物留在
+// acme home(跨族在另一目录,同族在同一目录被覆盖),不单独清理。
+func (s *Store) setKeyType(ctx context.Context, id, keyType string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE certificates SET key_type = ?, updated_at = ? WHERE id = ?`,
+		keyType, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("certmgmt: set key type: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // delete 删除证书行;不存在 → ErrNotFound。
 func (s *Store) delete(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM certificates WHERE id = ?`, id)

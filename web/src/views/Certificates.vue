@@ -9,12 +9,13 @@
   - 签发/续期结果自动同步到被 SAN 覆盖的网关基域(nginx -t + reload)。
 
   页面结构:引擎状态卡 → 摘要卡(总数/已签发/处理中/最近到期)→ 表格(状态三态徽章 +
-  到期高亮 + 自动续期开关 + 立即续期/删除)→ 签发/导入两个模态。存在 pending 证书时 3s 轮询。
+  到期高亮 + 自动续期开关 + 切换算法重新申请/立即续期/删除)→ 签发/导入/切换算法三个模态。
+  存在 pending 证书时 3s 轮询。
 */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NIcon } from 'naive-ui'
-import { Certificate as CertIcon, Lock, LockOpen, AlertTriangle, Refresh, Plus, Download, Trash, Rotate, Rocket, Server } from '@vicons/tabler'
+import { Certificate as CertIcon, Lock, LockOpen, AlertTriangle, Refresh, Plus, Download, Trash, Rotate, Rocket, Server, Exchange } from '@vicons/tabler'
 import {
   listCerts,
   createCert,
@@ -233,6 +234,38 @@ function openDeploy(r: Row): void {
   deployFor.value = r.cert
 }
 
+// ─── 切换加密算法重新申请(acme;按新算法全新签发并替换) ────────────────────────
+const rekeyFor = ref<Cert | null>(null)
+const rekeyType = ref<string>('')
+const rekeying = ref(false)
+// 可选目标排除当前算法(同值 = 普通续期,走「立即续期」)。
+const rekeyOptions = computed(() => keyTypeOptions.value.filter((o) => o.value !== rekeyFor.value?.keyType))
+function keyTypeLabel(v: string): string {
+  return keyTypeOptions.value.find((o) => o.value === v)?.label ?? v
+}
+function openRekey(r: Row): void {
+  rekeyType.value = keyTypeOptions.value.find((o) => o.value !== r.cert.keyType)?.value ?? ''
+  rekeyFor.value = r.cert
+}
+async function submitRekey(): Promise<void> {
+  const c = rekeyFor.value
+  if (!c || !rekeyType.value || isBusy(c.id)) return
+  markBusy(c.id, true)
+  rekeying.value = true
+  try {
+    await renewCert(c.id, { keyType: rekeyType.value as CertKeyType })
+    rekeyFor.value = null
+    toast.success(t('certMgmt.rekey.submitted'), { detail: c.primaryDomain })
+    syncPolling()
+    await loadAndSync()
+  } catch (err) {
+    toast.error(errMsg(err, t('certMgmt.rekey.fail')), { detail: c.primaryDomain })
+  } finally {
+    markBusy(c.id, false)
+    rekeying.value = false
+  }
+}
+
 // ─── 引擎卡 ────────────────────────────────────────────────────────────────────
 const engineBusy = ref(false)
 async function doDeployEngine(): Promise<void> {
@@ -277,9 +310,11 @@ const caOptions = computed(() => [
   { value: 'buypass', label: 'BuyPass' },
 ])
 const keyTypeOptions = computed(() => [
-  { value: 'ec-256', label: 'ECDSA P-256(推荐)' },
+  { value: 'ec-256', label: 'ECDSA P-256' },
   { value: 'ec-384', label: 'ECDSA P-384' },
   { value: 'rsa-2048', label: 'RSA 2048' },
+  { value: 'rsa-3072', label: 'RSA 3072' },
+  { value: 'rsa-4096', label: 'RSA 4096' },
 ])
 function openCreate(): void {
   createForm.value = {
@@ -534,6 +569,15 @@ async function submitImport(): Promise<void> {
                 >
                   <NIcon :size="14"><Rotate /></NIcon>
                 </button>
+                <button
+                  v-if="r.cert.source === 'acme'"
+                  class="rowbtn"
+                  :disabled="isBusy(r.cert.id) || r.cert.status === 'pending'"
+                  :title="t('certMgmt.rekey.title')"
+                  @click="openRekey(r)"
+                >
+                  <NIcon :size="14"><Exchange /></NIcon>
+                </button>
                 <button class="rowbtn rowbtn--danger" :disabled="isBusy(r.cert.id)" :title="t('certMgmt.deleteTitle')" @click="deleteRow(r)">
                   <NIcon :size="14"><Trash /></NIcon>
                 </button>
@@ -619,6 +663,36 @@ async function submitImport(): Promise<void> {
           <AppButton variant="default" :disabled="importing" @click="showImport = false">{{ t('certMgmt.cancel') }}</AppButton>
           <AppButton variant="primary" :loading="importing" :disabled="!importCertPem.trim() || !importKeyPem.trim()" @click="submitImport">
             {{ importing ? t('certMgmt.import.importing') : t('certMgmt.import.submit') }}
+          </AppButton>
+        </footer>
+      </div>
+    </div>
+    <!-- 切换加密算法重新申请模态(acme;按新算法全新签发并替换) -->
+    <div v-if="rekeyFor" class="scrim" @click.self="rekeyFor = null">
+      <div class="modal" role="dialog" :aria-label="t('certMgmt.rekey.title')">
+        <header class="modal__head">
+          <h3 class="modal__title">{{ t('certMgmt.rekey.title') }}</h3>
+          <button class="modal__close" :aria-label="t('certMgmt.close')" @click="rekeyFor = null">✕</button>
+        </header>
+        <div class="modal__body">
+          <label class="field">
+            <span class="field__lbl">{{ t('certMgmt.rekey.domain') }}</span>
+            <input class="field__in mono" type="text" :value="rekeyFor.primaryDomain" readonly />
+          </label>
+          <label class="field">
+            <span class="field__lbl">{{ t('certMgmt.rekey.current') }}</span>
+            <input class="field__in mono" type="text" :value="keyTypeLabel(rekeyFor.keyType)" readonly />
+          </label>
+          <label class="field">
+            <span class="field__lbl">{{ t('certMgmt.rekey.new') }}</span>
+            <AppSelect v-model="rekeyType" :options="rekeyOptions" />
+          </label>
+          <p class="modal__hint">{{ t('certMgmt.rekey.hint') }}</p>
+        </div>
+        <footer class="modal__foot">
+          <AppButton variant="default" :disabled="rekeying" @click="rekeyFor = null">{{ t('certMgmt.cancel') }}</AppButton>
+          <AppButton variant="primary" :loading="rekeying" :disabled="!rekeyType" @click="submitRekey">
+            {{ rekeying ? t('certMgmt.rekey.submitting') : t('certMgmt.rekey.submit') }}
           </AppButton>
         </footer>
       </div>

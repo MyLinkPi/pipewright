@@ -3,7 +3,17 @@ package certmgmt
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +26,7 @@ import (
 
 // ---------- 脚本构造(golden) ----------
 
-// TestIssueRenewArgs 锁定签发/续期的 acme.sh 参数构造(确定性;值均已过白名单校验)。
+// TestIssueRenewArgs 锁定签发/续期/移除的 acme.sh 参数构造(确定性;值均已过白名单校验)。
 func TestIssueRenewArgs(t *testing.T) {
 	c := &Certificate{
 		PrimaryDomain: "*.efg.com",
@@ -30,16 +40,79 @@ func TestIssueRenewArgs(t *testing.T) {
 		"-d", "*.efg.com", "-d", "efg.com",
 		"--keylength", "ec-256",
 		"--server", caServerURL[CALetsEncrypt],
+		"--force",
 	}
 	if !slicesEqual(got, want) {
 		t.Fatalf("issue 参数不符:\n got  %v\n want %v", got, want)
 	}
 
-	c2 := &Certificate{PrimaryDomain: "a.example.com"}
-	gotRenew := renewArgs(c2)
-	wantRenew := []string{"--renew", "-d", "a.example.com", "--force"}
+	// RSA 传纯数字位数:acme.sh 的 RSA 长度只认 2048/3072/4096/8192,"rsa-3072" 会被当成
+	// EC 曲线名,生成密钥时报 "Error encountered for ECC key named rsa-3072"。
+	for _, tc := range []struct{ keyType, bits string }{
+		{KeyTypeRSA2048, "2048"}, {KeyTypeRSA3072, "3072"}, {KeyTypeRSA4096, "4096"},
+	} {
+		c.KeyType = tc.keyType
+		got = issueArgs(c, "dns_cf")
+		want = []string{
+			"--issue", "--dns", "dns_cf",
+			"-d", "*.efg.com", "-d", "efg.com",
+			"--keylength", tc.bits,
+			"--server", caServerURL[CALetsEncrypt],
+			"--force",
+		}
+		if !slicesEqual(got, want) {
+			t.Fatalf("issue(%s) 参数不符:\n got  %v\n want %v", tc.keyType, got, want)
+		}
+	}
+	if acmeKeyLength(KeyTypeEC384) != "ec-384" {
+		t.Fatalf("ec-* 应原样透传,得 %q", acmeKeyLength(KeyTypeEC384))
+	}
+
+	// 续期:EC 带 --ecc(两个产物目录并存时,不带会续到旧 RSA 那份);RSA 不带。
+	gotRenew := renewArgs(&Certificate{PrimaryDomain: "a.example.com", KeyType: KeyTypeEC256})
+	wantRenew := []string{"--renew", "-d", "a.example.com", "--force", "--ecc"}
 	if !slicesEqual(gotRenew, wantRenew) {
-		t.Fatalf("renew 参数不符: got %v want %v", gotRenew, wantRenew)
+		t.Fatalf("EC renew 参数不符: got %v want %v", gotRenew, wantRenew)
+	}
+	gotRenew = renewArgs(&Certificate{PrimaryDomain: "a.example.com", KeyType: KeyTypeRSA3072})
+	wantRenew = []string{"--renew", "-d", "a.example.com", "--force"}
+	if !slicesEqual(gotRenew, wantRenew) {
+		t.Fatalf("RSA renew 参数不符: got %v want %v", gotRenew, wantRenew)
+	}
+
+	// 移除:同理,--ecc 只在显式要求时带。
+	if got := removeArgs("a.example.com", false); !slicesEqual(got, []string{"--remove", "-d", "a.example.com"}) {
+		t.Fatalf("remove 参数不符: %v", got)
+	}
+	if got := removeArgs("a.example.com", true); !slicesEqual(got, []string{"--remove", "-d", "a.example.com", "--ecc"}) {
+		t.Fatalf("remove --ecc 参数不符: %v", got)
+	}
+}
+
+// TestValidKeyType 锁定密钥类型白名单(含新增 rsa-3072/rsa-4096;非法枚举一律拒绝)。
+func TestValidKeyType(t *testing.T) {
+	for _, ok := range []string{KeyTypeEC256, KeyTypeEC384, KeyTypeRSA2048, KeyTypeRSA3072, KeyTypeRSA4096} {
+		if !validKeyType(ok) {
+			t.Fatalf("%q 应合法", ok)
+		}
+	}
+	for _, bad := range []string{"", "rsa-512", "rsa", "ec-128", "ed25519"} {
+		if validKeyType(bad) {
+			t.Fatalf("%q 应非法", bad)
+		}
+	}
+}
+
+// TestRuleDomainDir:规则目录只按密钥类型映射,无存在性回退(acme.sh 显式带 --keylength 时
+// 亦然)—— 同族的几种长度共用一个目录,跨族各占一个目录。
+func TestRuleDomainDir(t *testing.T) {
+	for _, tc := range []struct{ keyType, dir string }{
+		{KeyTypeEC256, "efg.com_ecc"}, {KeyTypeEC384, "efg.com_ecc"},
+		{KeyTypeRSA2048, "efg.com"}, {KeyTypeRSA3072, "efg.com"}, {KeyTypeRSA4096, "efg.com"},
+	} {
+		if got := ruleDomainDir("efg.com", tc.keyType); got != tc.dir {
+			t.Fatalf("%s 规则目录应为 %s,得 %s", tc.keyType, tc.dir, got)
+		}
 	}
 }
 
@@ -136,7 +209,7 @@ func TestAcmeDomainDir(t *testing.T) {
 }
 
 // TestRunAcmeshRenewSkip 锁定退出码映射:acme.sh 以 RENEW_SKIP(2)退出 → errRenewSkip
-// (证书已存在且有效,不是失败);其余非零退出仍为 ErrIssue。无 sh 的环境跳过。
+// (不是失败);其余非零退出仍为 ErrIssue。无 sh 的环境跳过。
 func TestRunAcmeshRenewSkip(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("控制机无 sh,跳过")
@@ -153,6 +226,307 @@ func TestRunAcmeshRenewSkip(t *testing.T) {
 	}
 	if _, err := svc.runAcmesh(context.Background(), []string{"--issue"}, nil); !errors.Is(err, ErrIssue) {
 		t.Fatalf("退出码 1 应映射 ErrIssue:%v", err)
+	}
+}
+
+// TestRealAcmeshKeyLength 用内嵌的真 acme.sh 离线验证「平台枚举 → --keylength」这条边界:
+// 五种密钥类型各自生成出对应算法/长度的密钥,且落在规则目录(ec → _ecc,rsa → 无后缀)。
+// 纯本地(--create-domain-key 不触网);无 sh/openssl 的环境跳过。
+func TestRealAcmeshKeyLength(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("控制机无 sh,跳过")
+	}
+	svc := &service{home: t.TempDir()}
+	if err := svc.ensureEngine(); err != nil {
+		t.Skipf("本机缺 acme.sh 运行依赖,跳过:%v", err)
+	}
+	ctx := context.Background()
+	for _, keyType := range []string{KeyTypeEC256, KeyTypeEC384, KeyTypeRSA2048, KeyTypeRSA3072, KeyTypeRSA4096} {
+		domain := strings.ReplaceAll(keyType, "-", "") + ".example.com"
+		if _, err := svc.runAcmesh(ctx, []string{"--create-domain-key", "-d", domain, "--keylength", acmeKeyLength(keyType)}, nil); err != nil {
+			t.Fatalf("%s:生成密钥失败:%v", keyType, err)
+		}
+		dir := ruleDomainDir(domain, keyType)
+		keyPEM, err := os.ReadFile(filepath.Join(svc.home, dir, domain+".key"))
+		if err != nil {
+			t.Fatalf("%s:规则目录 %s 下应有密钥文件:%v", keyType, dir, err)
+		}
+		if got := keyTypeOfLeaf(&x509.Certificate{PublicKey: parseGeneratedKey(t, keyPEM)}); got != keyType {
+			t.Fatalf("%s:生成的密钥应为该类型,得 %q", keyType, keyTypeOrUnknown(got))
+		}
+	}
+}
+
+// TestRealAcmeshRemoveBothDirs 用内嵌的真 acme.sh 离线验证删除证书时的清理:域名先后用过
+// 两种算法 → RSA 目录与 _ecc 目录的配置都被移出续期清单(不带 --ecc 只会移到 RSA 那份)。
+// 无 sh 的环境跳过。
+func TestRealAcmeshRemoveBothDirs(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("控制机无 sh,跳过")
+	}
+	svc := &service{home: t.TempDir()}
+	if err := svc.ensureEngine(); err != nil {
+		t.Skipf("本机缺 acme.sh 运行依赖,跳过:%v", err)
+	}
+	dirs := []string{"efg.com", "efg.com_ecc"}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(filepath.Join(svc.home, dir), 0o700); err != nil {
+			t.Fatalf("建目录:%v", err)
+		}
+		if err := os.WriteFile(filepath.Join(svc.home, dir, "efg.com.conf"), []byte("Le_Domain='efg.com'\n"), 0o600); err != nil {
+			t.Fatalf("写配置:%v", err)
+		}
+	}
+	svc.removeFromAcmesh(&Certificate{PrimaryDomain: "efg.com", KeyType: KeyTypeEC256})
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Join(svc.home, dir, "efg.com.conf")); !os.IsNotExist(err) {
+			t.Fatalf("%s 的配置应已移出续期清单(err=%v)", dir, err)
+		}
+	}
+}
+
+// parseGeneratedKey 解析 acme.sh 生成的私钥 PEM(EC PARAMETERS + SEC1 / PKCS#1 / PKCS#8 均可),
+// 返回公钥。
+func parseGeneratedKey(t *testing.T, keyPEM []byte) crypto.PublicKey {
+	t.Helper()
+	rest := keyPEM
+	var block *pem.Block
+	for {
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			t.Fatalf("无法解析私钥 PEM:\n%s", keyPEM)
+		}
+		if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+			if signer, ok := key.(crypto.Signer); ok {
+				return signer.Public()
+			}
+		}
+		if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+			return key.Public()
+		}
+		if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+			return key.Public()
+		}
+	}
+}
+
+// recordAcmeshScript 是假 acme.sh:把收到的参数逐行记到 $ACME_RECORD;仅当收到 --renew 时按
+// $ACME_RENEW_EXIT 退出(模拟 RENEW_SKIP),其余退出 0。
+const recordAcmeshScript = "#!/bin/sh\n" +
+	"printf '%s\\n' \"$@\" > \"$ACME_RECORD\"\n" +
+	"[ \"$3\" = \"--renew\" ] && exit \"${ACME_RENEW_EXIT:-0}\"\n" +
+	"exit 0\n"
+
+// TestRunIssueDecision 锁定「签发还是续期」的决策(走真实 exec 路径,假脚本记录参数):
+//   - 从未签发成功 → --issue(带 --force);
+//   - 库内证书算法 ≠ 目标算法(切换算法)→ --issue(纯数字位数 + --force);
+//   - 算法一致 → --renew(EC 带 --ecc);
+//   - 续期被跳过(home 无配置)→ 改 --issue 补回。
+//
+// 无 sh 的环境跳过。
+func TestRunIssueDecision(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("控制机无 sh,跳过")
+	}
+	home := t.TempDir()
+	record := filepath.Join(home, "argv.txt")
+	svc := &service{home: home}
+	if err := os.WriteFile(svc.scriptPath(), []byte(recordAcmeshScript), 0o700); err != nil {
+		t.Fatalf("写假脚本:%v", err)
+	}
+	run := func(c *Certificate, stored string, renewExit string) []string {
+		t.Helper()
+		env := [][2]string{{"ACME_RECORD", record}, {"ACME_RENEW_EXIT", renewExit}}
+		if err := svc.runIssue(context.Background(), c, stored, "dns_cf", env); err != nil {
+			t.Fatalf("runIssue: %v", err)
+		}
+		raw, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatalf("假脚本未记录参数:%v", err)
+		}
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		return lines[2:] // 头两行是 runAcmesh 固定加的 --home <home>
+	}
+	issued := &Certificate{
+		PrimaryDomain: "efg.com", Domains: []string{"efg.com"}, CA: CALetsEncrypt,
+		KeyType: KeyTypeRSA3072, LastIssuedAt: time.Now(),
+	}
+	wantIssue := []string{
+		"--issue", "--dns", "dns_cf", "-d", "efg.com",
+		"--keylength", "3072", "--server", caServerURL[CALetsEncrypt], "--force",
+	}
+
+	// 切换算法:库内是 EC-256,目标 RSA-3072 → 全新签发(不是 --renew)。
+	if got := run(issued, KeyTypeEC256, "0"); !slicesEqual(got, wantIssue) {
+		t.Fatalf("切换算法应全新签发: got %v", got)
+	}
+	// 算法一致 → 续期;RSA 不带 --ecc。
+	if got := run(issued, KeyTypeRSA3072, "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force"}) {
+		t.Fatalf("算法一致应续期: got %v", got)
+	}
+	// 从未签发成功 → 即便算法一致也全新签发。
+	fresh := *issued
+	fresh.LastIssuedAt = time.Time{}
+	if got := run(&fresh, KeyTypeRSA3072, "0"); !slicesEqual(got, wantIssue) {
+		t.Fatalf("从未签发应全新签发: got %v", got)
+	}
+	// EC 续期带 --ecc。
+	ec := *issued
+	ec.KeyType = KeyTypeEC384
+	if got := run(&ec, KeyTypeEC384, "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force", "--ecc"}) {
+		t.Fatalf("EC 续期应带 --ecc: got %v", got)
+	}
+	// 续期被跳过(home 无配置)→ 改全新签发补回。
+	if got := run(issued, KeyTypeRSA3072, "2"); !slicesEqual(got, wantIssue) {
+		t.Fatalf("续期被跳过应改全新签发: got %v", got)
+	}
+}
+
+// genSelfSigned 用给定签名器生成一张自签名证书,返回 (certPEM, keyPEM)。
+func genSelfSigned(t *testing.T, signer crypto.Signer) (string, string) {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "efg.com"},
+		DNSNames:     []string{"efg.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, signer.Public(), signer)
+	if err != nil {
+		t.Fatalf("生成自签名证书:%v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(signer)
+	if err != nil {
+		t.Fatalf("序列化私钥:%v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+}
+
+// TestKeyTypeOfLeaf 由证书公钥推导平台密钥类型(RSA 3072/4096 由 TestRealAcmeshKeyLength
+// 用 openssl 生成的密钥覆盖)。
+func TestKeyTypeOfLeaf(t *testing.T) {
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPub, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		pub  crypto.PublicKey
+		want string
+	}{
+		{"P-256", p256.Public(), KeyTypeEC256},
+		{"P-384", p384.Public(), KeyTypeEC384},
+		{"RSA-2048", rsa2048.Public(), KeyTypeRSA2048},
+		{"Ed25519", edPub, ""},
+	} {
+		if got := keyTypeOfLeaf(&x509.Certificate{PublicKey: tc.pub}); got != tc.want {
+			t.Fatalf("%s 应判为 %q,得 %q", tc.name, tc.want, got)
+		}
+	}
+}
+
+// TestIngestIssuedVerifiesKeyType 读回入库这一步的算法闸门与切换语义:
+//   - 产物就是目标算法 → 入库为 issued,库内证书被替换,detail 写明切换;
+//   - 产物是另一种算法(目录选错 / acme.sh 跳过后读回旧证书)→ 报 ErrReadBack 且不算
+//     切换成功,库内旧证书原样保留。
+func TestIngestIssuedVerifiesKeyType(t *testing.T) {
+	db := storetest.OpenDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, passSealer{}).(*service)
+	svc.SetHomeDir(t.TempDir())
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCert, oldKey := genSelfSigned(t, p256Key) // 库内现用:P-256
+	newCert, newKey := genSelfSigned(t, p384Key) // 新签发:P-384
+
+	// seed 落一张「库内是 P-256、目标算法为 target」的证书行(即切换算法刚落库后的状态)。
+	seed := func(id, domain, target string) *Certificate {
+		t.Helper()
+		c := &Certificate{
+			ID: id, PrimaryDomain: domain, Domains: []string{domain},
+			Source: SourceACME, CA: CALetsEncrypt, Validation: ValidationDNS, DNSProviderID: "p",
+			KeyType: target, AutoRenew: true, Status: StatusFailed,
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}
+		sealedCert, _ := svc.vault.SealSecret([]byte(oldCert))
+		sealedKey, _ := svc.vault.SealSecret([]byte(oldKey))
+		if err := svc.store.insertWithPEM(ctx, c, sealedCert, sealedKey); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+		return c
+	}
+	writeArtifacts := func(dir, certPEM, keyPEM, domain string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("建产物目录:%v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "fullchain.cer"), []byte(certPEM), 0o600); err != nil {
+			t.Fatalf("写 fullchain.cer:%v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, domain+".key"), []byte(keyPEM), 0o600); err != nil {
+			t.Fatalf("写私钥:%v", err)
+		}
+	}
+
+	// 切换成功:库内 P-256,目标 ec-384,_ecc 目录里是新签的 P-384。
+	seed("c-ok", "ok.efg.com", KeyTypeEC384)
+	if got := svc.storedKeyType(ctx, "c-ok"); got != KeyTypeEC256 {
+		t.Fatalf("库内证书现用算法应为 ec-256,得 %q", got)
+	}
+	writeArtifacts(filepath.Join(svc.homeDir(), "ok.efg.com_ecc"), newCert, newKey, "ok.efg.com")
+	c, err := svc.store.get(ctx, "c-ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ingestIssued(ctx, c, KeyTypeEC256); err != nil {
+		t.Fatalf("ingestIssued(切换成功): %v", err)
+	}
+	got, _ := svc.store.get(ctx, "c-ok")
+	if got.Status != StatusIssued || !strings.HasPrefix(got.StatusDetail, "已切换加密算法(ec-256 → ec-384)并重新签发") {
+		t.Fatalf("切换成功应 issued 且 detail 写明切换:%s / %q", got.Status, got.StatusDetail)
+	}
+	if certPEM, _, _ := svc.OpenCertPEM(ctx, "c-ok"); certPEM != strings.TrimSpace(newCert) {
+		t.Fatalf("库内证书应已被新签的 P-384 证书替换")
+	}
+
+	// 算法不符:目标 rsa-3072,但 RSA 目录里躺着的是旧的 P-256 证书(模拟读错目录)。
+	seed("c-bad", "bad.efg.com", KeyTypeRSA3072)
+	writeArtifacts(filepath.Join(svc.homeDir(), "bad.efg.com"), oldCert, oldKey, "bad.efg.com")
+	c, err = svc.store.get(ctx, "c-bad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = svc.ingestIssued(ctx, c, KeyTypeEC256)
+	if !errors.Is(err, ErrReadBack) || !strings.Contains(err.Error(), "算法与目标不符") || !strings.Contains(err.Error(), "现有证书继续生效") {
+		t.Fatalf("算法不符应报 ErrReadBack 并写明旧证书仍在生效,得 %v", err)
+	}
+	if got, _ = svc.store.get(ctx, "c-bad"); got.Status != StatusFailed {
+		t.Fatalf("算法不符不应被标记为成功:%s", got.Status)
+	}
+	// 与封存时的原文逐字节相同(含结尾换行),证明库内旧证书一个字节都没被动过。
+	if certPEM, _, _ := svc.OpenCertPEM(ctx, "c-bad"); certPEM != oldCert {
+		t.Fatalf("算法不符时库内旧证书应原样保留")
 	}
 }
 
@@ -552,4 +926,111 @@ func TestBackfillCleansCoveredCopies(t *testing.T) {
 			t.Fatalf("副本基域不应被回填搬回: %+v", c)
 		}
 	}
+}
+
+// slowResolver 在 Resolve 上拖 300ms(切换算法测试用:给 busy 检查留出确定性窗口);
+// secret 为空,签发协程最终以「凭据缺失」失败回写,不触 acme.sh。
+type slowResolver struct{ fakeResolver }
+
+func (slowResolver) Resolve(_ context.Context, _ string) (string, string, string, bool, error) {
+	time.Sleep(300 * time.Millisecond)
+	return "cloudflare", "", "", true, nil
+}
+
+// TestRenewSwitchKeyType:切换加密算法重新申请 —— keyType 非法 → ErrInvalidKeyType(不动
+// 库);与现值不同 → 先落库新算法再异步重新申请(pending);进行中一律 ErrBusy(含再次
+// 切换);同值 = 普通续期;manual 证书无算法可切,keyType 被忽略。
+func TestRenewSwitchKeyType(t *testing.T) {
+	db := storetest.OpenDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, passSealer{}).(*service)
+	svc.SetCredentialsResolver(&slowResolver{fakeResolver{zones: []string{"efg.com"}, provider: "cloudflare"}})
+	st := svc.store
+
+	mk := func(id, primary string, source string) {
+		c := &Certificate{
+			ID: id, PrimaryDomain: primary, Domains: []string{primary},
+			Source: source, CA: CALetsEncrypt, Validation: ValidationDNS,
+			DNSProviderID: "p", KeyType: KeyTypeEC256, AutoRenew: true,
+			Status: StatusIssued, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}
+		if err := st.insert(ctx, c); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	mk("c-acme", "switch.efg.com", SourceACME)
+	mk("c-manual", "manual.efg.com", SourceManual)
+
+	// 非法枚举 → ErrInvalidKeyType,key_type 不动。
+	if _, err := svc.Renew(ctx, "c-acme", "rsa-512"); err != ErrInvalidKeyType {
+		t.Fatalf("非法密钥类型应 ErrInvalidKeyType, got %v", err)
+	}
+	got, _ := st.get(ctx, "c-acme")
+	if got.KeyType != KeyTypeEC256 {
+		t.Fatalf("非法入参不应改 key_type: %q", got.KeyType)
+	}
+
+	// 切换算法 → 先落库 rsa-3072,再异步重新申请(Renew 返回占位协程启动前的快照,
+	// 状态等 markAttempt 落库后再断言;协程稍后失败回写)。
+	updated, err := svc.Renew(ctx, "c-acme", KeyTypeRSA3072)
+	if err != nil {
+		t.Fatalf("Renew(切换算法): %v", err)
+	}
+	if updated.KeyType != KeyTypeRSA3072 {
+		t.Fatalf("切换后 key_type 应为 rsa-3072: %q", updated.KeyType)
+	}
+	waitCertStatus(t, st, ctx, "c-acme", StatusPending)
+	// 进行中:普通续期与再次切换都 → ErrBusy。
+	if _, err := svc.Renew(ctx, "c-acme", ""); err != ErrBusy {
+		t.Fatalf("进行中续期应 ErrBusy, got %v", err)
+	}
+	if _, err := svc.Renew(ctx, "c-acme", KeyTypeRSA4096); err != ErrBusy {
+		t.Fatalf("进行中切换应 ErrBusy, got %v", err)
+	}
+	// 被拒的切换不留半截改动:key_type 仍是上一步落库的 rsa-3072。
+	if got, _ := st.get(ctx, "c-acme"); got.KeyType != KeyTypeRSA3072 {
+		t.Fatalf("被拒的切换不应改 key_type: %q", got.KeyType)
+	}
+	waitCertStatus(t, st, ctx, "c-acme", StatusFailed)
+
+	// 同算法值 = 普通续期(再次异步执行;先等上一步的 in-flight 锁释放 —— markFailed
+	// 落库与 inflightRemove 之间有窗口,立即可能让 Renew 误吃 ErrBusy)。
+	waitInflightReleased(t, svc, "c-acme")
+	if _, err := svc.Renew(ctx, "c-acme", KeyTypeRSA3072); err != nil {
+		t.Fatalf("Renew(同算法续期): %v", err)
+	}
+	waitCertStatus(t, st, ctx, "c-acme", StatusFailed)
+
+	// manual:keyType 被忽略(无算法可切),同步重新下发不报错。
+	if _, err := svc.Renew(ctx, "c-manual", KeyTypeRSA4096); err != nil {
+		t.Fatalf("manual 忽略 keyType 应不报错: %v", err)
+	}
+}
+
+// waitCertStatus 等异步签发/续期协程把状态推进到期望值,避免测试结束后写已关闭的库。
+func waitCertStatus(t *testing.T, st *Store, ctx context.Context, id, status string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := st.get(ctx, id)
+		if err == nil && c.Status == status {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("证书 %s 未在期限内落定为 %s", id, status)
+}
+
+// waitInflightReleased 等证书的 in-flight 锁释放:runAsync 协程里 markFailed 落库在
+// inflightRemove(defer)之前,轮询到终态后锁可能仍未释放,下一步 Renew 会误吃 ErrBusy。
+func waitInflightReleased(t *testing.T, svc *service, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !svc.inflightHas(id) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("证书 %s 的 in-flight 锁未在期限内释放", id)
 }

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -100,7 +101,7 @@ func writeCertMgmtError(w http.ResponseWriter, err error) {
 	case errors.Is(err, certmgmt.ErrInvalidCA):
 		writeError(w, http.StatusBadRequest, "invalid_cert_input", "CA 只支持 letsencrypt / zerossl / buypass")
 	case errors.Is(err, certmgmt.ErrInvalidKeyType):
-		writeError(w, http.StatusBadRequest, "invalid_cert_input", "密钥类型只支持 ec-256 / ec-384 / rsa-2048")
+		writeError(w, http.StatusBadRequest, "invalid_cert_input", "密钥类型只支持 ec-256 / ec-384 / rsa-2048 / rsa-3072 / rsa-4096")
 	case errors.Is(err, certmgmt.ErrInvalidCert):
 		writeError(w, http.StatusBadRequest, "invalid_cert", "证书/私钥 PEM 非法或两者不配对")
 	case errors.Is(err, certmgmt.ErrBusy):
@@ -245,21 +246,37 @@ func makeImportCertHandler(svc certmgmt.Service, aud audit.Recorder) http.Handle
 }
 
 // makeRenewCertHandler 返回 POST /api/certmgmt/certs/{id}/renew(acme:异步重签;manual:同步重新下发)。
+// 请求体可选 {"keyType":"rsa-3072"}:非空且与现值不同 → 切换加密算法后重新申请(全新签发);
+// 空请求体/缺字段 = 普通续期。
 func makeRenewCertHandler(svc certmgmt.Service, aud audit.Recorder) http.HandlerFunc {
+	type request struct {
+		KeyType string `json:"keyType"`
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusServiceUnavailable, "internal", "证书管理未初始化")
 			return
 		}
 		id := chi.URLParam(r, "id")
-		c, err := svc.Renew(r.Context(), id)
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+		var req request
+		// 空请求体(io.EOF)= 普通续期,不算格式错误(既有客户端就不带 body)。
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "bad_request", "请求体格式错误")
+			return
+		}
+		c, err := svc.Renew(r.Context(), id, req.KeyType)
 		if err != nil {
+			recordAudit(r.Context(), aud, audit.Entry{
+				Actor: auditActor, Action: auditActionCertRenew, TargetType: auditTargetCertMgmt,
+				TargetID: id, Detail: map[string]any{"ok": false, "keyType": req.KeyType}, IP: clientIP(r),
+			})
 			writeCertMgmtError(w, err)
 			return
 		}
 		recordAudit(r.Context(), aud, audit.Entry{
 			Actor: auditActor, Action: auditActionCertRenew, TargetType: auditTargetCertMgmt,
-			TargetID: id, Detail: map[string]any{"ok": true, "primaryDomain": c.PrimaryDomain}, IP: clientIP(r),
+			TargetID: id, Detail: map[string]any{"ok": true, "primaryDomain": c.PrimaryDomain, "keyType": c.KeyType}, IP: clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, toCertDTO(*c))
 	}

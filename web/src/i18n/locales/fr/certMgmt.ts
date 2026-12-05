@@ -65,6 +65,19 @@ export default {
   delBody: 'Le certificat de {domain} sera supprimé et le renouvellement automatique arrêté ; les domaines de base de la passerelle qui l\'utilisent repasseront en HTTP seul.',
   delConfirm: 'Supprimer',
 
+  // Réémettre avec un autre algorithme de clé (acme ; remplace le certificat existant)
+  rekey: {
+    title: "Changer d'algorithme et réémettre",
+    domain: 'Domaine du certificat',
+    current: 'Algorithme actuel',
+    new: 'Nouvel algorithme',
+    submit: 'Réémettre',
+    submitting: 'Envoi…',
+    submitted: 'Réémission soumise — émission en cours',
+    fail: 'Échec de la réémission avec le nouvel algorithme',
+    hint: "Tous les domaines seront réémis avec le nouvel algorithme et le certificat actuel sera remplacé ; pendant l'émission, le certificat actuel reste en service, et la passerelle et les cibles de déploiement sont mises à jour automatiquement en cas de succès.",
+  },
+
   pollHint: 'Des certificats sont en cours d\'émission/renouvellement — actualisation automatique…',
 
   create: {

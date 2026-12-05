@@ -65,6 +65,19 @@ export default {
   delBody: 'Se eliminará el certificado de {domain} y se detendrá la renovación automática; los dominios base de la pasarela que lo usen volverán a solo HTTP.',
   delConfirm: 'Eliminar',
 
+  // Reemitir con otro algoritmo de clave (acme; emisión nueva que sustituye el certificado)
+  rekey: {
+    title: 'Cambiar algoritmo y reemitir',
+    domain: 'Dominio del certificado',
+    current: 'Algoritmo actual',
+    new: 'Nuevo algoritmo',
+    submit: 'Reemitir',
+    submitting: 'Enviando…',
+    submitted: 'Reemisión enviada — emisión en curso',
+    fail: 'Error al reemitir con el nuevo algoritmo',
+    hint: 'Todos los dominios se reemitirán con el nuevo algoritmo y se sustituirá el certificado actual; durante la emisión el certificado actual sigue activo, y la pasarela y los destinos de despliegue se actualizan automáticamente al terminar.',
+  },
+
   pollHint: 'Hay certificados emitiéndose/renovándose — actualizando automáticamente…',
 
   create: {

@@ -84,13 +84,19 @@ func TestCertStoreRoundtrip(t *testing.T) {
 			t.Fatalf("markFailed 后状态不符: %+v", got)
 		}
 
-		// 自动续期开关 + 列表。
+		// 自动续期开关 + 切换密钥类型 + 列表。
 		if err := s.setAutoRenew(ctx, c.ID, false); err != nil {
 			t.Fatalf("setAutoRenew: %v", err)
 		}
+		if err := s.setKeyType(ctx, c.ID, KeyTypeRSA3072); err != nil {
+			t.Fatalf("setKeyType: %v", err)
+		}
+		if err := s.setKeyType(ctx, "cert-nope", KeyTypeRSA4096); err != ErrNotFound {
+			t.Fatalf("setKeyType 行不存在应 ErrNotFound, got %v", err)
+		}
 		list, err := s.list(ctx)
-		if err != nil || len(list) != 1 || list[0].AutoRenew {
-			t.Fatalf("list/setAutoRenew 不符: %v %+v", err, list)
+		if err != nil || len(list) != 1 || list[0].AutoRenew || list[0].KeyType != KeyTypeRSA3072 {
+			t.Fatalf("list/setAutoRenew/setKeyType 不符: %v %+v", err, list)
 		}
 
 		// 删除。

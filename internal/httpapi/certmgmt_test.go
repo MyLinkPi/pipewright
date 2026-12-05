@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/huangchengsir/pipewright/internal/auth"
 	"github.com/huangchengsir/pipewright/internal/certmgmt"
@@ -265,6 +266,104 @@ func TestCertMgmtImportFlow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest || badCode != "invalid_cert" {
 		t.Fatalf("非法 PEM 应 400/invalid_cert:%d/%s", resp.StatusCode, badCode)
+	}
+}
+
+// TestCertMgmtRenewKeyType:renew 请求体可选 {"keyType"} —— 非法枚举 → 400 invalid_cert_input;
+// 合法切换 → 200 且返回行带新算法(切换后异步重新申请);空请求体 = 普通续期 → 200。
+func TestCertMgmtRenewKeyType(t *testing.T) {
+	srv, _, _ := setupCertMgmtServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	// 建 ACME 证书(fake resolver 不真签发,pending 行足够断言)。
+	resp := doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs", csrf,
+		`{"primaryDomain":"a.example.com","dnsProviderId":"prov-1"}`)
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || created.ID == "" {
+		t.Fatalf("创建应 201:%d %+v", resp.StatusCode, created)
+	}
+	certURL := srv.URL + "/api/certmgmt/certs/" + created.ID
+	renewURL := certURL + "/renew"
+
+	// 非法 keyType → 400 invalid_cert_input(纯入参校验,不看 in-flight 锁)。
+	resp = doJSON(t, client, http.MethodPost, renewURL, csrf, `{"keyType":"rsa-512"}`)
+	code := certErrCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || code != "invalid_cert_input" {
+		t.Fatalf("非法 keyType 应 400/invalid_cert_input:%d/%s", resp.StatusCode, code)
+	}
+
+	// create 的异步签发协程持有 in-flight 锁:不等它落定就切换算法会 409 cert_busy。
+	waitCertSettled(t, client, certURL)
+
+	// 合法切换 → 200,返回行 keyType 已切换。
+	resp = postRenewUntilIdle(t, client, csrf, renewURL, `{"keyType":"rsa-3072"}`)
+	var renewed struct {
+		KeyType string `json:"keyType"`
+		Status  string `json:"status"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&renewed)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || renewed.KeyType != "rsa-3072" {
+		t.Fatalf("切换算法应 200/keyType=rsa-3072:%d %+v", resp.StatusCode, renewed)
+	}
+
+	// 等切换的异步协程落定;空请求体 = 普通续期 → 200。
+	waitCertSettled(t, client, certURL)
+	resp = postRenewUntilIdle(t, client, csrf, renewURL, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("空请求体续期应 200:%d", resp.StatusCode)
+	}
+	// 收尾:等这次续期的协程落定,不让它写到测试清理后已关闭的库。
+	waitCertSettled(t, client, certURL)
+}
+
+// waitCertSettled 轮询 GET 直到证书稳定在终态(fake resolver 下签发协程必以 failed 落定):
+// 连续 3 次读到非 pending 才算数 —— renew 刚返回时读到的可能是上一轮留下的 failed,新协程
+// 还没把它改回 pending。异步签发/续期协程持有 in-flight 锁,未落定时发 renew 会 409 cert_busy。
+func waitCertSettled(t *testing.T, client *http.Client, certURL string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	stable := 0
+	for time.Now().Before(deadline) {
+		resp := doJSON(t, client, http.MethodGet, certURL, "", "")
+		var cur struct {
+			Status string `json:"status"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&cur)
+		resp.Body.Close()
+		if cur.Status == "pending" || cur.Status == "" {
+			stable = 0
+		} else if stable++; stable >= 3 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("证书 %s 的异步协程未在期限内落定", certURL)
+}
+
+// postRenewUntilIdle 发 renew 并返回 200 的响应(响应体留给调用方);409 cert_busy 则重试。
+// 即便已轮询到终态仍可能吃 409:失败协程的 markFailed 落库在 in-flight 锁释放(defer)
+// 之前。被 409 拒绝的请求不留任何改动(切换算法先占位后落库),重试是安全的。
+func postRenewUntilIdle(t *testing.T, client *http.Client, csrf, renewURL, body string) *http.Response {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp := doJSON(t, client, http.MethodPost, renewURL, csrf, body)
+		if resp.StatusCode == http.StatusOK {
+			return resp
+		}
+		status := resp.StatusCode
+		resp.Body.Close()
+		if status != http.StatusConflict || time.Now().After(deadline) {
+			t.Fatalf("renew 应 200,得 %d", status)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

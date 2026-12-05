@@ -9,7 +9,7 @@
  * POST   /api/certmgmt/certs                 → Cert               (CSRF;201,异步签发,返回 pending 行)
  * POST   /api/certmgmt/certs/import          → Cert               (CSRF;201,同步导入)
  * GET    /api/certmgmt/certs/{id}            → Cert
- * POST   /api/certmgmt/certs/{id}/renew      → Cert               (CSRF;acme 异步重签 / manual 同步重新下发)
+ * POST   /api/certmgmt/certs/{id}/renew      → Cert               (CSRF;acme 异步重签 / manual 同步重新下发;可选 {keyType} 切换加密算法重新申请)
  * POST   /api/certmgmt/certs/{id}/auto-renew → Cert               (CSRF)
  * DELETE /api/certmgmt/certs/{id}            → { ok }             (CSRF)
  * GET    /api/certmgmt/engine                → CertEngine
@@ -29,7 +29,7 @@ export type CertSource = 'acme' | 'manual'
 export type CertValidation = 'dns' | 'manual'
 export type CertStatus = 'pending' | 'issued' | 'failed'
 export type CertCA = 'letsencrypt' | 'zerossl' | 'buypass'
-export type CertKeyType = 'ec-256' | 'ec-384' | 'rsa-2048'
+export type CertKeyType = 'ec-256' | 'ec-384' | 'rsa-2048' | 'rsa-3072' | 'rsa-4096'
 
 /** 一张证书(时间均为 RFC3339;空串 = 未知)。 */
 export interface Cert {
@@ -88,8 +88,13 @@ export const createCert = (input: CertCreateInput): Promise<Cert> =>
 export const importCert = (input: CertImportInput): Promise<Cert> =>
   http.post('/api/certmgmt/certs/import', input)
 
-export const renewCert = (id: string): Promise<Cert> =>
-  http.post(`/api/certmgmt/certs/${encodeURIComponent(id)}/renew`)
+/** 续期入参:keyType 非空且与现值不同 = 切换加密算法重新申请(全新签发);缺省 = 普通续期。 */
+export interface CertRenewInput {
+  keyType?: CertKeyType
+}
+
+export const renewCert = (id: string, input?: CertRenewInput): Promise<Cert> =>
+  http.post(`/api/certmgmt/certs/${encodeURIComponent(id)}/renew`, input?.keyType ? input : undefined)
 
 export const deleteCert = (id: string): Promise<{ ok: boolean }> =>
   http.delete(`/api/certmgmt/certs/${encodeURIComponent(id)}`)

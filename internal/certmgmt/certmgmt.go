@@ -24,9 +24,12 @@ package certmgmt
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -81,6 +84,8 @@ const (
 	KeyTypeEC256   = "ec-256"
 	KeyTypeEC384   = "ec-384"
 	KeyTypeRSA2048 = "rsa-2048"
+	KeyTypeRSA3072 = "rsa-3072"
+	KeyTypeRSA4096 = "rsa-4096"
 )
 
 // 领域错误(httpapi 层映射状态码;错误体绝不含敏感信息)。
@@ -135,7 +140,7 @@ type Certificate struct {
 	CA            string    // letsencrypt | zerossl | buypass(manual 为空)
 	Validation    string    // dns | manual
 	DNSProviderID string    // DNS-01 凭据来源(acme 必填)
-	KeyType       string    // ec-256 | ec-384 | rsa-2048
+	KeyType       string    // ec-256 | ec-384 | rsa-2048 | rsa-3072 | rsa-4096
 	AutoRenew     bool      // 平台 Sweeper 是否自动续期(仅 acme 有意义)
 	Status        string    // pending | issued | failed
 	StatusDetail  string    // 人话:进行中说明 / 失败原因 / 下发提示
@@ -163,7 +168,7 @@ type CreateInput struct {
 	Domains       []string // 附加 SAN(可含通配符;自动并入主域、去重)
 	DNSProviderID string   // 必填:DNS-01 凭据来源
 	CA            string   // letsencrypt(默认)| zerossl | buypass
-	KeyType       string   // ec-256(默认)| ec-384 | rsa-2048
+	KeyType       string   // ec-256(默认)| ec-384 | rsa-2048 | rsa-3072 | rsa-4096
 	AutoRenew     bool     // 默认开
 }
 
@@ -230,8 +235,9 @@ type Service interface {
 	Create(ctx context.Context, in CreateInput) (*Certificate, error)
 	// Import 校验并解析 PEM → 密文落库(issued)→ 同步网关(失败不丢证书,记入 detail)。
 	Import(ctx context.Context, in ImportInput) (*Certificate, error)
-	// Renew 立即续期(acme:--force 重签;manual:按密文重新下发网关),异步执行,立即返回。
-	Renew(ctx context.Context, id string) (*Certificate, error)
+	// Renew 立即续期(acme:--force 重签;keyType 非空且与现值不同 → 先切换加密算法再
+	// 全新签发;manual:按密文重新下发网关,同步执行,keyType 忽略),异步执行,立即返回。
+	Renew(ctx context.Context, id, keyType string) (*Certificate, error)
 	// Delete 删除证书(acme 先 acme.sh --remove 停续期;正被某基域使用(内容一致)则清空该基域)。
 	Delete(ctx context.Context, id string) error
 	// SetAutoRenew 开/关自动续期。
@@ -409,11 +415,17 @@ func (s *service) Import(ctx context.Context, in ImportInput) (*Certificate, err
 
 // ---------- 续期 / 重新下发 ----------
 
-// Renew 立即触发:acme 证书 → --force 重签;manual 证书 → 按库内密文重新下发网关(同步执行)。
-func (s *service) Renew(ctx context.Context, id string) (*Certificate, error) {
+// Renew 立即触发:acme 证书 → 重签(keyType 非空且与现值不同 = 切换加密算法:把目标算法
+// 落库,签发协程按「库内证书算法 ≠ 目标算法」全新签发;同值 = 普通续期);manual 证书 →
+// 按库内密文重新下发网关(同步执行,keyType 无算法可切,忽略)。
+func (s *service) Renew(ctx context.Context, id, keyType string) (*Certificate, error) {
 	c, err := s.store.get(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	keyType = strings.ToLower(strings.TrimSpace(keyType))
+	if keyType != "" && !validKeyType(keyType) {
+		return nil, ErrInvalidKeyType
 	}
 	if c.Source != SourceACME {
 		if hint := s.syncGateway(ctx, id); hint != "" {
@@ -434,10 +446,24 @@ func (s *service) Renew(ctx context.Context, id string) (*Certificate, error) {
 	if c.DNSProviderID == "" || s.dns == nil {
 		return nil, ErrNoDNSProvider
 	}
+	issue := func(ctx context.Context) error {
+		return s.issueCert(ctx, id) // issue/renew 同路径;签发还是续期由库内证书算法决定
+	}
+	if keyType != "" && keyType != c.KeyType {
+		// 切换算法:先原子占位、占位成功后才落库目标算法 —— 被拒(ErrBusy)的请求绝不
+		// 留下半截改动;落库失败则释放占位,不让证书卡成「进行中」。
+		if !s.inflightAdd(id) {
+			return nil, ErrBusy
+		}
+		if err := s.store.setKeyType(ctx, id, keyType); err != nil {
+			s.inflightRemove(id)
+			return nil, err
+		}
+		s.startAsync(id, "切换算法重新申请中…", issue)
+		return s.store.get(ctx, id)
+	}
 	// runAsync 内 inflightAdd 原子占位:占位失败 = 已有签发/续期在进行中 → ErrBusy。
-	if !s.runAsync(id, "续期中…", func(ctx context.Context) error {
-		return s.issueCert(ctx, id) // issue/renew 同路径;renewOp 由「是否签发过」推导
-	}) {
+	if !s.runAsync(id, "续期中…", issue) {
 		return nil, ErrBusy
 	}
 	return s.store.get(ctx, id)
@@ -528,6 +554,13 @@ func (s *service) runAsync(id, phase string, fn func(ctx context.Context) error)
 	if !s.inflightAdd(id) {
 		return false
 	}
+	s.startAsync(id, phase, fn)
+	return true
+}
+
+// startAsync 在已持有 in-flight 锁(inflightAdd 成功)的前提下启动异步协程,协程退出时
+// 释放锁。供「占位与落库必须原子」的调用方(切换算法)先 inflightAdd 再自行写库后使用。
+func (s *service) startAsync(id, phase string, fn func(ctx context.Context) error) {
 	go func() {
 		defer s.inflightRemove(id)
 		_ = s.store.markAttempt(context.Background(), id, phase)
@@ -539,10 +572,9 @@ func (s *service) runAsync(id, phase string, fn func(ctx context.Context) error)
 			s.logf("[certmgmt] 证书 %s 失败:%s", id, detail)
 		}
 	}()
-	return true
 }
 
-// issueCert 是签发/续期的主编排:凭据 → 引擎 → acme.sh → 读回 → 落库 → 同步网关。
+// issueCert 是签发/续期的主编排:凭据 → 引擎 → acme.sh → 读回入库(ingestIssued)→ 同步网关。
 func (s *service) issueCert(ctx context.Context, id string) error {
 	c, err := s.store.get(ctx, id)
 	if err != nil {
@@ -551,60 +583,86 @@ func (s *service) issueCert(ctx context.Context, id string) error {
 	if s.vault == nil {
 		return target.ErrVaultUnconfigured
 	}
+	// 库内证书现用算法(空 = 尚无证书):与目标算法不同 = 本次是切换加密算法,全新签发。
+	prev := s.storedKeyType(ctx, id)
 	pt, apiID, secret, ok, err := s.dns.Resolve(ctx, c.DNSProviderID)
 	if err != nil {
-		return err
+		return switchFail(prev, c, err)
 	}
 	if !ok || secret == "" {
-		return fmt.Errorf("%w:DNS 提供商不可用或凭据缺失", ErrInvalidDNSProvider)
+		return switchFail(prev, c, fmt.Errorf("%w:DNS 提供商不可用或凭据缺失", ErrInvalidDNSProvider))
 	}
 
 	// 安装/校验本地引擎(嵌入脚本缺失则释放,依赖缺失报人话错误)。
 	if err := s.ensureEngine(); err != nil {
-		return err
+		return switchFail(prev, c, err)
 	}
 
 	// 签发/续期同路径:凭据经进程环境变量传递,绝不进命令行/日志。
-	if err := s.runIssue(ctx, c, dnsAPIName(pt), dnsEnvFor(pt, apiID, secret)); err != nil {
-		return err
+	if err := s.runIssue(ctx, c, prev, dnsAPIName(pt), dnsEnvFor(pt, apiID, secret)); err != nil {
+		return switchFail(prev, c, err)
 	}
+	return s.ingestIssued(ctx, c, prev)
+}
+
+// ingestIssued 读回本地签发产物并入库:校验配对与算法 → 密文落库(issued)→ 同步网关 /
+// 平台 HTTPS / 部署目标。prev 是本次执行前库内证书的算法(空 = 此前无证书):非空且 ≠
+// 目标算法 = 本次是切换加密算法。
+func (s *service) ingestIssued(ctx context.Context, c *Certificate, prev string) error {
 	certPEM, keyPEM, err := s.readBackCert(c.PrimaryDomain, c.KeyType)
 	if err != nil {
-		return err
+		return switchFail(prev, c, err)
 	}
 	leaf := validatePEMPair(certPEM, keyPEM)
 	if leaf == nil {
-		return fmt.Errorf("%w:acme.sh 产物校验失败(证书/私钥不配对)", ErrReadBack)
+		return switchFail(prev, c, fmt.Errorf("%w:acme.sh 产物校验失败(证书/私钥不配对)", ErrReadBack))
+	}
+	// 读回的证书必须就是目标算法:目录选错时读回的可能是另一种算法的旧证书,绝不当成
+	// 新签发入库(否则 key_type 与实际证书不符,后续续期会沿错误目录续下去)。
+	if got := keyTypeOfLeaf(leaf); got != c.KeyType {
+		return switchFail(prev, c, fmt.Errorf("%w:acme.sh 产物算法与目标不符(目标 %s,实际 %s)",
+			ErrReadBack, c.KeyType, keyTypeOrUnknown(got)))
 	}
 	meta := leafMeta(leaf)
 	sealedCert, err := s.vault.SealSecret([]byte(certPEM))
 	if err != nil {
-		return err
+		return switchFail(prev, c, err)
 	}
 	sealedKey, err := s.vault.SealSecret([]byte(keyPEM))
 	if err != nil {
-		return err
+		return switchFail(prev, c, err)
 	}
 	detail := "签发成功"
-	if !c.LastIssuedAt.IsZero() {
+	switch {
+	case prev != "" && prev != c.KeyType:
+		detail = fmt.Sprintf("已切换加密算法(%s → %s)并重新签发", prev, c.KeyType)
+	case !c.LastIssuedAt.IsZero():
 		detail = "续期成功"
 	}
-	if err := s.store.markIssued(ctx, id, sealedCert, sealedKey, meta, detail); err != nil {
-		return err
+	if err := s.store.markIssued(ctx, c.ID, sealedCert, sealedKey, meta, detail); err != nil {
+		return switchFail(prev, c, err)
 	}
 	// 同步网关 best-effort:失败不回滚签发结果,记入 detail 供 UI 提示。
-	if hint := s.syncGateway(ctx, id); hint != "" {
-		_ = s.store.appendStatusDetail(ctx, id, hint)
+	if hint := s.syncGateway(ctx, c.ID); hint != "" {
+		_ = s.store.appendStatusDetail(ctx, c.ID, hint)
 	}
 	// 平台 HTTPS(宿主 nginx)联动下发,同样 best-effort。
-	if hint := s.syncPlatformHTTPS(ctx, id); hint != "" {
-		_ = s.store.appendStatusDetail(ctx, id, hint)
+	if hint := s.syncPlatformHTTPS(ctx, c.ID); hint != "" {
+		_ = s.store.appendStatusDetail(ctx, c.ID, hint)
 	}
 	// 证书部署目标(远程机器)联动下发,同样 best-effort(续期后自动部署的核心路径)。
-	if hint := s.syncCertDeploys(ctx, id); hint != "" {
-		_ = s.store.appendStatusDetail(ctx, id, hint)
+	if hint := s.syncCertDeploys(ctx, c.ID); hint != "" {
+		_ = s.store.appendStatusDetail(ctx, c.ID, hint)
 	}
 	return nil
+}
+
+// switchFail 给切换加密算法过程中的失败包一层人话:现有证书仍在生效(非切换场景原样返回)。
+func switchFail(prev string, c *Certificate, err error) error {
+	if prev == "" || prev == c.KeyType {
+		return err
+	}
+	return fmt.Errorf("切换加密算法(%s → %s)未成功,现有证书继续生效:%w", prev, c.KeyType, err)
 }
 
 // syncGateway 把证书下发给所有被覆盖的网关基域(解密 → sink.UploadCert,其内部 apply+reload)。
@@ -884,6 +942,15 @@ var wildcardDomainRe = regexp.MustCompile(`^\*\.([a-z0-9]([a-z0-9-]{0,61}[a-z0-9
 
 func newID() string { return "cert-" + uuid.NewString() }
 
+// validKeyType 报告密钥类型枚举是否合法(创建与切换算法重新申请共用)。
+func validKeyType(keyType string) bool {
+	switch keyType {
+	case KeyTypeEC256, KeyTypeEC384, KeyTypeRSA2048, KeyTypeRSA3072, KeyTypeRSA4096:
+		return true
+	}
+	return false
+}
+
 // normalizeCreate 整形创建入参:小写去空白、附加域名去重(剔除主域)、CA/密钥类型补默认。
 func normalizeCreate(in CreateInput) CreateInput {
 	in.PrimaryDomain = strings.ToLower(strings.TrimSpace(in.PrimaryDomain))
@@ -933,9 +1000,7 @@ func (s *service) validateCreate(ctx context.Context, in CreateInput) error {
 	if _, ok := caServerURL[in.CA]; !ok {
 		return ErrInvalidCA
 	}
-	switch in.KeyType {
-	case KeyTypeEC256, KeyTypeEC384, KeyTypeRSA2048:
-	default:
+	if !validKeyType(in.KeyType) {
 		return ErrInvalidKeyType
 	}
 	// DNS-01 必备:提供商存在 + 类型合法 + 每个域名都落在其托管的根区下
@@ -1048,6 +1113,76 @@ func validatePEMPair(certPEM, keyPEM string) *x509.Certificate {
 		return nil
 	}
 	return leaf
+}
+
+// leafFromPEM 解析 PEM 证书链里的首个证书(叶子);非法返回 nil。
+func leafFromPEM(certPEM string) *x509.Certificate {
+	rest := []byte(certPEM)
+	var block *pem.Block
+	for {
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			return nil
+		}
+		if block.Type == "CERTIFICATE" {
+			break
+		}
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	return leaf
+}
+
+// keyTypeOfLeaf 由叶子证书公钥推导平台密钥类型枚举;无法归类返回空串。
+func keyTypeOfLeaf(leaf *x509.Certificate) string {
+	switch pub := leaf.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		if pub.Curve == nil {
+			return ""
+		}
+		switch pub.Curve.Params().Name {
+		case "P-256":
+			return KeyTypeEC256
+		case "P-384":
+			return KeyTypeEC384
+		}
+	case *rsa.PublicKey:
+		switch pub.N.BitLen() {
+		case 2048:
+			return KeyTypeRSA2048
+		case 3072:
+			return KeyTypeRSA3072
+		case 4096:
+			return KeyTypeRSA4096
+		}
+	}
+	return ""
+}
+
+// keyTypeOrUnknown 是 keyTypeOfLeaf 结果的展示用兜底(空串 = 未知算法)。
+func keyTypeOrUnknown(keyType string) string {
+	if keyType == "" {
+		return "未知"
+	}
+	return keyType
+}
+
+// storedKeyType 返回库内密文证书实际使用的密钥类型(空串 = 无密文 / 解密失败 / 无法归类)。
+func (s *service) storedKeyType(ctx context.Context, id string) string {
+	if s.vault == nil {
+		return ""
+	}
+	sealed, _, ok, err := s.store.getSealed(ctx, id)
+	if err != nil || !ok {
+		return ""
+	}
+	certPEM, err := s.vault.OpenSecret(sealed)
+	if err != nil {
+		return ""
+	}
+	return keyTypeOfLeaf(leafFromPEM(string(certPEM)))
 }
 
 // leafMeta 提取叶子证书元数据(subject/issuer CN 优先,有效期 UTC)。

@@ -156,10 +156,11 @@ func (s *service) acmeVersion() string {
 // 本次不重复向 CA 下单("Domains not changed. Skipping." 分支的退出方式)。
 const acmeExitRenewSkip = 2
 
-// errRenewSkip 对应 acme.sh 的 RENEW_SKIP 退出:不是失败 —— 所求证书已在上一次成功
-// 签发的 home 里(典型场景:LE 侧已出证,但平台读回/入库环节失败,DB 无签发记录,
-// 重试时 acme.sh 判定未到期而跳过)。调用方应直接进入读回补记。
-var errRenewSkip = errors.New("certmgmt: acme.sh 跳过签发(证书已存在且在有效期内)")
+// errRenewSkip 对应 acme.sh 的 RENEW_SKIP 退出(退出码 2):不是失败 —— 平台的签发恒带
+// --force,acme.sh 只会在续期时因「该域名不在 home 的签发清单里」跳过("'X' is not an
+// issued domain"):典型场景是 acme home 被清空/迁移而 DB 仍有签发记录。runIssue 据此改走
+// 全新签发补回。
+var errRenewSkip = errors.New("certmgmt: acme.sh 跳过执行(域名不在 acme home 的签发清单里)")
 
 // runAcmesh 在本地以参数数组运行 acme.sh(绝不拼 shell);extraEnv 追加到进程环境
 // (DNS 凭据走这里,不进命令行/日志)。返回 stdout;退出码 2 → errRenewSkip,
@@ -196,6 +197,9 @@ func (s *service) runAcmesh(ctx context.Context, args []string, extraEnv [][2]st
 }
 
 // issueArgs 构造签发的 acme.sh 参数(纯函数,golden 可测;值均已过白名单校验)。
+// 恒带 --force:签不签由平台状态机决定,不让 acme.sh 因「域名未变且未到期」跳过 ——
+// 同族切换算法(如 ec-256 → ec-384)落在同一产物目录,不带 --force 时 acme.sh 直接
+// 跳过,读回的还是旧算法证书。
 func issueArgs(c *Certificate, dnsAPI string) []string {
 	args := []string{"--issue", "--dns", dnsAPI, "-d", c.PrimaryDomain}
 	for _, d := range c.Domains {
@@ -205,38 +209,78 @@ func issueArgs(c *Certificate, dnsAPI string) []string {
 		args = append(args, "-d", d)
 	}
 	return append(args,
-		"--keylength", c.KeyType,
+		"--keylength", acmeKeyLength(c.KeyType),
 		"--server", caServerURL[c.CA],
+		"--force",
 	)
 }
 
-// renewArgs 构造续期参数(域配置已持久化在 home 下;--force 由平台续期窗口决定,不让
-// acme.sh 自己判断是否到期)。
-func renewArgs(c *Certificate) []string {
-	return []string{"--renew", "-d", c.PrimaryDomain, "--force"}
+// acmeKeyLength 把平台密钥类型枚举翻译为 acme.sh --keylength 取值:ec-* 原样,rsa-* 取位数。
+// acme.sh 的 RSA 长度只认纯数字(2048/3072/4096/8192),"rsa-3072" 会被当成 EC 曲线名,
+// 生成密钥时报 "Error encountered for ECC key named rsa-3072",签发必然失败。
+func acmeKeyLength(keyType string) string {
+	return strings.TrimPrefix(keyType, "rsa-")
 }
 
-// runIssue 执行一次签发/续期:已成功签发过 → 续期,否则签发(同一条路径,状态机驱动)。
-// errRenewSkip 不视为失败:所求证书已在 home 里(上次 CA 出证成功但平台未记录),
-// 返回 nil 让调用方直接读回补记,不重复向 CA 下单(也不烧重复证书速率限额)。
-func (s *service) runIssue(ctx context.Context, c *Certificate, dnsAPI string, dnsEnv [][2]string) error {
-	args := renewArgs(c)
-	if c.LastIssuedAt.IsZero() {
-		args = issueArgs(c, dnsAPI)
+// renewArgs 构造续期参数(域配置已持久化在 home 下;--force 由平台续期窗口决定,不让
+// acme.sh 自己判断是否到期)。EC 证书带 --ecc:不带时 acme.sh 默认操作 RSA 目录,仅当
+// RSA 目录不存在才回退到 _ecc;同一域名先后用过两种算法(切换算法)后两个目录并存,
+// 必须显式指定,否则续期的是旧 RSA 那份。
+func renewArgs(c *Certificate) []string {
+	args := []string{"--renew", "-d", c.PrimaryDomain, "--force"}
+	if isECKeyType(c.KeyType) {
+		args = append(args, "--ecc")
 	}
-	if _, err := s.runAcmesh(ctx, args, dnsEnv); err != nil && !errors.Is(err, errRenewSkip) {
+	return args
+}
+
+// removeArgs 构造「从 acme.sh 续期清单移除域名」的参数;ecc = 操作 _ecc 目录(理由同 renewArgs)。
+func removeArgs(primary string, ecc bool) []string {
+	args := []string{"--remove", "-d", primary}
+	if ecc {
+		args = append(args, "--ecc")
+	}
+	return args
+}
+
+// runIssue 执行一次签发/续期(同一条路径,状态机驱动)。storedKeyType 是库内证书现用的
+// 密钥类型(空串 = 库内尚无证书):
+//   - 从未签发成功,或库内证书算法 ≠ 目标算法(切换加密算法,或上次切换未完成)→ 全新签发;
+//   - 其余 → 续期。
+//
+// 续期被跳过(errRenewSkip)= home 里没有该域名的配置(无从续期)→ 全新签发补回。
+func (s *service) runIssue(ctx context.Context, c *Certificate, storedKeyType, dnsAPI string, dnsEnv [][2]string) error {
+	if c.LastIssuedAt.IsZero() || storedKeyType != c.KeyType {
+		_, err := s.runAcmesh(ctx, issueArgs(c, dnsAPI), dnsEnv)
 		return err
 	}
-	return nil
+	_, err := s.runAcmesh(ctx, renewArgs(c), dnsEnv)
+	if errors.Is(err, errRenewSkip) {
+		_, err = s.runAcmesh(ctx, issueArgs(c, dnsAPI), dnsEnv)
+	}
+	return err
+}
+
+// isECKeyType 报告密钥类型是否为 EC(平台枚举以 ec- 为前缀)。
+func isECKeyType(keyType string) bool { return strings.HasPrefix(keyType, "ec-") }
+
+// ruleDomainDir 只按密钥类型返回规则目录名(与 acme.sh 显式带 --keylength 时的 DOMAIN_PATH
+// 一致,此时 acme.sh 不做目录回退):ec-* → <domain>_ecc(ECC_SUFFIX),rsa-* → <domain>。
+func ruleDomainDir(primary, keyType string) string {
+	if isECKeyType(keyType) {
+		return primary + "_ecc"
+	}
+	return primary
 }
 
 // acmeDomainDir 返回签发产物目录名,与 acme.sh _initpath 的 DOMAIN_PATH 规则严格对齐:
-// ECC 密钥 → <domain>_ecc(ECC_SUFFIX),RSA → <domain>;并镜像 acme.sh 的同款回退——
-// 规则目录不存在而另一种存在时用另一种(_initpath 中 "seems to already have an ECC cert")。
+// 规则目录见 ruleDomainDir;并镜像 acme.sh 的同款回退——规则目录不存在而另一种存在时
+// 用另一种(_initpath 中 "seems to already have an ECC cert")。
 func (s *service) acmeDomainDir(primary, keyType string) string {
-	want, alt := primary, primary+"_ecc"
-	if strings.HasPrefix(keyType, "ec-") {
-		want, alt = alt, want
+	want := ruleDomainDir(primary, keyType)
+	alt := primary + "_ecc"
+	if want == alt {
+		alt = primary
 	}
 	if _, err := os.Stat(filepath.Join(s.homeDir(), want)); err == nil {
 		return want
@@ -267,11 +311,18 @@ func (s *service) readBackCert(primary, keyType string) (string, string, error) 
 }
 
 // removeFromAcmesh best-effort 从 acme.sh 续期清单移除域名(不向 CA revoke;未安装也静默)。
+// 域名先后用过两种算法时 RSA 目录与 _ecc 目录并存,存在的目录各移一次(不带 --ecc 只操作
+// RSA 目录,见 renewArgs);目录不存在就不必多起一次进程。
 func (s *service) removeFromAcmesh(c *Certificate) {
 	if _, err := os.Stat(s.scriptPath()); err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, _ = s.runAcmesh(ctx, []string{"--remove", "-d", c.PrimaryDomain}, nil)
+	for _, dir := range []string{c.PrimaryDomain, ruleDomainDir(c.PrimaryDomain, KeyTypeEC256)} {
+		if _, err := os.Stat(filepath.Join(s.homeDir(), dir)); err != nil {
+			continue
+		}
+		_, _ = s.runAcmesh(ctx, removeArgs(c.PrimaryDomain, dir != c.PrimaryDomain), nil)
+	}
 }

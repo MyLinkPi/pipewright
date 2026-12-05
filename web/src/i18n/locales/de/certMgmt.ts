@@ -65,6 +65,19 @@ export default {
   delBody: 'Das Zertifikat für {domain} wird gelöscht und die Auto-Erneuerung gestoppt; Basisdomains des Gateways, die es verwenden, fallen auf nur HTTP zurück.',
   delConfirm: 'Löschen',
 
+  // Mit anderem Schlüsselalgorithmus neu ausstellen (acme; ersetzt das Zertifikat)
+  rekey: {
+    title: 'Algorithmus wechseln & neu ausstellen',
+    domain: 'Zertifikatsdomain',
+    current: 'Aktueller Algorithmus',
+    new: 'Neuer Algorithmus',
+    submit: 'Neu ausstellen',
+    submitting: 'Wird gesendet…',
+    submitted: 'Neuausstellung eingereicht — Ausstellung läuft',
+    fail: 'Neuausstellung mit dem neuen Algorithmus fehlgeschlagen',
+    hint: 'Alle Domains werden mit dem neuen Algorithmus neu ausgestellt und das bestehende Zertifikat ersetzt; während der Ausstellung bleibt das aktuelle Zertifikat aktiv, Gateway und Deploy-Ziele werden bei Erfolg automatisch aktualisiert.',
+  },
+
   pollHint: 'Zertifikate werden ausgestellt/erneuert — automatische Aktualisierung…',
 
   create: {

@@ -65,6 +65,19 @@ export default {
   delBody: 'This deletes the certificate for {domain} and stops auto-renewal; any gateway base domain using it falls back to HTTP only.',
   delConfirm: 'Delete',
 
+  // Re-issue with a different key algorithm (acme; fresh issuance that replaces the cert)
+  rekey: {
+    title: 'Switch algorithm & re-issue',
+    domain: 'Certificate domain',
+    current: 'Current algorithm',
+    new: 'New algorithm',
+    submit: 'Re-issue',
+    submitting: 'Submitting…',
+    submitted: 'Re-issue submitted — issuance in progress',
+    fail: 'Failed to re-issue with the new algorithm',
+    hint: 'All domains will be re-issued with the new algorithm and the existing certificate replaced; the current certificate keeps serving during issuance, and the gateway and deploy targets are updated automatically on success.',
+  },
+
   pollHint: 'Certificates are being issued/renewed — refreshing automatically…',
 
   create: {
