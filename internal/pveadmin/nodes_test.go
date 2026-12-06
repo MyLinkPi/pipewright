@@ -34,6 +34,10 @@ func TestDiscoverNodes(t *testing.T) {
 	ft.servers["s2"] = &target.Server{ID: "s2", Name: "db-legacy", Host: "10.1.0.12", Port: 22, User: "root",
 		CredentialID: "c2", PoolID: target.DefaultPoolID, Kind: target.KindStandard}
 
+	// 屏蔽真实 DNS:未命中节点(pve2/pve3)会走 nodeServerID 兜底,注入保持测试封闭且快。
+	orig := dnsLookupHost
+	dnsLookupHost = func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") }
+	defer func() { dnsLookupHost = orig }()
 	fc.getFn = func(path string) (any, error) {
 		if strings.HasSuffix(path, "/cluster/status") {
 			return clusterStatusFixture(
@@ -95,6 +99,49 @@ func TestDiscoverNodesNoPool(t *testing.T) {
 	}
 	if _, err := s.DiscoverNodes(ctx, cl.ID); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("no pool err = %v, want ErrInvalidInput", err)
+	}
+}
+
+// TestDiscoverNodesHostnameRegistered 回归:按 hostname/DDNS 登记、服务器名与节点名
+// 不同的机器(如 9600kf / 9600kf.mylinkpi.cn ↔ 节点 xufan-9600kf)不得被误判未登记。
+// 轻量精确匹配未命中 → 复用 nodeServerID 经登记域名 DNS 解析与节点地址集求交命中。
+func TestDiscoverNodesHostnameRegistered(t *testing.T) {
+	s, ft, _, fc := newTestService(t)
+	ctx := context.Background()
+	cl := seedCluster(t, s)
+	seedReadyToken(t, s, cl.ID)
+	poolID, _, err := s.ensurePool(ctx, cl.ID, cl.Name)
+	if err != nil {
+		t.Fatalf("ensurePool: %v", err)
+	}
+	ft.servers["s1"] = &target.Server{ID: "s1", Name: "9600kf", Host: "9600kf.mylinkpi.cn", Port: 22,
+		User: "root", CredentialID: "c1", PoolID: poolID, Kind: target.KindPVENode}
+	orig := dnsLookupHost
+	dnsLookupHost = func(_ context.Context, host string) ([]string, error) {
+		if host == "9600kf.mylinkpi.cn" {
+			return []string{"192.168.75.119"}, nil
+		}
+		return nil, errors.New("no dns")
+	}
+	defer func() { dnsLookupHost = orig }()
+	fc.getFn = func(path string) (any, error) {
+		if strings.Contains(path, "/cluster/status") {
+			return clusterStatusFixture(apiClusterStatusEntry{Type: "node", Name: "xufan-9600kf", IP: "192.168.75.119", Online: true}), nil
+		}
+		if strings.HasSuffix(path, "/network") {
+			return []map[string]any{{"iface": "vmbr0", "type": "bridge", "address": "192.168.75.119", "active": 1}}, nil
+		}
+		return nil, fmt.Errorf("unexpected %s", path)
+	}
+	d, err := s.DiscoverNodes(ctx, cl.ID)
+	if err != nil {
+		t.Fatalf("DiscoverNodes: %v", err)
+	}
+	if len(d.Nodes) != 1 {
+		t.Fatalf("nodes = %d, want 1", len(d.Nodes))
+	}
+	if n := d.Nodes[0]; n.Status != NodeRegistered || n.ServerID != "s1" || n.ServerHost != "9600kf.mylinkpi.cn" {
+		t.Fatalf("hostname-registered node misclassified: %+v", n)
 	}
 }
 

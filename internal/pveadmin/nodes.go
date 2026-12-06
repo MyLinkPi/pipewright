@@ -118,7 +118,9 @@ func (s *service) DiscoverNodes(ctx context.Context, id string) (*NodeDiscovery,
 	}
 	var poolServers []*target.Server
 	byHost := make(map[string]*target.Server, len(all))
+	byID := make(map[string]*target.Server, len(all))
 	for _, sv := range all {
+		byID[sv.ID] = sv
 		if sv.PoolID == poolID && sv.IsPVENode() {
 			poolServers = append(poolServers, sv)
 		}
@@ -139,12 +141,22 @@ func (s *service) DiscoverNodes(ctx context.Context, id string) (*NodeDiscovery,
 			continue
 		}
 		nc := NodeCandidate{Name: e.Name, Addr: e.IP, Online: bool(e.Online), Status: NodeMissing}
-		if sv := matchNodeServer(poolServers, e.Name, e.IP); sv != nil {
+		// 两级匹配:先轻量精确(名字/host/IP,覆盖按 IP 或同名登记的多数机器,免触网);
+		// 未命中再复用 nodeServerID 的稳健解析(节点网卡地址集 + 登记 hostname DNS 求交 +
+		// SSH hostname 兜底)——覆盖按 hostname/DDNS 登记、服务器名与节点名不同、多 NIC 的
+		// 机器(与升级/建机定位节点同一解析器,避免 hostname 登记的机器被误判未登记)。
+		sv := matchNodeServer(poolServers, e.Name, e.IP)
+		if sv == nil {
+			if id, merr := s.nodeServerID(ctx, cl, e.Name); merr == nil {
+				sv = byID[id]
+			}
+		}
+		if sv != nil {
 			nc.Status = NodeRegistered
 			nc.ServerID, nc.ServerName, nc.ServerHost = sv.ID, sv.Name, sv.Host
-		} else if sv := attachableByHost(byHost, e.IP, e.Name); sv != nil {
+		} else if asv := attachableByHost(byHost, e.IP, e.Name); asv != nil {
 			nc.Status = NodeAttachable
-			nc.ServerID, nc.ServerName, nc.ServerHost = sv.ID, sv.Name, sv.Host
+			nc.ServerID, nc.ServerName, nc.ServerHost = asv.ID, asv.Name, asv.Host
 		}
 		out.Nodes = append(out.Nodes, nc)
 	}
