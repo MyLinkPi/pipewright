@@ -30,6 +30,7 @@ const (
 	auditActionPVEClusterTest     = "pveadmin.cluster.test"
 	auditActionPVEClusterReadonly = "pveadmin.cluster.readonly"
 	auditActionPVEClusterDelete   = "pveadmin.cluster.delete"
+	auditActionPVEClusterNodesReg = "pveadmin.cluster.nodes_register"
 	auditActionPVEVMAction        = "pveadmin.vm.action"
 	auditTargetPVECluster         = "pve_cluster"
 	auditTargetPVEVM              = "pve_vm"
@@ -43,6 +44,11 @@ func mountPVEAdmin(ar chi.Router, svc pveadmin.Service, aud audit.Recorder) {
 	ar.Post("/pve/clusters/{id}/test", makePVEClusterTestHandler(svc, aud))
 	ar.Put("/pve/clusters/{id}/readonly", makePVEClusterReadonlyHandler(svc, aud))
 	ar.Delete("/pve/clusters/{id}", makePVEClusterDeleteHandler(svc, aud))
+
+	// 节点发现与登记(集群管理页「登记新增机器」):发现只读、登记留审计(平台侧写,
+	// 不受 readonly 闸门限制)。
+	ar.Get("/pve/clusters/{id}/nodes", makePVENodeDiscoveryHandler(svc))
+	ar.Post("/pve/clusters/{id}/nodes/register", makePVENodeRegisterHandler(svc, aud))
 
 	ar.Get("/pve/clusters/{id}/overview", makePVEOverviewHandler(svc))
 	ar.Get("/pve/clusters/{id}/vms", makePVEVMListHandler(svc))
@@ -242,6 +248,61 @@ func makePVEClusterDeleteHandler(svc pveadmin.Service, aud audit.Recorder) http.
 		recordAudit(r.Context(), aud, audit.Entry{Actor: auditActor, Action: auditActionPVEClusterDelete,
 			TargetType: auditTargetPVECluster, TargetID: id, Detail: map[string]any{"result": "删除集群与池,机器归位标准池"}, IP: clientIP(r)})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+// makePVENodeDiscoveryHandler 返回 GET /api/pve/clusters/{id}/nodes
+// (经 PVE API 发现集群节点并比对登记状态;只读,无审计)。
+func makePVENodeDiscoveryHandler(svc pveadmin.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusServiceUnavailable, "internal", "PVE 管理服务未初始化")
+			return
+		}
+		d, err := svc.DiscoverNodes(r.Context(), chi.URLParam(r, "id"))
+		if err != nil {
+			writePVEAdminError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+	}
+}
+
+// makePVENodeRegisterHandler 返回 POST /api/pve/clusters/{id}/nodes/register {items:[...]}
+// (批量登记节点入集群池;逐台结果,单台失败仍 200;审计只记计数,绝无凭据)。
+func makePVENodeRegisterHandler(svc pveadmin.Service, aud audit.Recorder) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusServiceUnavailable, "internal", "PVE 管理服务未初始化")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+		var req struct {
+			Items []pveadmin.RegisterNodeInput `json:"items"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "请求体格式错误")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		res, err := svc.RegisterNodes(r.Context(), id, req.Items)
+		if err != nil {
+			writePVEAdminError(w, err)
+			return
+		}
+		created, attached := 0, 0
+		for _, it := range res.Items {
+			switch it.Action {
+			case pveadmin.NodeActionCreated:
+				created++
+			case pveadmin.NodeActionAttached:
+				attached++
+			}
+		}
+		recordAudit(r.Context(), aud, audit.Entry{Actor: auditActor, Action: auditActionPVEClusterNodesReg,
+			TargetType: auditTargetPVECluster, TargetID: id,
+			Detail: map[string]any{"total": res.Total, "ok": res.OK, "failed": res.Failed, "created": created, "attached": attached}, IP: clientIP(r)})
+		writeJSON(w, http.StatusOK, res)
 	}
 }
 

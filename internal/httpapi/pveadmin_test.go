@@ -24,22 +24,27 @@ import (
 
 // stubPVEAdmin 是 pveadmin.Service 接口桩(仅本文件用;触网方法按用例注入)。
 type stubPVEAdmin struct {
-	list        []pveadmin.ClusterView
-	get         *pveadmin.ClusterView
-	disco       *pveadmin.DiscoveryResult
-	vmRef       *pveadmin.TaskRef
-	vmErr       error
-	tokenErr    error
-	testErr     error
-	calls       []string
-	createErr   error
-	createIn    pveadmin.CreateInput
-	status      pveadmin.CreateStatus
-	aplRef      *pveadmin.TaskRef
-	aplErr      error
-	uploadVolid string
-	uploadErr   error
-	uploadName  string
+	list         []pveadmin.ClusterView
+	get          *pveadmin.ClusterView
+	disco        *pveadmin.DiscoveryResult
+	nodeDisco    *pveadmin.NodeDiscovery
+	nodeDiscoErr error
+	nodeRegRes   *pveadmin.RegisterNodesResult
+	nodeRegErr   error
+	nodeRegIn    []pveadmin.RegisterNodeInput
+	vmRef        *pveadmin.TaskRef
+	vmErr        error
+	tokenErr     error
+	testErr      error
+	calls        []string
+	createErr    error
+	createIn     pveadmin.CreateInput
+	status       pveadmin.CreateStatus
+	aplRef       *pveadmin.TaskRef
+	aplErr       error
+	uploadVolid  string
+	uploadErr    error
+	uploadName   string
 
 	// 升级面注入字段。
 	updatesOV             *pveadmin.UpdatesOverview
@@ -74,6 +79,15 @@ type stubPVEAdmin struct {
 func (s *stubPVEAdmin) OnServerRegistered(_ context.Context, _ string) (*pveadmin.DiscoveryResult, error) {
 	s.calls = append(s.calls, "discover")
 	return s.disco, nil
+}
+func (s *stubPVEAdmin) DiscoverNodes(context.Context, string) (*pveadmin.NodeDiscovery, error) {
+	s.calls = append(s.calls, "nodediscovery")
+	return s.nodeDisco, s.nodeDiscoErr
+}
+func (s *stubPVEAdmin) RegisterNodes(_ context.Context, _ string, items []pveadmin.RegisterNodeInput) (*pveadmin.RegisterNodesResult, error) {
+	s.calls = append(s.calls, "noderegister")
+	s.nodeRegIn = items
+	return s.nodeRegRes, s.nodeRegErr
 }
 func (s *stubPVEAdmin) ListClusters(context.Context) ([]pveadmin.ClusterView, error) {
 	return s.list, nil
@@ -308,6 +322,100 @@ func TestPVEVMActionAccepted(t *testing.T) {
 	entries, _ := rec.List(context.Background(), audit.ListFilter{Action: auditActionPVEVMAction})
 	if len(entries.Entries) != 1 || !strings.Contains(entries.Entries[0].Detail["upid"].(string), "UPID:") {
 		t.Fatalf("audit: %+v", entries)
+	}
+}
+
+// TestPVENodeDiscoveryEndpoint GET /nodes → 200 发现结果(只读,无审计)。
+func TestPVENodeDiscoveryEndpoint(t *testing.T) {
+	stub := &stubPVEAdmin{nodeDisco: &pveadmin.NodeDiscovery{
+		Source: "api",
+		Seed:   &pveadmin.NodeSeed{User: "root", Port: 22, CredentialID: "c1", CredentialName: "prod"},
+		Nodes: []pveadmin.NodeCandidate{
+			{Name: "pve1", Addr: "10.1.0.11", Online: true, Status: pveadmin.NodeRegistered, ServerID: "s1"},
+			{Name: "pve3", Addr: "10.1.0.13", Online: true, Status: pveadmin.NodeMissing},
+		},
+	}}
+	base, client, csrf, rec := setupPVEAdminAPI(t, stub)
+	resp := doJSON(t, client, http.MethodGet, base+"/api/pve/clusters/cl-1/nodes", csrf, "")
+	raw := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("discovery = %d body=%s", resp.StatusCode, raw)
+	}
+	var d pveadmin.NodeDiscovery
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if d.Source != "api" || len(d.Nodes) != 2 || d.Seed == nil || d.Nodes[1].Status != pveadmin.NodeMissing {
+		t.Fatalf("discovery body = %+v", d)
+	}
+	entries, _ := rec.List(context.Background(), audit.ListFilter{Action: auditActionPVEClusterNodesReg})
+	if len(entries.Entries) != 0 {
+		t.Fatalf("discovery should not audit: %d", len(entries.Entries))
+	}
+}
+
+// TestPVENodeDiscoveryNotReady 未配 Token → 409。
+func TestPVENodeDiscoveryNotReady(t *testing.T) {
+	stub := &stubPVEAdmin{nodeDiscoErr: fmt.Errorf("%w: 集群 pve-prod 未配置 API Token", pveadmin.ErrClusterNotReady)}
+	base, client, csrf, _ := setupPVEAdminAPI(t, stub)
+	resp := doJSON(t, client, http.MethodGet, base+"/api/pve/clusters/cl-1/nodes", csrf, "")
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("not ready = %d, want 409", resp.StatusCode)
+	}
+}
+
+// TestPVENodeRegisterEndpoint POST /nodes/register → 200 逐台结果 + 审计计数(绝无凭据)。
+func TestPVENodeRegisterEndpoint(t *testing.T) {
+	stub := &stubPVEAdmin{nodeRegRes: &pveadmin.RegisterNodesResult{
+		Items: []pveadmin.RegisterNodeItem{
+			{Name: "pve3", Host: "10.1.0.13", ServerID: "s3", Action: pveadmin.NodeActionCreated, OK: true},
+			{Name: "bad", Host: "10.1.0.14", OK: false, Error: "SSH 用户不能为空"},
+		},
+		Total: 2, OK: 1, Failed: 1,
+	}}
+	base, client, csrf, rec := setupPVEAdminAPI(t, stub)
+	resp := doJSON(t, client, http.MethodPost, base+"/api/pve/clusters/cl-1/nodes/register", csrf,
+		`{"items":[{"name":"pve3","host":"10.1.0.13","port":22,"user":"root","credentialId":"c1"},{"name":"bad","host":"10.1.0.14"}]}`)
+	raw := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register = %d body=%s, want 200(单台失败仍 200)", resp.StatusCode, raw)
+	}
+	var res pveadmin.RegisterNodesResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if res.Total != 2 || res.OK != 1 || res.Failed != 1 || len(res.Items) != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(stub.nodeRegIn) != 2 || stub.nodeRegIn[0].CredentialID != "c1" {
+		t.Fatalf("stub received = %+v", stub.nodeRegIn)
+	}
+	entries, err := rec.List(context.Background(), audit.ListFilter{Action: auditActionPVEClusterNodesReg})
+	if err != nil || len(entries.Entries) != 1 {
+		t.Fatalf("audit = %d / %v, want 1", len(entries.Entries), err)
+	}
+	detail := entries.Entries[0].Detail
+	if detail["total"] == nil || detail["created"] == nil {
+		t.Fatalf("audit detail = %+v", detail)
+	}
+	for _, v := range detail {
+		if s, ok := v.(string); ok && strings.Contains(s, "c1") {
+			t.Fatalf("audit leaks credential: %+v", detail)
+		}
+	}
+}
+
+// TestPVENodeRegisterBadBody 请求体格式错误 → 400;空列表(领域 ErrInvalidInput)→ 422。
+func TestPVENodeRegisterBadBody(t *testing.T) {
+	stub := &stubPVEAdmin{nodeRegErr: fmt.Errorf("%w: 登记节点列表为空", pveadmin.ErrInvalidInput)}
+	base, client, csrf, _ := setupPVEAdminAPI(t, stub)
+	resp := doJSON(t, client, http.MethodPost, base+"/api/pve/clusters/cl-1/nodes/register", csrf, `{bad json`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad body = %d, want 400", resp.StatusCode)
+	}
+	resp = doJSON(t, client, http.MethodPost, base+"/api/pve/clusters/cl-1/nodes/register", csrf, `{"items":[]}`)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("empty items = %d, want 422", resp.StatusCode)
 	}
 }
 

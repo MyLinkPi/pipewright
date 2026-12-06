@@ -14,6 +14,8 @@
  * POST   /api/pve/clusters/{id}/test                    → { ok: true }        (needs CSRF)
  * PUT    /api/pve/clusters/{id}/readonly                → { ok: true }        (needs CSRF)
  * DELETE /api/pve/clusters/{id}                         → { ok: true }        (needs CSRF)
+ * GET    /api/pve/clusters/{id}/nodes                   → PVENodeDiscovery
+ * POST   /api/pve/clusters/{id}/nodes/register          → PVERegisterNodesResult (needs CSRF)
  * GET    /api/pve/clusters/{id}/overview                → PVEOverview
  * GET    /api/pve/clusters/{id}/vms                     → { items: PVEVM[] }
  * POST   /api/pve/clusters/{id}/vms/{node}/{vmid}/status → PVETaskRef (202)   (needs CSRF)
@@ -221,6 +223,81 @@ export async function getPVETaskStatus(id: string, node: string, upid: string): 
 export async function listServerPools(): Promise<ServerPool[]> {
   const res = await http.get<{ items: ServerPool[] }>('/api/server-pools')
   return res.items ?? []
+}
+
+// ---- 节点发现与登记（集群管理页「登记新增机器」） ----
+
+/** 发现得到的一个集群节点及其登记状态。 */
+export interface PVENodeCandidate {
+  name: string
+  addr: string
+  online: boolean
+  /** registered（已在本池）| attachable（池外同 host 可归池）| missing（未登记）。 */
+  status: 'registered' | 'attachable' | 'missing'
+  serverId?: string
+  serverName?: string
+  serverHost?: string
+}
+
+/** 池内种子机登记默认值（供前端预填新节点 SSH 用户/端口/凭据）。 */
+export interface PVENodeSeed {
+  user: string
+  port: number
+  credentialId: string
+  credentialName: string
+  sudoCredentialId?: string
+}
+
+/** 一次节点发现结果（source 固定 api；seed 池空时为 null）。 */
+export interface PVENodeDiscovery {
+  source: string
+  seed: PVENodeSeed | null
+  nodes: PVENodeCandidate[] | null
+}
+
+/** 登记一个节点的入参（attachable 只用 name/host 定位既有服务器，凭据沿用原机器）。 */
+export interface PVERegisterNodeInput {
+  name: string
+  host: string
+  port?: number
+  user?: string
+  credentialId?: string
+  sudoCredentialId?: string
+}
+
+/** 逐台登记结果（error 为人话，绝不含凭据）。 */
+export interface PVERegisterNodeItem {
+  name: string
+  host: string
+  serverId?: string
+  /** created | attached | exists。 */
+  action: string
+  ok: boolean
+  error?: string
+}
+
+/** 批量登记汇总（单台失败计入 failed，整体仍 200）。 */
+export interface PVERegisterNodesResult {
+  items: PVERegisterNodeItem[] | null
+  total: number
+  ok: number
+  failed: number
+}
+
+/** 发现集群节点并比对登记状态（经 PVE API /cluster/status；需集群已配 Token）。 */
+export async function discoverPVENodes(id: string): Promise<PVENodeDiscovery> {
+  return http.get<PVENodeDiscovery>(`/api/pve/clusters/${encodeURIComponent(id)}/nodes`)
+}
+
+/** 批量登记节点入集群池（幂等归池；逐台结果，单台失败仍 200）。 */
+export async function registerPVENodes(
+  id: string,
+  items: PVERegisterNodeInput[],
+): Promise<PVERegisterNodesResult> {
+  return http.post<PVERegisterNodesResult>(
+    `/api/pve/clusters/${encodeURIComponent(id)}/nodes/register`,
+    { items },
+  )
 }
 
 // ---- 建机面（模板克隆 / 云镜像 cloud-init / LXC；批量 1-50；建机后自动登记） ----

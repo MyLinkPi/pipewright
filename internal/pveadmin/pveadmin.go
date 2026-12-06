@@ -203,6 +203,14 @@ type Service interface {
 	// OnServerRegistered 是服务器登记钩子:探测 PVE → 自动建集群/池/兄弟节点。
 	// 非 PVE 或探测不可达 → (nil, nil)(尽力而为,绝不阻断登记)。
 	OnServerRegistered(ctx context.Context, serverID string) (*DiscoveryResult, error)
+	// DiscoverNodes 经 PVE API /cluster/status 发现集群真实节点并比对登记状态
+	// (registered/attachable/missing),附池内种子机凭据供前端预填。需集群已配 Token
+	// (否则 ErrClusterNotReady);无关联服务器池 → ErrInvalidInput。
+	DiscoverNodes(ctx context.Context, id string) (*NodeDiscovery, error)
+	// RegisterNodes 批量登记节点入集群池(幂等:池内已有跳过/池外同 host 归池/缺则新建
+	// kind=pve_node);单台失败隔离不中断整批,返回逐台结果。平台侧写操作,不受 readonly
+	// 闸门限制;空列表/超 50 台 → ErrInvalidInput。
+	RegisterNodes(ctx context.Context, id string, items []RegisterNodeInput) (*RegisterNodesResult, error)
 	// ListClusters 列集群(含池信息与节点数;无密文)。
 	ListClusters(ctx context.Context) ([]ClusterView, error)
 	// GetCluster 取单集群视图。

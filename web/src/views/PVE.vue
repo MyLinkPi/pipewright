@@ -23,6 +23,7 @@ import { useToast } from '../composables/useToast'
 import { useConfirm } from '../composables/useConfirm'
 import CreateWizard from '../components/pve/CreateWizard.vue'
 import CreateProgress from '../components/pve/CreateProgress.vue'
+import NodeRegisterDialog from '../components/pve/NodeRegisterDialog.vue'
 
 const { t } = useI18n()
 const toast = useToast()
@@ -123,6 +124,7 @@ function onClusterChange(): void {
   filterStatus.value = ''
   wizardOpen.value = false
   progressOpen.value = false
+  nodeRegisterOpen.value = false
   void loadData()
 }
 
@@ -133,6 +135,15 @@ const progressOpen = ref(false)
 function onCreateStarted(): void {
   wizardOpen.value = false
   progressOpen.value = true
+}
+
+// ─── 登记新增机器(发现 + 确认弹窗) ─────────────────────────────────────────────
+const nodeRegisterOpen = ref(false)
+
+function onNodesRegistered(): void {
+  nodeRegisterOpen.value = false
+  void loadClusters(true) // 刷新池内节点数/池名
+  void loadData()
 }
 
 // ─── 电源操作 + UPID 轮询 ─────────────────────────────────────────────────────
@@ -221,6 +232,10 @@ onUnmounted(() => { if (pollTimer) clearTimeout(pollTimer) })
         <button class="btn-secondary" :disabled="!ready || loadingData" @click="loadData">
           <NIcon :size="13"><Refresh :class="{ spin: loadingData }" /></NIcon>
           {{ t('pveAdmin.refresh') }}
+        </button>
+        <button v-if="current && ready" class="btn-secondary" @click="nodeRegisterOpen = true">
+          <NIcon :size="13"><Plus /></NIcon>
+          {{ t('pveAdmin.nodeRegisterBtn') }}
         </button>
         <router-link class="btn-secondary" :to="{ name: 'pve-upgrade', query: { cluster: currentId } }">
           <NIcon :size="13"><ArrowBarUp /></NIcon>
@@ -398,6 +413,13 @@ onUnmounted(() => { if (pollTimer) clearTimeout(pollTimer) })
       :cluster-name="current.name"
       @close="progressOpen = false"
       @done="loadData"
+    />
+    <NodeRegisterDialog
+      v-if="nodeRegisterOpen && current"
+      :cluster-id="current.id"
+      :cluster-name="current.name"
+      @close="nodeRegisterOpen = false"
+      @registered="onNodesRegistered"
     />
   </div>
 </template>
