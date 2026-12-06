@@ -123,8 +123,10 @@ export async function rebootPVENode(id: string, node: string, confirm: string): 
 export interface PVEAptRepoEntry {
   key: string
   enabled: boolean
-  /** debian | pve | ceph | other。ceph 只读。 */
+  /** debian | pve | ceph | other。 */
   kind: 'debian' | 'pve' | 'ceph' | 'other'
+  /** 后端判定的只读条目(与 toggle 闸门同源):目前仅「已装 Ceph 的节点上的 Ceph 源」。 */
+  readonly: boolean
   types?: string
   uris: string[]
   suites: string[]
@@ -149,6 +151,8 @@ export interface PVEAptRepoInventory {
   node: string
   codename?: string
   subscription?: string
+  /** 节点 Ceph 安装态:yes 已装 / no 未装 / unknown 探测失败(Ceph 源按只读处理)。 */
+  cephInstalled: 'yes' | 'no' | 'unknown'
   files: PVEAptRepoFile[]
   warnings: PVEAptRepoWarning[]
 }
@@ -163,7 +167,10 @@ export interface PVEAptRepoNodeSummary {
   pveRepo: string
   /** official | ustc | tsinghua | aliyun | mixed。 */
   mirror: string
+  /** 有 ceph 源条目(不看安装态)。 */
   ceph: boolean
+  /** 节点 Ceph 安装态(离线/出错节点缺省):yes 已装 / no 未装 / unknown 探测失败。 */
+  cephInstalled?: 'yes' | 'no' | 'unknown'
   enabledCount: number
   warnings: PVEAptRepoWarning[]
   error?: string

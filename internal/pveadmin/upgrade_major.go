@@ -479,7 +479,7 @@ func (s *service) majorNodePreflight(ctx context.Context, cl *Cluster, c pveClie
 	if err := c.Get(nctx, base+"/subscription", &sb); err == nil {
 		subStatus, subKnown = sb.Status, true
 	}
-	if files, _, rerr := s.readAptRepoFiles(nctx, cl, n.Name); rerr == nil {
+	if files, _, _, rerr := s.readAptRepoFiles(nctx, cl, n.Name); rerr == nil {
 		enterpriseEnabled, pveEnabled, suiteMixed := false, false, false
 		for _, f := range files {
 			for _, e := range f.entries {
@@ -1604,7 +1604,7 @@ func (s *service) runMajorNode(ctx context.Context, j *majorJob, i int) error {
 		return errMajorAbort
 	}
 	s.setMajorNodeState(ctx, j, i, MajorNodeSources, "")
-	files, _, err := s.readAptRepoFiles(ctx, cl, node)
+	files, _, _, err := s.readAptRepoFiles(ctx, cl, node)
 	if err != nil {
 		return err
 	}

@@ -1,7 +1,7 @@
 package pveadmin
 
 // aptrepo_test.go — 仓库管理:双格式解析(fixture)、镜像/订阅/suite 变换、
-// 备份→原子写序列(fakeRunner)、路径白名单、Ceph 只读、批量应用。
+// 备份→原子写序列(fakeRunner)、路径白名单、Ceph 源按节点安装态只读、批量应用。
 
 import (
 	"context"
@@ -87,6 +87,56 @@ func TestParseAptDump(t *testing.T) {
 	}
 	if files[0].format != "list" || files[1].format != "sources" {
 		t.Fatalf("formats = %s/%s", files[0].format, files[1].format)
+	}
+}
+
+// TestParseCephInstall dpkg-query 输出解析:以认得出的判据包状态为准,退出码只在
+// 一行都认不出时作依据;拿不准一律 unknown(不放开)。
+func TestParseCephInstall(t *testing.T) {
+	notFound := fmt.Errorf("%w: dpkg-query 退出码 1", ErrProbe)
+	cases := []struct {
+		name     string
+		stdout   string
+		exitCode int
+		err      error
+		want     string
+	}{
+		{"installed", "not-installed ceph\ninstalled ceph-mon\ninstalled ceph-osd\n", 0, nil, cephInstalledYes},
+		{"arch-qualified", "installed ceph-osd:amd64\n", 0, nil, cephInstalledYes},
+		// 部分判据包 dpkg 库里没有 → 退出码 1,仍以认得出的输出为准。
+		{"partial-not-found", "installed ceph-mon\n", 1, notFound, cephInstalledYes},
+		{"known-not-installed", "not-installed ceph\nconfig-files ceph-osd\n", 0, nil, cephInstalledNo},
+		{"none-found", "", 1, notFound, cephInstalledNo},
+		// 真机实测(未装 Ceph 的节点):dpkg 库里还有记录的包回 not-installed,其余 no packages
+		// found,退出码 1;输出里只有传入的包名(ceph-common 等不会被带出)。
+		{"real-node", "not-installed ceph\nnot-installed ceph-mds\n", 1, notFound, cephInstalledNo},
+		// 防御:stdout 里只有非判据包(精确包名下不该出现)也按未装。
+		{"client-packages-only", "installed ceph-common\ninstalled ceph-fuse\n", 0, nil, cephInstalledNo},
+		// 退出码 0 却一行输出都没有:dpkg 语义上不可能,拿不准不放开。
+		{"no-output", "", 0, nil, cephInstalledUnknown},
+		{"dpkg-error", "", 2, fmt.Errorf("%w: dpkg-query 退出码 2", ErrProbe), cephInstalledUnknown},
+		{"transport-error", "", 0, fmt.Errorf("%w: SSH 不可达", ErrProbe), cephInstalledUnknown},
+	}
+	for _, c := range cases {
+		got := parseCephInstall(c.stdout, c.exitCode, c.err)
+		if got.state != c.want {
+			t.Errorf("%s: state = %q, want %q", c.name, got.state, c.want)
+		}
+		if got.state == cephInstalledUnknown && got.err == nil {
+			t.Errorf("%s: unknown 应带原因", c.name)
+		}
+	}
+}
+
+// detectCephInstalled 在 SSH 不可达(res == nil)时给 unknown,不算读失败。
+func TestDetectCephInstalledUnreachable(t *testing.T) {
+	fr := &fakeRunner{}
+	fr.runFn = func(string, []string) (*target.ExecResult, error) {
+		return nil, fmt.Errorf("%w: SSH 不可达", ErrProbe)
+	}
+	got := detectCephInstalled(context.Background(), fr, "node1")
+	if got.state != cephInstalledUnknown || got.err == nil {
+		t.Fatalf("got = %+v, want unknown 带原因", got)
 	}
 }
 
@@ -277,7 +327,8 @@ func TestApplySubscriptionPreset(t *testing.T) {
 
 // ---- 领域流(fakeRunner 路由 dump/os-release/apt) ----------------------------------------
 
-// wireAptRepoFake 接仓库管理 SSH fixture(dump 脚本/os-release/apt-get/cp/mv)。
+// wireAptRepoFake 接仓库管理 SSH fixture(dump 脚本/os-release/apt-get/cp/mv);
+// dpkg-query 默认按「未装 Ceph」回应,要换状态用 stubCephProbe。
 func wireAptRepoFake(fr *fakeRunner, dump string) {
 	fr.runFn = func(_ string, cmd []string) (*target.ExecResult, error) {
 		joined := strings.Join(cmd, " ")
@@ -286,10 +337,45 @@ func wireAptRepoFake(fr *fakeRunner, dump string) {
 			return &target.ExecResult{ExitCode: 0, Stdout: dump}, nil
 		case strings.Contains(joined, "/etc/os-release"):
 			return &target.ExecResult{ExitCode: 0, Stdout: "ID=debian\nVERSION_CODENAME=bookworm\n"}, nil
+		case strings.Contains(joined, "dpkg-query"):
+			p := cephDpkg(false)
+			return p.res, p.err
 		default:
 			return &target.ExecResult{ExitCode: 0}, nil
 		}
 	}
+}
+
+// cephProbe 是 dpkg-query 探测的伪造结果。
+type cephProbe struct {
+	res *target.ExecResult
+	err error
+}
+
+// cephDpkg 伪造 dpkg-query 对 Ceph 判据包的回应:已装(退出码 0)/ 判据包全未装
+// (退出码 1 = 没有匹配的包)。
+func cephDpkg(installed bool) cephProbe {
+	if installed {
+		return cephProbe{res: &target.ExecResult{ExitCode: 0, Stdout: "not-installed ceph\ninstalled ceph-mds\ninstalled ceph-mgr\ninstalled ceph-mon\ninstalled ceph-osd\n"}}
+	}
+	return cephProbe{
+		res: &target.ExecResult{ExitCode: 1, Stderr: "dpkg-query: no packages found matching ceph\n"},
+		err: fmt.Errorf("%w: dpkg-query 退出码 1", ErrProbe),
+	}
+}
+
+// stubCephProbe 截住 dpkg-query 探测,返回可改写的伪造结果(须在 wireAptRepoFake 之后调用;
+// 初值未装 Ceph)。
+func stubCephProbe(fr *fakeRunner) *cephProbe {
+	p := cephDpkg(false)
+	orig := fr.runFn
+	fr.runFn = func(sid string, cmd []string) (*target.ExecResult, error) {
+		if strings.Contains(strings.Join(cmd, " "), "dpkg-query") {
+			return p.res, p.err
+		}
+		return orig(sid, cmd)
+	}
+	return &p
 }
 
 func aptDumpOf(files map[string]string) string {
@@ -347,9 +433,11 @@ func TestToggleAptRepoGuards(t *testing.T) {
 	s, ft, fr, _ := newTestService(t)
 	cl := seedCreateCluster(t, s, ft)
 	wireAptRepoFake(fr, aptDumpOf(map[string]string{"/etc/apt/sources.list": listFixture}))
+	probe := stubCephProbe(fr)
 	ctx := context.Background()
 
-	// Ceph 条目只读(第 6 行)。
+	// Ceph 条目在已装 Ceph 的节点上只读(第 6 行);未装/探测失败见 TestToggleAptRepoCephByInstall。
+	*probe = cephDpkg(true)
 	_, err := s.ToggleAptRepo(ctx, cl.ID, "pve1", AptRepoToggleInput{Path: "/etc/apt/sources.list", Key: "6", Enabled: false})
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("ceph toggle = %v, want ErrInvalidInput", err)
@@ -366,6 +454,157 @@ func TestToggleAptRepoGuards(t *testing.T) {
 	_, err = s.ToggleAptRepo(ctx, cl.ID, "pve1", AptRepoToggleInput{Path: "/etc/apt/sources.list", Key: "4", Enabled: true})
 	if !errors.Is(err, ErrReadonly) {
 		t.Fatalf("readonly = %v", err)
+	}
+}
+
+// TestToggleAptRepoCephByInstall Ceph 源是否只读取决于节点有没有装 Ceph:未装 → 可启停
+// (没装 Ceph 的节点上 ceph.list 的企业源就是一行普通配置);已装 → 只读拒绝;
+// 探测失败 → 拿不准不放开,同样拒绝但带出原因。
+func TestToggleAptRepoCephByInstall(t *testing.T) {
+	s, ft, fr, _ := newTestService(t)
+	cl := seedCreateCluster(t, s, ft)
+	wireAptRepoFake(fr, aptDumpOf(map[string]string{"/etc/apt/sources.list": listFixture}))
+	probe := stubCephProbe(fr)
+	ctx := context.Background()
+	in := AptRepoToggleInput{Path: "/etc/apt/sources.list", Key: "6", Enabled: false}
+
+	// 未装:停用第 6 行 ceph 企业源。
+	res, err := s.ToggleAptRepo(ctx, cl.ID, "pve1", in)
+	if err != nil {
+		t.Fatalf("未装 Ceph 时 toggle: %v", err)
+	}
+	if !res.OK || !res.UpdateOK || len(fr.writes) != 1 ||
+		!strings.Contains(fr.writes[0].content, "\n# deb https://enterprise.proxmox.com/debian/ceph-squid bookworm enterprise") {
+		t.Fatalf("res=%+v writes=%+v", res, fr.writes)
+	}
+	// 探测是固定 argv(绝不拼 shell):dpkg-query 直跑,判据包逐个传入。
+	var sawProbe bool
+	for _, run := range fr.runs {
+		if run[0] == "dpkg-query" && run[1] == "-W" && run[len(run)-1] == "ceph-osd" {
+			sawProbe = true
+		}
+	}
+	if !sawProbe {
+		t.Fatalf("未按固定 argv 探测 Ceph: %v", fr.runs)
+	}
+
+	// 已装:只读拒绝。
+	*probe = cephDpkg(true)
+	if _, err := s.ToggleAptRepo(ctx, cl.ID, "pve1", in); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "Ceph 源只读") {
+		t.Fatalf("已装 Ceph 时 toggle = %v, want 只读拒绝", err)
+	}
+
+	// 探测失败:按只读拒绝,原因带出。
+	*probe = cephProbe{err: fmt.Errorf("%w: SSH 不可达", ErrProbe)}
+	if _, err := s.ToggleAptRepo(ctx, cl.ID, "pve1", in); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "无法确认 Ceph 安装状态(SSH 不可达)") {
+		t.Fatalf("探测失败时 toggle = %v, want 按只读拒绝并带原因", err)
+	}
+}
+
+// TestListAptReposCephState 清单带节点 Ceph 安装态:Ceph 条目的只读标记与提示随之变化
+// (未装 → 可启停、无提示;已装 → 只读 + info;探测失败 → 只读 + warn)。
+func TestListAptReposCephState(t *testing.T) {
+	s, ft, fr, _ := newTestService(t)
+	cl := seedCreateCluster(t, s, ft)
+	wireAptRepoFake(fr, aptDumpOf(map[string]string{"/etc/apt/sources.list": listFixture}))
+	probe := stubCephProbe(fr)
+	cases := []struct {
+		probe     cephProbe
+		wantState string
+		wantRo    bool
+		wantKey   string // Ceph 提示键(空 = 无提示)
+		wantLevel string
+	}{
+		{cephDpkg(false), cephInstalledNo, false, "", ""},
+		{cephDpkg(true), cephInstalledYes, true, "ceph-readonly", "info"},
+		{cephProbe{err: fmt.Errorf("%w: dpkg-query 退出码 2", ErrProbe)}, cephInstalledUnknown, true, "ceph-unknown", "warn"},
+	}
+	for _, c := range cases {
+		*probe = c.probe
+		inv, err := s.ListAptRepos(context.Background(), cl.ID, "pve1")
+		if err != nil {
+			t.Fatalf("state %s: %v", c.wantState, err)
+		}
+		if inv.CephInstalled != c.wantState {
+			t.Fatalf("cephInstalled = %q, want %q", inv.CephInstalled, c.wantState)
+		}
+		var key, level string
+		for _, w := range inv.Warnings {
+			if strings.HasPrefix(w.Key, "ceph-") {
+				key, level = w.Key, w.Level
+			}
+		}
+		if key != c.wantKey || level != c.wantLevel {
+			t.Fatalf("state %s: ceph 提示 = (%s,%s), want (%s,%s); 全部 = %+v", c.wantState, key, level, c.wantKey, c.wantLevel, inv.Warnings)
+		}
+		sawCeph := false
+		for _, f := range inv.Files {
+			for _, e := range f.Entries {
+				if e.Kind != "ceph" {
+					continue
+				}
+				sawCeph = true
+				if e.Readonly != c.wantRo {
+					t.Fatalf("state %s: ceph 条目 readonly = %v, want %v", c.wantState, e.Readonly, c.wantRo)
+				}
+			}
+		}
+		if !sawCeph {
+			t.Fatalf("state %s: 清单里没有 ceph 条目", c.wantState)
+		}
+	}
+}
+
+// TestListAptRepoOverviewCeph 总览带各节点 Ceph 安装态与对应提示:pve1 已装(只读说明)、
+// pve2 未装(Ceph 源就是普通条目,无提示)。
+func TestListAptRepoOverviewCeph(t *testing.T) {
+	s, ft, fr, fc := newTestService(t)
+	cl := seedCreateCluster(t, s, ft)
+	poolID, _, _ := s.ensurePool(context.Background(), cl.ID, cl.Name)
+	ft.servers["node2"] = &target.Server{ID: "node2", Name: "pve2", Host: "10.1.0.12", Port: 22, User: "root", PoolID: poolID, Kind: target.KindPVENode}
+	// 带 PVE 非订阅源,避免夹具自身触发「未启用 PVE 源」警告干扰断言。
+	cephDump := "##PWFILE:/etc/apt/sources.list.d/pve-no-subscription.list\ndeb http://download.proxmox.com/debian/pve bookworm pve-no-subscription\n\n##PWEND\n" +
+		"##PWFILE:/etc/apt/sources.list.d/ceph.list\ndeb https://enterprise.proxmox.com/debian/ceph-quincy bookworm enterprise\n\n##PWEND\n"
+	wireAptRepoFake(fr, cephDump)
+	orig := fr.runFn
+	fr.runFn = func(sid string, cmd []string) (*target.ExecResult, error) {
+		if strings.Contains(strings.Join(cmd, " "), "dpkg-query") {
+			p := cephDpkg(sid != "node2")
+			return p.res, p.err
+		}
+		return orig(sid, cmd)
+	}
+	fc.getFn = func(path string) (any, error) {
+		switch {
+		case strings.Contains(path, "/cluster/status"):
+			return []map[string]any{
+				{"type": "cluster", "name": "pve-prod", "quorate": 1},
+				{"type": "node", "name": "pve1", "ip": "10.1.0.11", "online": 1},
+				{"type": "node", "name": "pve2", "ip": "10.1.0.12", "online": 1},
+			}, nil
+		case strings.Contains(path, "/subscription"):
+			return map[string]any{"status": "active"}, nil
+		}
+		return nil, fmt.Errorf("unexpected GET %s", path)
+	}
+
+	ov, err := s.ListAptRepoOverview(context.Background(), cl.ID)
+	if err != nil {
+		t.Fatalf("overview: %v", err)
+	}
+	byNode := map[string]AptRepoNodeSummary{}
+	for _, it := range ov.Items {
+		byNode[it.Node] = it
+	}
+	pve1, pve2 := byNode["pve1"], byNode["pve2"]
+	if pve1.Error != "" || pve2.Error != "" || !pve1.Ceph || !pve2.Ceph {
+		t.Fatalf("pve1 = %+v, pve2 = %+v", pve1, pve2)
+	}
+	if pve1.CephInstalled != cephInstalledYes || len(pve1.Warnings) != 1 || pve1.Warnings[0].Key != "ceph-readonly" {
+		t.Fatalf("pve1 ceph = %+v", pve1)
+	}
+	if pve2.CephInstalled != cephInstalledNo || len(pve2.Warnings) != 0 {
+		t.Fatalf("pve2 ceph = %+v", pve2)
 	}
 }
 

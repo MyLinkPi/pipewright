@@ -545,7 +545,7 @@ func (s *service) upgradeOneNode(ctx context.Context, j *upgradeJob, cl *Cluster
 		// pve-apt-hook 拦截)或未启用 PVE 源(只升 Debian 包,PVE/kernel 更新缺失)
 		// 时拒绝 dist-upgrade,先在仓库管理「应用镜像」修正。清单读不到时放行,
 		// 由 apt-get 自身兜底。
-		if files, repoCodename, rerr := s.readAptRepoFiles(ctx, cl, node); rerr == nil && len(files) > 0 {
+		if files, repoCodename, _, rerr := s.readAptRepoFiles(ctx, cl, node); rerr == nil && len(files) > 0 {
 			// 订阅状态此处写死 inactive:下面三个阻断键都不依赖它,故对判定无影响;
 			// 但若日后把 enterprise-no-sub 加进阻断键,必须先改成真实订阅查询
 			// (GET /nodes/{n}/subscription),否则有有效订阅+企业源的节点会被误拦。

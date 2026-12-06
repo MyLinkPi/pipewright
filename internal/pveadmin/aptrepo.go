@@ -8,7 +8,8 @@
 // (fstabCommit 同形);写入中途失败尽力回滚已提交文件。restore 从备份恢复。
 //
 // 纪律:路径白名单(拒穿越)、单文件 64KiB 上限、固定 argv 绝不拼 shell、
-// Ceph 源只读(大版本升级须人工处理)、企业源不被镜像预设改写(镜像站不承载)。
+// Ceph 源只在已装 Ceph 的节点上只读(未装可启停;大版本升级须人工处理)、
+// 企业源不被镜像预设改写(镜像站不承载)。
 // 镜像预设复用 cloudinit.go mirrorHosts;USTC/清华的 proxmox 镜像带 /proxmox
 // 路径前缀(与 Debian 源纯主机替换不同);阿里云无 proxmox 镜像,PVE 源保持官方。
 package pveadmin
@@ -60,6 +61,9 @@ type AptRepoEntry struct {
 	Components []string `json:"components"`
 	SignedBy   string   `json:"signedBy,omitempty"`
 	Raw        string   `json:"raw,omitempty"`
+	// Readonly 后端判定,与 ToggleAptRepo 闸门同源:目前只有「已装 Ceph 的节点上的
+	// Ceph 源」(未装则可启停;安装态探测失败拿不准也按只读)。
+	Readonly bool `json:"readonly"`
 }
 
 // AptRepoFile 是一个仓库文件。
@@ -78,25 +82,28 @@ type AptRepoWarning struct {
 
 // AptRepoInventory 是节点仓库清单(只读视图)。
 type AptRepoInventory struct {
-	Node         string           `json:"node"`
-	Codename     string           `json:"codename,omitempty"`
-	Subscription string           `json:"subscription,omitempty"`
-	Files        []AptRepoFile    `json:"files"`
-	Warnings     []AptRepoWarning `json:"warnings"`
+	Node          string           `json:"node"`
+	Codename      string           `json:"codename,omitempty"`
+	Subscription  string           `json:"subscription,omitempty"`
+	CephInstalled string           `json:"cephInstalled"` // 节点 Ceph 安装态:yes | no | unknown(探测失败)
+	Files         []AptRepoFile    `json:"files"`
+	Warnings      []AptRepoWarning `json:"warnings"`
 }
 
-// AptRepoNodeSummary 是集群仓库总览里一个节点的摘要(派生自清单,不含逐条目)。
+// AptRepoNodeSummary 是集群仓库总览里一个节点的摘要(派生自清单,不含逐条目;
+// CephInstalled 是节点 Ceph 安装态,离线/出错节点缺省)。
 type AptRepoNodeSummary struct {
-	Node         string           `json:"node"`
-	Online       bool             `json:"online"`
-	Codename     string           `json:"codename,omitempty"`
-	Subscription string           `json:"subscription,omitempty"`
-	PveRepo      string           `json:"pveRepo"` // enterprise | no-subscription | mixed | none
-	Mirror       string           `json:"mirror"`  // official | ustc | tsinghua | aliyun | mixed
-	Ceph         bool             `json:"ceph"`
-	EnabledCount int              `json:"enabledCount"`
-	Warnings     []AptRepoWarning `json:"warnings"`
-	Error        string           `json:"error,omitempty"`
+	Node          string           `json:"node"`
+	Online        bool             `json:"online"`
+	Codename      string           `json:"codename,omitempty"`
+	Subscription  string           `json:"subscription,omitempty"`
+	PveRepo       string           `json:"pveRepo"`                 // enterprise | no-subscription | mixed | none
+	Mirror        string           `json:"mirror"`                  // official | ustc | tsinghua | aliyun | mixed
+	Ceph          bool             `json:"ceph"`                    // 有 ceph 源条目(不看安装态)
+	CephInstalled string           `json:"cephInstalled,omitempty"` // yes | no | unknown(探测失败)
+	EnabledCount  int              `json:"enabledCount"`
+	Warnings      []AptRepoWarning `json:"warnings"`
+	Error         string           `json:"error,omitempty"`
 }
 
 // AptRepoOverview 是集群仓库总览(逐节点错误隔离)。
@@ -514,28 +521,29 @@ func parseAptDump(out string) ([]*aptRepoFileRaw, error) {
 	return files, nil
 }
 
-// readAptRepoFiles SSH 读取节点全部仓库文件 + Debian 代号。
-func (s *service) readAptRepoFiles(ctx context.Context, cl *Cluster, node string) ([]*aptRepoFileRaw, string, error) {
+// readAptRepoFiles SSH 读取节点全部仓库文件 + Debian 代号 + Ceph 安装态
+// (sid 只解析一次:探测复用同一条连接上下文,探测失败不算读失败)。
+func (s *service) readAptRepoFiles(ctx context.Context, cl *Cluster, node string) ([]*aptRepoFileRaw, string, cephInstall, error) {
 	sid, err := s.nodeServerID(ctx, cl, node)
 	if err != nil {
-		return nil, "", err
+		return nil, "", cephInstall{}, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, aptRepoCmdTO)
 	defer cancel()
 	res, err := s.runner.Run(rctx, sid, []string{"sh", "-c", aptRepoDumpScript})
 	if err != nil {
-		return nil, "", err
+		return nil, "", cephInstall{}, err
 	}
 	files, perr := parseAptDump(res.Stdout)
 	if perr != nil {
-		return nil, "", perr
+		return nil, "", cephInstall{}, perr
 	}
 	codename := ""
 	cres, cerr := s.runner.Run(rctx, sid, []string{"cat", "/etc/os-release"})
 	if cerr == nil && cres != nil {
 		codename = osReleaseCodename(cres.Stdout)
 	}
-	return files, codename, nil
+	return files, codename, detectCephInstalled(rctx, s.runner, sid), nil
 }
 
 // osReleaseCodename 解析 /etc/os-release 的 VERSION_CODENAME(KEY=VALUE 格式,
@@ -552,6 +560,106 @@ func osReleaseCodename(out string) string {
 		}
 	}
 	return ""
+}
+
+// ---- Ceph 安装态(决定 Ceph 源是否只读) ---------------------------------------------------
+
+// cephPackages 是「节点已装 Ceph」的判据包:ceph 元包 + 各守护进程包。
+// ceph-common/ceph-fuse 是客户端库,装了不代表节点在跑 Ceph,不作判据。
+var cephPackages = []string{"ceph", "ceph-mds", "ceph-mgr", "ceph-mon", "ceph-osd"}
+
+// 节点 Ceph 安装态。unknown = 探测失败:拿不准不放开,Ceph 源按只读处理。
+const (
+	cephInstalledYes     = "yes"
+	cephInstalledNo      = "no"
+	cephInstalledUnknown = "unknown"
+)
+
+// cephInstall 是一次 Ceph 安装态探测结果。
+type cephInstall struct {
+	state string // cephInstalledYes | cephInstalledNo | cephInstalledUnknown
+	err   error  // 仅 unknown:探测失败原因
+}
+
+// detectCephInstalled SSH 查 dpkg 库里 Ceph 判据包的安装态(固定 argv,绝不拼 shell)。
+// 探测失败不往上抛:调用方拿到 unknown 后按只读处理,原因经 cephRepoWarning 给到告警。
+func detectCephInstalled(ctx context.Context, r Runner, sid string) cephInstall {
+	rctx, cancel := context.WithTimeout(ctx, aptRepoCmdTO)
+	defer cancel()
+	res, err := r.Run(rctx, sid, append([]string{"dpkg-query", "-W", "-f=${db:Status-Status} ${binary:Package}\n"}, cephPackages...))
+	if res == nil {
+		if err == nil {
+			err = fmt.Errorf("dpkg-query 无返回")
+		}
+		return cephInstall{state: cephInstalledUnknown, err: err}
+	}
+	return parseCephInstall(res.Stdout, res.ExitCode, err)
+}
+
+// parseCephInstall 解析 dpkg-query -W 输出(每行「<状态> <包名>」)。任一判据包 installed →
+// yes;否则只要 dpkg-query 有产出就说明判据包未装 → no(退出码 1 = 有包名没匹配上,部分匹配
+// 也是 1;或 stdout 非空)。-W 的包名参数按 glob 匹配,这里传的都是不带通配符的精确名,
+// 输出里只有这几个包本身(真机实测);「stdout 非空但全是非判据包」仅作防御。只有
+// 「退出码 0 却没有任何输出」(dpkg 语义上不可能)与执行失败才 unknown(不放开)。
+func parseCephInstall(stdout string, exitCode int, err error) cephInstall {
+	if err != nil && exitCode != 1 {
+		return cephInstall{state: cephInstalledUnknown, err: err}
+	}
+	for _, ln := range strings.Split(stdout, "\n") {
+		f := strings.Fields(ln)
+		if len(f) == 2 && f[0] == "installed" && isCephPackage(f[1]) {
+			return cephInstall{state: cephInstalledYes}
+		}
+	}
+	if exitCode == 1 || strings.TrimSpace(stdout) != "" {
+		return cephInstall{state: cephInstalledNo}
+	}
+	return cephInstall{state: cephInstalledUnknown, err: fmt.Errorf("dpkg-query 未返回任何匹配(退出码 %d)", exitCode)}
+}
+
+// isCephPackage 判包名是否 Ceph 判据包(多架构包名带 :arch 限定,先剥掉)。
+func isCephPackage(name string) bool {
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		name = name[:i]
+	}
+	for _, p := range cephPackages {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
+// cephRepoReadonly 判定条目是否只读:Ceph 源只在已装 Ceph 的节点上锁(源里 Ceph 包的版本
+// 牵动整个 Ceph 集群,须人工按官方流程处理);没装 Ceph 时它就是一行普通源,可启停。
+func cephRepoReadonly(kind string, ci cephInstall) bool {
+	return kind == "ceph" && ci.state != cephInstalledNo
+}
+
+// cephRepoWarning 按安装态给 Ceph 源提示:已装 → 只读说明(info);探测失败 → 无法确认、
+// 按只读处理(warn);未装 → 无(此时 Ceph 源就是普通条目)。
+func cephRepoWarning(ci cephInstall) []AptRepoWarning {
+	switch ci.state {
+	case cephInstalledYes:
+		return []AptRepoWarning{{Key: "ceph-readonly", Level: "info",
+			Message: "节点已安装 Ceph:Ceph 源只读,Ceph 的大版本升级须人工按官方流程处理"}}
+	case cephInstalledUnknown:
+		return []AptRepoWarning{{Key: "ceph-unknown", Level: "warn",
+			Message: "无法确认 Ceph 安装状态,Ceph 源按只读处理: " + unwrapTail(ci.err)}}
+	}
+	return nil
+}
+
+// hasCephRepo 判断清单里是否有 ceph 条目(与 aptRepoSummary 的 Ceph 口径一致)。
+func hasCephRepo(files []*aptRepoFileRaw) bool {
+	for _, f := range files {
+		for _, e := range f.entries {
+			if e.kind == "ceph" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ---- 变换 -------------------------------------------------------------------------------
@@ -815,11 +923,11 @@ func (s *service) ListAptRepos(ctx context.Context, id, node string) (*AptRepoIn
 	if err != nil {
 		return nil, err
 	}
-	files, codename, err := s.readAptRepoFiles(ctx, cl, node)
+	files, codename, ci, err := s.readAptRepoFiles(ctx, cl, node)
 	if err != nil {
 		return nil, err
 	}
-	inv := &AptRepoInventory{Node: node, Codename: codename, Files: make([]AptRepoFile, 0, len(files))}
+	inv := &AptRepoInventory{Node: node, Codename: codename, CephInstalled: ci.state, Files: make([]AptRepoFile, 0, len(files))}
 	if _, c, cerr := s.clientFor(ctx, id); cerr == nil {
 		var sb apiSubscription
 		if gerr := c.Get(ctx, "/api2/json/nodes/"+node+"/subscription", &sb); gerr == nil {
@@ -834,11 +942,15 @@ func (s *service) ListAptRepos(ctx context.Context, id, node string) (*AptRepoIn
 			pf.Entries = append(pf.Entries, AptRepoEntry{
 				Key: e.key, Enabled: e.enabled, Kind: e.kind, Types: strings.Join(e.types, " "),
 				URIs: e.uris, Suites: e.suites, Components: e.components, SignedBy: e.signedBy, Raw: e.raw,
+				Readonly: cephRepoReadonly(e.kind, ci),
 			})
 		}
 		inv.Files = append(inv.Files, pf)
 	}
 	inv.Warnings = aptRepoWarnings(files, codename, inv.Subscription)
+	if hasCephRepo(files) {
+		inv.Warnings = append(inv.Warnings, cephRepoWarning(ci)...)
+	}
 	return inv, nil
 }
 
@@ -848,18 +960,17 @@ func isStableSuiteAlias(st string) bool {
 	return st == "stable" || strings.HasPrefix(st, "stable-")
 }
 
-// aptRepoWarnings 计算清单警告(企业源无订阅/suite 不符/stable 别名漂移/Ceph 只读/无 PVE 源)。
+// aptRepoWarnings 计算清单警告(企业源无订阅/suite 不符/stable 别名漂移/无 PVE 源;
+// Ceph 源的提示取决于节点安装态,见 cephRepoWarning)。
 // 返回值恒为非 nil(零警告也返回空数组):序列化为 [] 而非 null,前端可安全遍历。
 func aptRepoWarnings(files []*aptRepoFileRaw, codename, subscription string) []AptRepoWarning {
 	ws := []AptRepoWarning{}
-	enterpriseEnabled, cephSeen, pveEnabled := false, false, false
+	enterpriseEnabled, pveEnabled := false, false
 	suiteMismatch := false
 	stableAlias := false
 	for _, f := range files {
 		for _, e := range f.entries {
 			switch e.kind {
-			case "ceph":
-				cephSeen = true
 			case "pve":
 				if e.enabled {
 					pveEnabled = true
@@ -897,10 +1008,6 @@ func aptRepoWarnings(files []*aptRepoFileRaw, codename, subscription string) []A
 	if !pveEnabled {
 		ws = append(ws, AptRepoWarning{Key: "no-pve-repo", Level: "warn", Message: "未启用任何 PVE 软件源,将无法收到 PVE 更新"})
 	}
-	if cephSeen {
-		ws = append(ws, AptRepoWarning{Key: "ceph-readonly", Level: "info",
-			Message: "检测到 Ceph 源(只读展示):Ceph 集群的大版本升级须人工按官方流程处理"})
-	}
 	return ws
 }
 
@@ -916,7 +1023,7 @@ var mirrorHostPreset = func() map[string]string {
 // aptRepoSummary 从清单派生总览摘要:PVE 源类型/镜像/Ceph/启用条目数。
 // PveRepo 看启用的 pve 条目企业/公共两侧;Mirror 看启用 debian+pve 条目主机里出现的
 // 非官方镜像预设(0=official,1=该名,>1=mixed;aliyun 预设下 PVE 保持官方仍计 aliyun);
-// Ceph 任意 ceph 条目存在即真(与 aptRepoWarnings 口径一致)。
+// Ceph 只看有没有 ceph 源条目(与安装态无关,安装态见 AptRepoNodeSummary.CephInstalled)。
 func aptRepoSummary(files []*aptRepoFileRaw) (pveRepo, mirror string, ceph bool, enabledCount int) {
 	entEnabled, pubEnabled := false, false
 	mirrors := map[string]bool{}
@@ -993,12 +1100,13 @@ func (s *service) ListAptRepoOverview(ctx context.Context, id string) (*AptRepoO
 		}
 		nctx, cancel := context.WithTimeout(ctx, updatesNodeTO)
 		defer cancel()
-		files, codename, rerr := s.readAptRepoFiles(nctx, cl, n.Name)
+		files, codename, ci, rerr := s.readAptRepoFiles(nctx, cl, n.Name)
 		if rerr != nil {
 			item.Error = unwrapTail(rerr)
 			return
 		}
 		item.Codename = codename
+		item.CephInstalled = ci.state
 		var sb apiSubscription
 		if gerr := c.Get(nctx, "/api2/json/nodes/"+n.Name+"/subscription", &sb); gerr == nil {
 			item.Subscription = sb.Status
@@ -1007,11 +1115,14 @@ func (s *service) ListAptRepoOverview(ctx context.Context, id string) (*AptRepoO
 		}
 		item.PveRepo, item.Mirror, item.Ceph, item.EnabledCount = aptRepoSummary(files)
 		item.Warnings = aptRepoWarnings(files, codename, item.Subscription)
+		if item.Ceph {
+			item.Warnings = append(item.Warnings, cephRepoWarning(ci)...)
+		}
 	})
 	return out, nil
 }
 
-// ToggleAptRepo 启停单条目(ceph 拒绝;重读最新防 TOCTOU,按 key 定位)。
+// ToggleAptRepo 启停单条目(已装 Ceph 的节点上 ceph 源拒绝;重读最新防 TOCTOU,按 key 定位)。
 func (s *service) ToggleAptRepo(ctx context.Context, id, node string, in AptRepoToggleInput) (*AptRepoWriteResult, error) {
 	if !nameRe.MatchString(node) {
 		return nil, fmt.Errorf("%w: 节点名不合规", ErrInvalidInput)
@@ -1026,7 +1137,7 @@ func (s *service) ToggleAptRepo(ctx context.Context, id, node string, in AptRepo
 	if cl.Readonly {
 		return nil, fmt.Errorf("%w: 集群 %s 处于只读模式,请在设置页解锁后再修改仓库", ErrReadonly, cl.Name)
 	}
-	files, _, err := s.readAptRepoFiles(ctx, cl, node)
+	files, _, ci, err := s.readAptRepoFiles(ctx, cl, node)
 	if err != nil {
 		return nil, err
 	}
@@ -1044,7 +1155,10 @@ func (s *service) ToggleAptRepo(ctx context.Context, id, node string, in AptRepo
 	if e == nil {
 		return nil, fmt.Errorf("%w: 条目 %s 不存在(文件可能已变化,请刷新)", ErrInvalidInput, in.Key)
 	}
-	if e.kind == "ceph" {
+	if cephRepoReadonly(e.kind, ci) {
+		if ci.state == cephInstalledUnknown {
+			return nil, fmt.Errorf("%w: 无法确认 Ceph 安装状态(%s),Ceph 源按只读处理", ErrInvalidInput, unwrapTail(ci.err))
+		}
 		return nil, fmt.Errorf("%w: Ceph 源只读,须人工管理", ErrInvalidInput)
 	}
 	if e.enabled == in.Enabled {
@@ -1072,7 +1186,7 @@ func (s *service) SetAptRepoMirror(ctx context.Context, id, node, preset string)
 	if cl.Readonly {
 		return nil, fmt.Errorf("%w: 集群 %s 处于只读模式,请在设置页解锁后再修改仓库", ErrReadonly, cl.Name)
 	}
-	files, codename, err := s.readAptRepoFiles(ctx, cl, node)
+	files, codename, _, err := s.readAptRepoFiles(ctx, cl, node)
 	if err != nil {
 		return nil, err
 	}
@@ -1259,7 +1373,7 @@ func (s *service) SetAptRepoPreset(ctx context.Context, id, node, preset string)
 	if cl.Readonly {
 		return nil, fmt.Errorf("%w: 集群 %s 处于只读模式,请在设置页解锁后再修改仓库", ErrReadonly, cl.Name)
 	}
-	files, codename, err := s.readAptRepoFiles(ctx, cl, node)
+	files, codename, _, err := s.readAptRepoFiles(ctx, cl, node)
 	if err != nil {
 		return nil, err
 	}
