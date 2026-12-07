@@ -190,6 +190,89 @@ type dfUsage struct {
 	Total uint64
 }
 
+// diskLayout 是 `parted -s -m <盘> -- unit s print` 读出的盘上布局(逻辑扇区口径)。
+type diskLayout struct {
+	diskSectors uint64            // 整盘逻辑扇区数
+	sectorSize  uint64            // 逻辑扇区字节数
+	parts       map[int][2]uint64 // 分区号 → {起始扇区, 结束扇区}(均含端点)
+}
+
+// end 返回 num 号分区的结束扇区。
+func (l diskLayout) end(num int) uint64 { return l.parts[num][1] }
+
+// isLast 报告 num 号分区之后盘上是否再无分区(按扇区位置判,不看分区号序)。
+func (l diskLayout) isLast(num int) bool {
+	mine, ok := l.parts[num]
+	if !ok {
+		return true
+	}
+	for _, span := range l.parts {
+		if span[1] > mine[1] {
+			return false
+		}
+	}
+	return true
+}
+
+// roomAfter 返回 num 号分区之后到盘尾的空闲字节数(分区不在表里或越界视为 0)。
+func (l diskLayout) roomAfter(num int) uint64 {
+	span, ok := l.parts[num]
+	if !ok || span[1] >= l.diskSectors {
+		return 0
+	}
+	return (l.diskSectors - 1 - span[1]) * l.sectorSize
+}
+
+// sizeBytes 返回 num 号分区的盘上容量(字节)。
+func (l diskLayout) sizeBytes(num int) uint64 {
+	span, ok := l.parts[num]
+	if !ok {
+		return 0
+	}
+	return (span[1] - span[0] + 1) * l.sectorSize
+}
+
+// parseDiskLayout 解析 `parted -s -m <盘> -- unit s print` 的 stdout:
+//
+//	BYT;
+//	/dev/sda:419430400s:scsi:512:512:gpt:VMware Virtual disk:;
+//	1:2048s:1048575s:1048528s:vfat:boot, esp:;
+//	2:1048576s:209715166s:208666591s:ext4::;
+//
+// 只取整盘行(以 /dev/ 起头)与分区行的前几个字段,分区名里的冒号不影响。整盘行缺失
+// 或其数字解析不出即视为读不到(ok=false);解析不出或 end < start 的分区行跳过。
+func parseDiskLayout(out string) (diskLayout, bool) {
+	l := diskLayout{parts: map[int][2]uint64{}}
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSuffix(strings.TrimSpace(raw), ";")
+		f := strings.Split(line, ":")
+		switch {
+		case strings.HasPrefix(line, "/dev/") && len(f) >= 4:
+			sectors, okS := parseSectorCount(f[1])
+			sectorSize, okB := parseSectorCount(f[3])
+			if okS && okB {
+				l.diskSectors, l.sectorSize = sectors, sectorSize
+			}
+		case len(f) >= 3 && f[0] != "" && !strings.HasPrefix(f[0], "/"):
+			num, okN := parseSectorCount(f[0])
+			start, ok1 := parseSectorCount(f[1])
+			end, ok2 := parseSectorCount(f[2])
+			// end < start 说明这行不是可信的分区行(乱序/损坏),丢弃而不是让后续
+			// 容量计算无符号下溢成天文数字。
+			if okN && ok1 && ok2 && end >= start {
+				l.parts[int(num)] = [2]uint64{start, end}
+			}
+		}
+	}
+	return l, l.diskSectors > 0 && l.sectorSize > 0 && len(l.parts) > 0
+}
+
+// parseSectorCount 解析扇区数(可带 s 后缀;非数字返回 false)。
+func parseSectorCount(s string) (uint64, bool) {
+	n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(s), "s"), 10, 64)
+	return n, err == nil
+}
+
 // dmName 计算 LVM 设备的 /dev/mapper 名(vg-lv,名中 "-" 转义为 "--";lsblk 树上的
 // lvm 节点以此路径出现,用于 LV 与树节点匹配)。
 func dmName(vg, lv string) string {

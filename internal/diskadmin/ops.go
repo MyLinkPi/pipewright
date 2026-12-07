@@ -1,7 +1,8 @@
 // ops.go — 分区/格式化/挂载/扩缩容操作。
 //
 // 统一纪律:每个写操作先过解锁闸门 → 校验入参(白名单正则)→ 实时重查拓扑做守卫
-// (不信任请求时的快照,防 TOCTOU)→ argv 执行 → 返回。parted 一律 -s 脚本模式;
+// (不信任请求时的快照,防 TOCTOU)→ argv 执行 → 返回。parted 以 -s 脚本模式跑无提问的
+// 命令(脚本模式下交互提问一律按否定回答);带提问的扩容链路见 GrowPartition。
 // 分区表变更后 partx -u 通知内核并轮询新节点出现。
 package diskadmin
 
@@ -16,6 +17,12 @@ import (
 // run 是 runner.Run 的薄封装(错误已在 runner 层包装)。
 func (s *service) run(ctx context.Context, serverID string, cmd []string) error {
 	_, err := s.runner.Run(ctx, serverID, cmd)
+	return err
+}
+
+// runWithStdin 同 run,但把 answers 喂给远端命令的标准输入(parted 交互提问的应答)。
+func (s *service) runWithStdin(ctx context.Context, serverID string, cmd []string, answers string) error {
+	_, err := s.runner.RunWithStdin(ctx, serverID, cmd, strings.NewReader(answers))
 	return err
 }
 
@@ -185,9 +192,22 @@ func (s *service) DeletePartition(ctx context.Context, serverID string, in Parti
 	return nil
 }
 
+// growRoomBytes 是「盘尾确有可扩空间」的判定阈值:末分区贴着盘尾时,其后只剩 GPT 备份头
+// 与分区项数组(512B 扇区盘约 33 个扇区)之类的零头,远小于 1MiB。
+const growRoomBytes = 1 << 20
+
 // GrowPartition 把末分区扩到盘尾并按文件系统类型扩容(xfs/btrfs 须已挂载)。
 // 系统分区(protected)允许在线扩容,但扩前必须备份整盘分区表;备份失败即放弃,绝不
 // 触碰分区表。中途失败不自动回滚:分区已扩而文件系统未扩时回滚会截断数据。
+//
+// 末分区已贴着盘尾时不动分区表,只补文件系统:重试幂等(上次停在「分区已扩、文件
+// 系统未扩」,或重启之后,再点一次即补齐)。
+//
+// 改表不走 parted -s:脚本模式下 parted 的交互提问一律按否定回答 ——「分区正在使用,
+// 是否继续」必被拒(挂载中的分区永远扩不了),「GPT 空间未用尽,是否修复」必被忽略
+// (盘在虚拟化层扩容后备份头不在盘尾,100% 扩不进新增空间)。改用非脚本模式 +
+// ---pretend-input-tty,把 Fix / Yes 经 stdin 喂给 parted;GPT 修复提问会清空命令行
+// 剩余参数,所以修 GPT 与 resizepart 拆成两次调用。
 func (s *service) GrowPartition(ctx context.Context, serverID string, target string) (*GrowResult, error) {
 	if err := s.requireUnlocked(serverID); err != nil {
 		return nil, err
@@ -216,8 +236,19 @@ func (s *service) GrowPartition(ctx context.Context, serverID string, target str
 	if err := checkGrowFilesystem(dev, topo.Tools); err != nil {
 		return nil, err
 	}
+	num, err := partitionNumber(dev)
+	if err != nil {
+		return nil, err
+	}
+	// 盘上布局(读不到则视为未知,由扩后校验兜底)。「末分区」按扇区位置判:lsblk 子
+	// 节点按分区号排列,分区号与盘上顺序不一致时以盘上为准。
+	layout, hasLayout := s.readDiskLayout(octx, serverID, parent.Path, num)
+	if hasLayout && !layout.isLast(num) {
+		return nil, fmt.Errorf("%w: %s 之后盘上还有别的分区(扩容仅支持末分区)", ErrNotLastPartition, target)
+	}
+	skipResize := hasLayout && layout.roomAfter(num) < growRoomBytes
 	var backupPath string
-	if dev.Protected {
+	if !skipResize && dev.Protected {
 		if !topo.Tools.Sfdisk {
 			return nil, fmt.Errorf("%w: 远端缺少 sfdisk,无法备份分区表,拒绝扩容系统分区 %s", ErrInvalidInput, target)
 		}
@@ -229,18 +260,45 @@ func (s *service) GrowPartition(ctx context.Context, serverID string, target str
 			return nil, fmt.Errorf("%w: 分区表备份为空,拒绝扩容 %s(备份路径 %s)", ErrExec, target, backupPath)
 		}
 	}
-	num, err := partitionNumber(dev)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.run(octx, serverID, []string{"parted", "-s", parent.Path, "--", "resizepart", strconv.Itoa(num), "100%"}); err != nil {
-		if backupPath != "" {
-			return nil, fmt.Errorf("%w(系统分区 %s,分区表已备份至 %s;若仅部分成功请勿回滚分区表)", err, target, backupPath)
+	// execNote 给改表阶段的失败附上备份位置(半成功时提示勿回滚)。
+	execNote := func(msg string) error {
+		if backupPath == "" {
+			return fmt.Errorf("%w: %s", ErrExec, msg)
 		}
-		return nil, err
+		return fmt.Errorf("%w: %s(系统分区 %s,分区表已备份至 %s;若仅部分成功请勿回滚分区表)", ErrExec, msg, target, backupPath)
 	}
-	if topo.Tools.Partx {
-		_ = s.run(octx, serverID, []string{"partx", "-u", parent.Path})
+	if !skipResize {
+		// GPT 备份头不在盘尾(盘被扩过)时迁到盘尾 —— 即交互里对「Not all of the space
+		// available…」答 Fix;只挪备份头,分区不动。旧版 parted 会连问两次,多喂一行无妨。
+		if parent.PTType == "gpt" {
+			if err := s.runWithStdin(octx, serverID,
+				[]string{"parted", "---pretend-input-tty", parent.Path, "--", "print"}, "Fix\nFix\n"); err != nil {
+				return nil, execNote(fmt.Sprintf("修复 GPT 备份头位置失败,未改动分区: %v", err))
+			}
+		}
+		// 「Partition … is being used. Are you sure you want to continue?」答 Yes;
+		// 旧版 parted 的这一问会吞掉命令行里的 100%,故再喂一行 100% 顶上。
+		if err := s.runWithStdin(octx, serverID,
+			[]string{"parted", "---pretend-input-tty", parent.Path, "--", "resizepart", strconv.Itoa(num), "100%"}, "Yes\n100%\n"); err != nil {
+			if backupPath != "" {
+				return nil, fmt.Errorf("%w(系统分区 %s,分区表已备份至 %s;若仅部分成功请勿回滚分区表)", err, target, backupPath)
+			}
+			return nil, err
+		}
+		after, hasAfter := s.readDiskLayout(octx, serverID, parent.Path, num)
+		if hasLayout && hasAfter && after.end(num) <= layout.end(num) {
+			// parted 对 resizepart 不检查写表结果:退出 0 不代表写成功,以盘上为准。
+			return nil, execNote(fmt.Sprintf("parted 未改动分区表(%s 结束扇区仍为 %d),文件系统未扩容", target, layout.end(num)))
+		}
+		layout, hasLayout = after, hasAfter
+	}
+	// 内核跟上盘上尺寸后才扩文件系统;布局未知时无从得知盘上尺寸,只要求容量确实变大。
+	want, wantKnown := dev.SizeBytes+1, false
+	if hasLayout {
+		want, wantKnown = layout.sizeBytes(num), true
+	}
+	if err := s.syncPartitionSize(octx, serverID, target, parent.Path, num, topo.Tools, want, wantKnown); err != nil {
+		return nil, execNote(err.Error())
 	}
 	if err := s.growFilesystem(ctx, serverID, dev, topo.Tools); err != nil {
 		if backupPath != "" {
@@ -249,6 +307,91 @@ func (s *service) GrowPartition(ctx context.Context, serverID string, target str
 		return nil, err
 	}
 	return &GrowResult{Protected: dev.Protected, BackupPath: backupPath}, nil
+}
+
+// readDiskLayout 只读地取盘上布局;命令失败或输出解析不出(含表里找不到 num 号分区)
+// 即视为读不到,调用方降级处理而不中断扩容。GPT 备份头不在盘尾时 parted 只在 stderr
+// 警告,退出码仍为 0。
+func (s *service) readDiskLayout(ctx context.Context, serverID, disk string, num int) (diskLayout, bool) {
+	res, err := s.runner.Run(ctx, serverID, []string{"parted", "-s", "-m", disk, "--", "unit", "s", "print"})
+	if err != nil {
+		return diskLayout{}, false
+	}
+	layout, ok := parseDiskLayout(res.Stdout)
+	if !ok {
+		return diskLayout{}, false
+	}
+	_, ok = layout.parts[num]
+	return layout, ok
+}
+
+// syncPartitionSize 让内核跟上盘上分区尺寸并确认生效。parted 改表后内核未必认出新尺寸
+// (使用中的分区整盘重读恒失败):此时 resize2fs / xfs_growfs 会对着旧容量「无事可做」
+// 并以 0 退出,假成功比失败更糟 —— 拿不到新容量就报错,绝不让文件系统扩容带着旧尺寸跑。
+// partx -u --nr 只点名本分区:对使用中的分区走 BLKPG_RESIZE_PARTITION 原地改尺寸,不动
+// 盘上其它分区;约 4 秒内仍认不出即放弃。
+func (s *service) syncPartitionSize(ctx context.Context, serverID, partPath, disk string, num int, tools ToolStatus, want uint64, wantKnown bool) error {
+	var size uint64
+	var seen bool
+	var lastErr, partxErr error
+	for attempt := 0; ; attempt++ {
+		var err error
+		if size, err = s.deviceSize(ctx, serverID, partPath); err == nil && size >= want {
+			return nil
+		}
+		lastErr = err
+		seen = err == nil
+		switch {
+		case attempt == 0:
+			if tools.Partx {
+				partxErr = s.run(ctx, serverID, []string{"partx", "-u", "--nr", strconv.Itoa(num), disk})
+			}
+		case attempt >= 3:
+			switch {
+			case !seen:
+				return fmt.Errorf("无法确认内核是否识别分区新容量: %v", lastErr)
+			case wantKnown:
+				return fmt.Errorf("分区表上 %s 已扩至盘尾,内核仍按旧容量识别(%s,应为 %s)%s;请重启服务器后重新执行扩容以补齐文件系统(分区表已扩,无需回滚)",
+					partPath, gib(size), gib(want), partxNote(partxErr))
+			default:
+				return fmt.Errorf("分区容量未增加(仍为 %s)%s:可能已到盘尾、分区表未写入或内核未识别新容量;请核对 `parted -m %s unit s print` 的输出",
+					gib(size), partxNote(partxErr), disk)
+			}
+		default:
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("等待内核识别分区新容量中断: %v", ctx.Err())
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+}
+
+// partxNote 把 partx 同步内核失败的原因拼进人话错误(未失败返回空)。runner 层已给 err
+// 包过 ErrExec 前缀,这里去掉,免得与外层错误的前缀重复。
+func partxNote(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf(";partx 同步内核失败: %s", strings.TrimPrefix(err.Error(), ErrExec.Error()+": "))
+}
+
+// deviceSize 实时取内核视角的设备容量(lsblk 直读 sysfs;设备消失或采集失败返回错误)。
+func (s *service) deviceSize(ctx context.Context, serverID, path string) (uint64, error) {
+	topo, err := s.collect(ctx, serverID)
+	if err != nil {
+		return 0, err
+	}
+	d := topo.findDevice(path)
+	if d == nil {
+		return 0, fmt.Errorf("%w: %s 在拓扑中不可见", ErrDeviceNotFound, path)
+	}
+	return d.SizeBytes, nil
+}
+
+// gib 把字节数格式化为 GiB(一位小数)。
+func gib(b uint64) string {
+	return strconv.FormatFloat(float64(b)/(1<<30), 'f', 1, 64) + "GiB"
 }
 
 // checkGrowFilesystem 只校验扩容前置条件(文件系统类型/工具/挂载状态),不执行命令。

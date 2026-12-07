@@ -5,7 +5,10 @@ package diskadmin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +23,8 @@ import (
 type fakeRunner struct {
 	mu         sync.Mutex
 	calls      []string
-	stdins     []string // 与 WithStdin 调用一一对应的 stdin 内容
+	stdins     []string          // 与 WithStdin 调用一一对应的 stdin 内容
+	stdinByKey map[string]string // 命令 → 最近一次喂入的 stdin
 	queues     map[string][]*target.ExecResult
 	sticky     map[string]*target.ExecResult
 	outputs    map[string]*target.ExecResult
@@ -30,6 +34,7 @@ type fakeRunner struct {
 
 func newFakeRunner() *fakeRunner {
 	return &fakeRunner{
+		stdinByKey: map[string]string{},
 		queues:     map[string][]*target.ExecResult{},
 		sticky:     map[string]*target.ExecResult{},
 		outputs:    map[string]*target.ExecResult{},
@@ -51,9 +56,11 @@ func (f *fakeRunner) RunWithStdin(_ context.Context, _ string, cmd []string, std
 	b, _ := io.ReadAll(stdin)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, cmdKey(cmd))
+	key := cmdKey(cmd)
+	f.calls = append(f.calls, key)
 	f.stdins = append(f.stdins, string(b))
-	return f.dispatch(cmdKey(cmd))
+	f.stdinByKey[key] = string(b)
+	return f.dispatch(key)
 }
 
 func (f *fakeRunner) dispatch(key string) (*target.ExecResult, error) {
@@ -98,6 +105,25 @@ func (f *fakeRunner) lastStdin() string {
 		return ""
 	}
 	return f.stdins[len(f.stdins)-1]
+}
+
+// stdinFor 返回 key 命令最近一次喂入的 stdin(从未带 stdin 调用返回空)。
+func (f *fakeRunner) stdinFor(key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stdinByKey[key]
+}
+
+// firstIndex 返回首个等于 key 或以 key 起头的调用序号(无则 -1),用于断言命令先后。
+func (f *fakeRunner) firstIndex(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, c := range f.calls {
+		if strings.HasPrefix(c, key) {
+			return i
+		}
+	}
+	return -1
 }
 
 // fakeServers 仅实现 Get(Topology 用;其余方法继承 nil 接口,测试不触)。
@@ -513,6 +539,11 @@ func containsPrefix(fr *fakeRunner, prefix string) bool {
 	return false
 }
 
+// touchedTable 报告是否跑过任何会改写分区表/内核分区视图的命令(扩容的改表链路)。
+func touchedTable(fr *fakeRunner) bool {
+	return containsPrefix(fr, "parted ---pretend-input-tty") || containsPrefix(fr, "partx -u")
+}
+
 func TestMountFstabVerifyFailure(t *testing.T) {
 	fr := newFakeRunner()
 	svc := newTestService(fr, "root")
@@ -625,8 +656,8 @@ func TestGrowPartitionGuards(t *testing.T) {
 	if !errors.Is(err, ErrMountRequired) {
 		t.Fatalf("xfs 未挂载扩容应拒绝: %v", err)
 	}
-	if fr.called("parted -s /dev/vdc -- resizepart 2 100%") {
-		t.Fatalf("文件系统预检失败不应改动分区表: %v", fr.calls)
+	if containsPrefix(fr, "parted ") {
+		t.Fatalf("文件系统预检失败不应触碰分区表: %v", fr.calls)
 	}
 
 	// 缺 resize2fs:同样在动分区表之前拒绝。
@@ -637,16 +668,126 @@ func TestGrowPartitionGuards(t *testing.T) {
 	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("缺 resize2fs 应拒绝: %v", err)
 	}
-	if fr.called("parted -s /dev/vdc -- resizepart 2 100%") || containsPrefix(fr, "sh -c umask 077; sfdisk -d") {
+	if containsPrefix(fr, "parted ") || containsPrefix(fr, "sh -c umask 077; sfdisk -d") {
 		t.Fatalf("文件系统预检失败不应备份或改动分区表: %v", fr.calls)
 	}
+
+	// 分区号最大但盘上位置不在最后(1 号分区延伸得更远):以盘上为准拒绝,且不备份。
+	fr = newFakeRunner()
+	svc = newTestService(fr, "root")
+	unlock(svc)
+	seedCollect(fr, protectedRootScript(true))
+	seedLayout(fr, "/dev/vdc", partedLayoutOut("/dev/vdc", "gpt", vdcDiskSectors,
+		"1:104857600s:209715166s:104857567s:ext4::",
+		"2:2048s:157286399s:157286352s:ext4::"))
+	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrNotLastPartition) {
+		t.Fatalf("盘上非末分区应拒绝: %v", err)
+	}
+	if containsPrefix(fr, "sfdisk -d") || containsPrefix(fr, "parted ---pretend-input-tty") {
+		t.Fatalf("非末分区不应备份或改表: %v", fr.calls)
+	}
+}
+
+// ── 扩容夹具:vdc/vdd 盘均 209715200s(100GiB);vdc2 自 104857600s 起,扩前止于
+// 157286399s(25GiB),扩后止于 209715166s(GPT 末尾可用扇区);vdd1 自 2048s 起。──
+
+const (
+	vdcDiskSectors  = 209715200
+	vdc2Start       = 104857600
+	vdc2EndBefore   = 157286399
+	vdc2EndAfter    = 209715166
+	vdc2BytesBefore = (vdc2EndBefore - vdc2Start + 1) * 512
+	vdc2BytesAfter  = (vdc2EndAfter - vdc2Start + 1) * 512
+	vdd1EndBefore   = 104857599
+	vdd1EndAfter    = 209715166
+	vdd1BytesBefore = (vdd1EndBefore - 2048 + 1) * 512
+	vdd1BytesAfter  = (vdd1EndAfter - 2048 + 1) * 512
+)
+
+// partedLayoutArgs 是只读的盘上布局查询命令。
+func partedLayoutArgs(disk string) []string {
+	return []string{"parted", "-s", "-m", disk, "--", "unit", "s", "print"}
+}
+
+// partedLayoutOut 生成布局查询的 stdout(整盘 diskSectors 个扇区、label 分区表类型 —— 用
+// parted 的叫法,MBR 是 msdos(lsblk 的 PTTYPE 才叫 dos);分区行原样拼接)。
+func partedLayoutOut(disk, label string, diskSectors uint64, parts ...string) string {
+	out := fmt.Sprintf("BYT;\n%s:%ds:virtio:512:512:%s:Virtio disk:;\n", disk, diskSectors, label)
+	for _, p := range parts {
+		out += p + ";\n"
+	}
+	return out
+}
+
+// vdcLayout:vdc 两分区(GPT),vdc2 止于 end2。
+func vdcLayout(end2 uint64) string {
+	return partedLayoutOut("/dev/vdc", "gpt", vdcDiskSectors,
+		"1:2048s:104857599s:104855552s:ext4::",
+		fmt.Sprintf("2:%ds:%ds:%ds:ext4::", vdc2Start, end2, end2-vdc2Start+1))
+}
+
+// vddLayout:vdd 单分区(MBR),vdd1 止于 end1。
+func vddLayout(end1 uint64) string {
+	return partedLayoutOut("/dev/vdd", "msdos", vdcDiskSectors,
+		fmt.Sprintf("1:2048s:%ds:%ds:btrfs::", end1, end1-2048+1))
+}
+
+// seedLayout 给 disk 的布局查询排队响应(扩前 → 扩后;耗尽后粘住最后一条)。
+func seedLayout(fr *fakeRunner, disk string, outs ...string) {
+	key := cmdKey(partedLayoutArgs(disk))
+	q := fr.queues[key]
+	for _, o := range outs {
+		q = append(q, &target.ExecResult{Stdout: o})
+	}
+	fr.queues[key] = q
+}
+
+// withPartSize 把拓扑脚本里分区 path 的容量改成 size 字节(模拟内核认出扩容后的分区;
+// 可叠加调用)。
+func withPartSize(script, path string, size uint64) string {
+	i := strings.Index(script, `"path":"`+path+`","name":"`)
+	if i < 0 {
+		panic("夹具里找不到分区 " + path)
+	}
+	const lead = `"size":`
+	j := strings.Index(script[i:], lead)
+	if j < 0 {
+		panic("夹具里 " + path + " 没有 size 字段")
+	}
+	j += i + len(lead)
+	k := strings.Index(script[j:], ",")
+	return script[:j] + strconv.FormatUint(size, 10) + script[j+k:]
+}
+
+// withDiskPTType 把拓扑脚本里整盘 path 的分区表类型改成 pttype。
+func withDiskPTType(script, path, pttype string) string {
+	i := strings.Index(script, `"path":"`+path+`"`)
+	if i < 0 {
+		panic("夹具里找不到整盘 " + path)
+	}
+	j := strings.Index(script[i:], `"pttype":"gpt"`)
+	if j < 0 {
+		panic("夹具里 " + path + " 不是 gpt")
+	}
+	return script[:i+j] + `"pttype":"` + pttype + `"` + script[i+j+len(`"pttype":"gpt"`):]
+}
+
+// growResizeKey / growGptFixKey 是改表两条命令的 fake 键。
+func growResizeKey(disk string, num int) string {
+	return cmdKey([]string{"parted", "---pretend-input-tty", disk, "--", "resizepart", strconv.Itoa(num), "100%"})
+}
+
+func growGptFixKey(disk string) string {
+	return cmdKey([]string{"parted", "---pretend-input-tty", disk, "--", "print"})
 }
 
 func TestGrowProtectedPartition(t *testing.T) {
 	fr := newFakeRunner()
 	svc := newTestService(fr, "root")
 	unlock(svc)
-	seedCollect(fr, protectedRootScript(true))
+	before := withPartSize(protectedRootScript(true), "/dev/vdc2", vdc2BytesBefore)
+	seedCollect(fr, before, withPartSize(before, "/dev/vdc2", vdc2BytesAfter)) // 守卫 → 扩后内核视角
+	seedLayout(fr, "/dev/vdc", vdcLayout(vdc2EndBefore), vdcLayout(vdc2EndAfter))
 	ctx := context.Background()
 
 	res, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2")
@@ -656,21 +797,217 @@ func TestGrowProtectedPartition(t *testing.T) {
 	if res == nil || !res.Protected || !strings.HasPrefix(res.BackupPath, "/root/.pipewright-parttable-") {
 		t.Fatalf("应返回保护标记与备份路径: %+v", res)
 	}
-	for _, prefix := range []string{
-		"sh -c umask 077; sfdisk -d",
-		"test -s /root/.pipewright-parttable-",
-	} {
-		if !containsPrefix(fr, prefix) {
-			t.Fatalf("缺少备份命令 %s;实际: %v", prefix, fr.calls)
+	if !containsPrefix(fr, "test -s /root/.pipewright-parttable-") {
+		t.Fatalf("缺少备份校验命令;实际: %v", fr.calls)
+	}
+	// 改表链路:备份 → 修 GPT(答 Fix)→ 扩分区(答 Yes)→ 扩文件系统。-s 脚本模式对提问
+	// 一律按否定回答,挂载中的分区永远扩不了,绝不能再走回去。
+	gptFix, resize := growGptFixKey("/dev/vdc"), growResizeKey("/dev/vdc", 2)
+	if got := fr.stdinFor(gptFix); got != "Fix\nFix\n" {
+		t.Fatalf("GPT 修复应答异常: %q", got)
+	}
+	if got := fr.stdinFor(resize); got != "Yes\n100%\n" {
+		t.Fatalf("扩分区应答异常: %q", got)
+	}
+	last := -1
+	for _, key := range []string{"sh -c umask 077; sfdisk -d", gptFix, resize, "resize2fs /dev/vdc2"} {
+		i := fr.firstIndex(key)
+		if i <= last {
+			t.Fatalf("命令 %s 缺失或顺序不对;实际: %v", key, fr.calls)
+		}
+		last = i
+	}
+	if containsPrefix(fr, "parted -s /dev/vdc -- resizepart") {
+		t.Fatalf("不应再用 -s 脚本模式扩分区: %v", fr.calls)
+	}
+}
+
+// TestGrowMBRSkipsGptFix:非 GPT 盘不跑 GPT 修复那一步,直接扩分区。
+func TestGrowMBRSkipsGptFix(t *testing.T) {
+	fr := newFakeRunner()
+	svc := newTestService(fr, "root")
+	unlock(svc)
+	before := withPartSize(withDiskPTType(baseScript(), "/dev/vdd", "dos"), "/dev/vdd1", vdd1BytesBefore)
+	seedCollect(fr, before, withPartSize(before, "/dev/vdd1", vdd1BytesAfter))
+	seedLayout(fr, "/dev/vdd", vddLayout(vdd1EndBefore), vddLayout(vdd1EndAfter))
+
+	if _, err := svc.GrowPartition(context.Background(), "s1", "/dev/vdd1"); err != nil {
+		t.Fatalf("MBR 末分区扩容应成功: %v", err)
+	}
+	if fr.called(growGptFixKey("/dev/vdd")) {
+		t.Fatalf("MBR 盘不应跑 GPT 修复: %v", fr.calls)
+	}
+	if got := fr.stdinFor(growResizeKey("/dev/vdd", 1)); got != "Yes\n100%\n" {
+		t.Fatalf("扩分区应答异常: %q", got)
+	}
+	if !fr.called("btrfs filesystem resize max /mnt/b1") {
+		t.Fatalf("缺少文件系统扩容: %v", fr.calls)
+	}
+}
+
+// TestGrowKernelLagThenPartx:改表后内核仍按旧容量识别(parted 老版本不会原地改尺寸),
+// partx -u --nr 补上并确认生效后才扩文件系统。
+func TestGrowKernelLagThenPartx(t *testing.T) {
+	fr := newFakeRunner()
+	svc := newTestService(fr, "root")
+	unlock(svc)
+	before := withPartSize(withDiskPTType(baseScript(), "/dev/vdd", "dos"), "/dev/vdd1", vdd1BytesBefore)
+	seedCollect(fr, before, before, withPartSize(before, "/dev/vdd1", vdd1BytesAfter)) // 守卫 → 滞后 → 跟上
+	seedLayout(fr, "/dev/vdd", vddLayout(vdd1EndBefore), vddLayout(vdd1EndAfter))
+
+	if _, err := svc.GrowPartition(context.Background(), "s1", "/dev/vdd1"); err != nil {
+		t.Fatalf("内核经 partx 跟上后扩容应成功: %v", err)
+	}
+	resize, partx, growFS := growResizeKey("/dev/vdd", 1), "partx -u --nr 1 /dev/vdd", "btrfs filesystem resize max /mnt/b1"
+	last := -1
+	for _, key := range []string{resize, partx, growFS} {
+		i := fr.firstIndex(key)
+		if i <= last {
+			t.Fatalf("命令 %s 缺失或顺序不对;实际: %v", key, fr.calls)
+		}
+		last = i
+	}
+}
+
+// TestGrowNoRoomSkipsTableWrite:末分区已贴着盘尾 → 不备份、不改表,只补文件系统
+// (上次停在「分区已扩、文件系统未扩」后重试即补齐,幂等)。
+func TestGrowNoRoomSkipsTableWrite(t *testing.T) {
+	fr := newFakeRunner()
+	svc := newTestService(fr, "root")
+	unlock(svc)
+	seedCollect(fr, withPartSize(protectedRootScript(true), "/dev/vdc2", vdc2BytesAfter)) // 内核已与盘上一致
+	seedLayout(fr, "/dev/vdc", vdcLayout(vdc2EndAfter))
+
+	res, err := svc.GrowPartition(context.Background(), "s1", "/dev/vdc2")
+	if err != nil {
+		t.Fatalf("贴着盘尾的末分区应直接补文件系统: %v", err)
+	}
+	if res.BackupPath != "" {
+		t.Fatalf("未改表不应产生备份: %+v", res)
+	}
+	for _, prefix := range []string{"sfdisk -d", "parted ---pretend-input-tty", "partx -u"} {
+		if containsPrefix(fr, prefix) {
+			t.Fatalf("贴着盘尾不应改表(%s): %v", prefix, fr.calls)
 		}
 	}
-	for _, want := range []string{
-		"parted -s /dev/vdc -- resizepart 2 100%",
-		"partx -u /dev/vdc",
-		"resize2fs /dev/vdc2",
-	} {
-		if !fr.called(want) {
-			t.Fatalf("缺少命令: %s;实际: %v", want, fr.calls)
+	if !fr.called("resize2fs /dev/vdc2") {
+		t.Fatalf("应补齐文件系统: %v", fr.calls)
+	}
+}
+
+// TestGrowKernelNeverUpdated:分区表扩了但内核始终认不出新容量 → 报错,绝不带着旧尺寸
+// 去扩文件系统(resize2fs 会「无事可做」并以 0 退出,假成功)。
+func TestGrowKernelNeverUpdated(t *testing.T) {
+	fr := newFakeRunner()
+	svc := newTestService(fr, "root")
+	unlock(svc)
+	seedCollect(fr, withPartSize(protectedRootScript(true), "/dev/vdc2", vdc2BytesBefore))
+	seedLayout(fr, "/dev/vdc", vdcLayout(vdc2EndBefore), vdcLayout(vdc2EndAfter))
+	// partx 也救不回来(按 runner 层的包装形态注入):失败原因要带进人话错误,且 runner
+	// 已包过的 ErrExec 前缀不再重复一遍。
+	fr.fails["partx -u --nr 2 /dev/vdc"] = fmt.Errorf("%w: partx 退出码 1\nstderr: partx: no such partition", ErrExec)
+
+	_, err := svc.GrowPartition(context.Background(), "s1", "/dev/vdc2")
+	if !errors.Is(err, ErrExec) || !strings.Contains(err.Error(), "重启") {
+		t.Fatalf("内核未识别新容量应报错并提示重启: %v", err)
+	}
+	if !strings.Contains(err.Error(), ";partx 同步内核失败: partx 退出码 1\nstderr: partx: no such partition") {
+		t.Fatalf("应带上 partx 失败原因: %v", err)
+	}
+	if n := strings.Count(err.Error(), ErrExec.Error()); n != 1 {
+		t.Fatalf("ErrExec 前缀应只出现一次,得 %d 次: %v", n, err)
+	}
+	if !fr.called("partx -u --nr 2 /dev/vdc") {
+		t.Fatalf("应先尝试 partx 同步内核: %v", fr.calls)
+	}
+	if containsPrefix(fr, "resize2fs") {
+		t.Fatalf("内核未认出新容量时不得扩文件系统: %v", fr.calls)
+	}
+}
+
+func TestPartxNote(t *testing.T) {
+	if got := partxNote(nil); got != "" {
+		t.Fatalf("未失败应返回空: %q", got)
+	}
+	if got := partxNote(fmt.Errorf("%w: partx 退出码 1\nstderr: boom", ErrExec)); got != ";partx 同步内核失败: partx 退出码 1\nstderr: boom" {
+		t.Fatalf("应去掉 runner 已带的 ErrExec 前缀: %q", got)
+	}
+	if got := partxNote(errors.New("raw")); got != ";partx 同步内核失败: raw" {
+		t.Fatalf("非 ErrExec 错误应原样带入: %q", got)
+	}
+}
+
+// TestGrowTableWriteFailures:GPT 修复失败 / parted 退出 0 却没写表,都在动文件系统前拦下。
+func TestGrowTableWriteFailures(t *testing.T) {
+	ctx := context.Background()
+	before := withPartSize(protectedRootScript(true), "/dev/vdc2", vdc2BytesBefore)
+
+	// GPT 修复失败:不扩分区、不扩文件系统。
+	fr := newFakeRunner()
+	svc := newTestService(fr, "root")
+	unlock(svc)
+	seedCollect(fr, before)
+	seedLayout(fr, "/dev/vdc", vdcLayout(vdc2EndBefore))
+	fr.fails[growGptFixKey("/dev/vdc")] = errors.New("parted exit 1")
+	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrExec) {
+		t.Fatalf("GPT 修复失败应报 ErrExec: %v", err)
+	}
+	if fr.called(growResizeKey("/dev/vdc", 2)) || containsPrefix(fr, "resize2fs") {
+		t.Fatalf("GPT 修复失败后不应继续扩分区: %v", fr.calls)
+	}
+
+	// 盘上结束扇区没变(parted 不检查写表结果,退出 0 不代表写成功)。
+	fr = newFakeRunner()
+	svc = newTestService(fr, "root")
+	unlock(svc)
+	seedCollect(fr, before, withPartSize(before, "/dev/vdc2", vdc2BytesAfter))
+	seedLayout(fr, "/dev/vdc", vdcLayout(vdc2EndBefore))
+	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrExec) || !strings.Contains(err.Error(), "未改动分区表") {
+		t.Fatalf("分区表未变应报错: %v", err)
+	}
+	if containsPrefix(fr, "resize2fs") {
+		t.Fatalf("分区表未变时不得扩文件系统: %v", fr.calls)
+	}
+}
+
+func TestParseDiskLayout(t *testing.T) {
+	out := "BYT;\n" +
+		"/dev/sda:419430400s:scsi:512:4096:gpt:VMware Virtual disk:;\n" +
+		"1:2048s:1048575s:1048528s:vfat:boot, esp:EFI:Service;\n" +
+		"2:1048576s:209715166s:208666591s:ext4::;\n"
+	l, ok := parseDiskLayout(out)
+	if !ok || l.diskSectors != 419430400 || l.sectorSize != 512 {
+		t.Fatalf("整盘行解析异常: %+v ok=%v", l, ok)
+	}
+	if l.end(2) != 209715166 || l.end(1) != 1048575 || len(l.parts) != 2 {
+		t.Fatalf("分区行解析异常(分区名含冒号不应受影响): %+v", l)
+	}
+	if l.isLast(1) || !l.isLast(2) {
+		t.Fatalf("末分区判定异常: %+v", l)
+	}
+	if l.roomAfter(2) != (419430400-1-209715166)*512 || l.sizeBytes(2) != 208666591*512 {
+		t.Fatalf("余量/容量计算异常: room=%d size=%d", l.roomAfter(2), l.sizeBytes(2))
+	}
+	// 读不到:空输出 / 无整盘行 / parted 报错文本。
+	for _, bad := range []string{"", "BYT;\n2:2048s:157286399s:157286352s:ext4::;\n", "Error: /dev/sda: unrecognised disk label\n"} {
+		if _, ok := parseDiskLayout(bad); ok {
+			t.Fatalf("不应解析成功: %q", bad)
+		}
+	}
+	// 乱序分区行(end < start)丢弃,不让容量计算无符号下溢。
+	if l2, ok := parseDiskLayout("BYT;\n/dev/sda:1000s:scsi:512:512:gpt:X:;\n" +
+		"1:100s:900s:801s:ext4::;\n2:900s:100s:1s:ext4::;\n"); !ok || len(l2.parts) != 1 || l2.end(1) != 900 {
+		t.Fatalf("乱序分区行应被丢弃: %+v ok=%v", l2, ok)
+	}
+	// 越界与极值:结束扇区贴着/超出盘尾或取到 MaxUint64 时余量为 0,不发生无符号回绕。
+	extreme := diskLayout{diskSectors: 1000, sectorSize: 512, parts: map[int][2]uint64{
+		1: {100, math.MaxUint64}, // end+1 会回绕成 0 的那一格
+		2: {100, 999},            // 恰在盘尾最后一个扇区
+		3: {100, 1000},           // 越界
+	}}
+	for num := 1; num <= 3; num++ {
+		if room := extreme.roomAfter(num); room != 0 {
+			t.Fatalf("分区 %d 余量应为 0,得 %d", num, room)
 		}
 	}
 }
@@ -686,7 +1023,7 @@ func TestGrowProtectedPartitionBackups(t *testing.T) {
 	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("缺 sfdisk 应拒绝: %v", err)
 	}
-	if fr.called("parted -s /dev/vdc -- resizepart 2 100%") {
+	if touchedTable(fr) {
 		t.Fatalf("备份不可用不应改动分区表: %v", fr.calls)
 	}
 
@@ -699,7 +1036,7 @@ func TestGrowProtectedPartitionBackups(t *testing.T) {
 	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrExec) {
 		t.Fatalf("备份失败应拒绝: %v", err)
 	}
-	if fr.called("parted -s /dev/vdc -- resizepart 2 100%") {
+	if touchedTable(fr) {
 		t.Fatalf("备份失败不应改动分区表: %v", fr.calls)
 	}
 
@@ -712,7 +1049,7 @@ func TestGrowProtectedPartitionBackups(t *testing.T) {
 	if _, err := svc.GrowPartition(ctx, "s1", "/dev/vdc2"); !errors.Is(err, ErrExec) {
 		t.Fatalf("备份为空应拒绝: %v", err)
 	}
-	if fr.called("parted -s /dev/vdc -- resizepart 2 100%") {
+	if touchedTable(fr) {
 		t.Fatalf("备份为空不应改动分区表: %v", fr.calls)
 	}
 
