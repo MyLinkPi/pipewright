@@ -37,6 +37,9 @@ const (
 	ActionProjectCreate      = "project_create"
 	ActionProjectUpdate      = "project_update"
 	ActionProjectDelete      = "project_delete"
+	// ActionProjectPurge 删除项目时的额外清理(镜像 / 已注册服务 / 目标机容器 / 通知 / 制品);
+	// 与 project_delete 成对出现(无勾选项时不记)。detail 只含名称与计数,绝无凭据/命令输出。
+	ActionProjectPurge       = "project_purge"
 	ActionRunTriggerManual   = "run_trigger_manual"
 	ActionPasswordChange     = "password_change"
 	ActionSessionRevoke      = "session_revoke"

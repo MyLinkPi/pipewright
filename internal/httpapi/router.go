@@ -53,6 +53,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/pipeline"
 	"github.com/huangchengsir/pipewright/internal/platformhttps"
 	"github.com/huangchengsir/pipewright/internal/project"
+	"github.com/huangchengsir/pipewright/internal/projectpurge"
 	"github.com/huangchengsir/pipewright/internal/pveadmin"
 	"github.com/huangchengsir/pipewright/internal/redisadmin"
 	"github.com/huangchengsir/pipewright/internal/retention"
@@ -139,6 +140,7 @@ type options struct {
 	dbBackupSvc          *dbbackup.Service
 	maintenance          *maintenance.Service
 	projectMirrorCleaner func(ctx context.Context, repoURL string)
+	projectPurge         *projectpurge.Service
 	certMgmt             certmgmt.Service
 	certDeploys          *certdeploy.Service
 	dnsProviders         dnsprovider.Service
@@ -540,6 +542,14 @@ func WithProjectMirrorCleaner(fn func(ctx context.Context, repoURL string)) Opti
 	return func(o *options) { o.projectMirrorCleaner = fn }
 }
 
+// WithProjectPurge 注入「删除项目时的完整清理」编排器(internal/projectpurge),挂载
+// GET /api/projects/{id}/purge-preview(影响预览,只读)并让 DELETE /api/projects/{id} 支持
+// 可选请求体 {"purge":{...}} 逐项勾选额外清理(镜像 / 已注册服务 / 目标机容器 / 通知 / 制品)。
+// 不传则删除项目保持旧行为(仅平台数据 + 镜像回收,204)。
+func WithProjectPurge(s *projectpurge.Service) Option {
+	return func(o *options) { o.projectPurge = s }
+}
+
 // WithCertMgmt 注入证书管理服务(acme.sh 自动签发/续期 + 手动导入),挂载 /api/certmgmt/* 路由
 // (GET auth;写方法 auth + CSRF + 审计;create 为异步签发,201 立即返回 pending 行)。
 // 签发引擎(acme.sh 宿主机脚本)运行在服务注册网关主机上,经已注入的 target.Service 编排。
@@ -839,7 +849,10 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 		ar.Post("/projects", makeCreateProjectHandler(p, aud))
 		ar.Post("/projects/test-clone", makeTestCloneHandler(p))
 		ar.Patch("/projects/{id}", makeUpdateProjectHandler(p, aud, o.pipelines, o.serviceReg, o.runs, heads))
-		ar.Delete("/projects/{id}", makeDeleteProjectHandler(p, aud, o.projectMirrorCleaner))
+		ar.Delete("/projects/{id}", makeDeleteProjectHandler(p, aud, o.projectMirrorCleaner, o.projectPurge))
+		// 删除前的影响预览(只读):列出将被清理的已注册服务 / 目标机容器 / 通知 / 制品规模。
+		// 未在 memberGate 白名单内 → 与删除同为管理员专属。
+		ar.Get("/projects/{id}/purge-preview", makeProjectPurgePreviewHandler(o.projectPurge))
 
 		// 用户体系(管理员):普通用户列表、邀请生成/列表/撤销、项目成员增删查。
 		// 普通用户由 memberGate 默认拒绝;此组再叠加 requireAdmin 做纵深防御。

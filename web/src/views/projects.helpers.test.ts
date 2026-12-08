@@ -6,7 +6,128 @@
  * 上反复排查(实测 Codeup SSH 场景)。
  */
 import { describe, it, expect } from 'vitest'
-import { repoHost, isSSHRepoUrl, classifyCredentialReject } from './projects.helpers'
+import {
+  repoHost,
+  isSSHRepoUrl,
+  classifyCredentialReject,
+  buildPurgeItems,
+  purgeOptionsFrom,
+} from './projects.helpers'
+import type { PurgePreview } from '../api/projects'
+
+/** 一份最小的影响预览;按需覆盖字段。 */
+function preview(over: Partial<PurgePreview> = {}): PurgePreview {
+  return {
+    projectId: 'p1',
+    projectName: 'shop',
+    platform: { runs: 3, deployTargets: 2, runLogs: 10, artifacts: 0, routes: 0, templates: 0 },
+    repoMirror: { shared: false, sharedWith: [] },
+    services: [],
+    containers: [],
+    warnings: [],
+    ...over,
+  }
+}
+
+describe('buildPurgeItems', () => {
+  it('平台数据恒存在、恒勾选且锁定;其余项默认不勾', () => {
+    const items = buildPurgeItems(preview())
+    const platform = items.find((i) => i.key === 'platform')
+    expect(platform).toBeDefined()
+    expect(platform?.checked).toBe(true)
+    expect(platform?.locked).toBe(true)
+    expect(platform?.count).toBe(3)
+    for (const item of items) {
+      if (item.key !== 'platform') {
+        expect(item.checked).toBe(false)
+        expect(item.locked).toBe(false)
+      }
+    }
+  })
+
+  it('数量为 0 的项不展示(仅平台数据 + 镜像)', () => {
+    const keys = buildPurgeItems(preview()).map((i) => i.key)
+    expect(keys).toEqual(['platform', 'repoMirror'])
+  })
+
+  it('有服务/容器/通知/制品时展示对应项,容器声明依赖 services', () => {
+    const items = buildPurgeItems(
+      preview({
+        platform: { runs: 1, deployTargets: 1, runLogs: 5, artifacts: 4, routes: 1, templates: 2 },
+        services: [
+          {
+            id: 'svc-1',
+            name: 'shop',
+            fqdn: 'shop.example.com',
+            exclusive: true,
+            referencedBy: [],
+            instanceCount: 1,
+            containerCount: 1,
+          },
+        ],
+        containers: [
+          { serverId: 'srv-1', serverName: 'web-1', container: 'web-1', serviceId: 'svc-1', serviceName: 'shop.example.com' },
+        ],
+      }),
+    )
+    const byKey = Object.fromEntries(items.map((i) => [i.key, i]))
+    expect(Object.keys(byKey).sort()).toEqual(
+      ['artifacts', 'containers', 'notifications', 'platform', 'repoMirror', 'services'].sort(),
+    )
+    expect(byKey.services.count).toBe(1)
+    expect(byKey.containers.count).toBe(1)
+    expect(byKey.containers.requires).toBe('services')
+    expect(byKey.notifications.count).toBe(3)
+    expect(byKey.artifacts.count).toBe(4)
+    expect(byKey.services.hintKey).toBeUndefined()
+  })
+
+  it('存在共用服务 / 共用镜像时给出提示 key', () => {
+    const items = buildPurgeItems(
+      preview({
+        repoMirror: { shared: true, sharedWith: [{ id: 'p2', name: 'other' }] },
+        services: [
+          {
+            id: 'svc-2',
+            name: 'api',
+            fqdn: 'api.example.com',
+            exclusive: false,
+            referencedBy: [{ id: 'p2', name: 'other' }],
+            instanceCount: 1,
+            containerCount: 1,
+          },
+        ],
+      }),
+    )
+    const byKey = Object.fromEntries(items.map((i) => [i.key, i]))
+    expect(byKey.repoMirror.hintKey).toBe('projects.purgeMirrorShared')
+    expect(byKey.services.hintKey).toBe('projects.purgeSharedSkip')
+  })
+
+  it('预览缺失(加载失败)时只给必清的平台数据项', () => {
+    const items = buildPurgeItems(null)
+    expect(items).toHaveLength(1)
+    expect(items[0].key).toBe('platform')
+    expect(items[0].locked).toBe(true)
+  })
+})
+
+describe('purgeOptionsFrom', () => {
+  it('全未勾选时返回 undefined(走后端 204 旧契约,只删平台数据)', () => {
+    expect(purgeOptionsFrom({})).toBeUndefined()
+    expect(purgeOptionsFrom({ platform: true })).toBeUndefined()
+  })
+
+  it('有任一勾选时返回完整选项对象', () => {
+    expect(purgeOptionsFrom({ services: true, containers: true })).toEqual({
+      repoMirror: false,
+      services: true,
+      containers: true,
+      notifications: false,
+      artifacts: false,
+    })
+  })
+})
 
 describe('repoHost', () => {
   it('解析 http(s)/ssh scheme 地址的 host(不含端口与用户段)', () => {

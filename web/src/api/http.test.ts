@@ -109,6 +109,24 @@ describe('http client', () => {
     expect(res).toBeUndefined()
   })
 
+  it('delete without data sends no request body', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }))
+    await http.delete('/api/x')
+    const init = fetchMock.mock.calls[0][1]
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+  })
+
+  it('delete with data sends a JSON body (删除项目时的清理项)', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { cleaned: {} }))
+    await http.delete('/api/projects/p1', { purge: { services: true, containers: true } })
+    const init = fetchMock.mock.calls[0][1]
+    expect(init.method).toBe('DELETE')
+    expect(JSON.parse(init.body as string)).toEqual({
+      purge: { services: true, containers: true },
+    })
+  })
+
   it('parses the canonical { error: { code, message } } envelope on non-2xx', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(400, { error: { code: 'invalid_input', message: '字段缺失' } }, false),

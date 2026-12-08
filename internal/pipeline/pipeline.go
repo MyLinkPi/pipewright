@@ -136,6 +136,10 @@ type Service interface {
 	// regServiceId(一键生成)优先,gatewayService(legacy 服务名)兜底 —— 与部署期 regServiceRef 的
 	// 取值语义一致。只读:项目尚无流水线配置行时返回空切片(不惰性生成默认配置,无副作用)。
 	RegServiceRefs(ctx context.Context, projectID string) ([]string, error)
+	// RegServiceRefsByProject 批量返回每个项目流水线绑定的「服务注册」引用(项目 id → refs,
+	// 语义同 RegServiceRefs)。一条 SQL 扫全表,供「删除项目时判断某服务是否被其它项目引用」
+	// 避免逐项目 N+1 查询。只读:无流水线配置行的项目不出现在结果里。
+	RegServiceRefsByProject(ctx context.Context) (map[string][]string, error)
 	// HasConfig 只读报告项目是否已有已保存的流水线配置行(不惰性生成默认种子;
 	// 供集群对端展示「流水线就绪」等无副作用探测)。
 	HasConfig(ctx context.Context, projectID string) bool
@@ -295,6 +299,35 @@ func (s *service) RegServiceRefs(ctx context.Context, projectID string) ([]strin
 		}
 	}
 	return collectRegServiceRefs(&spec), nil
+}
+
+// RegServiceRefsByProject 见接口注释:一条 SQL 取全部项目的 spec,逐行复用 collectRegServiceRefs。
+// 单个项目 spec 脏 JSON 不拖垮整体判断:跳过该项目(等价于「该项目无绑定」)。
+func (s *service) RegServiceRefsByProject(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT project_id, spec_json FROM pipeline_configs`)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: load specs for reg refs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string][]string)
+	for rows.Next() {
+		var projectID, specJSON string
+		if serr := rows.Scan(&projectID, &specJSON); serr != nil {
+			return nil, fmt.Errorf("pipeline: scan spec for reg refs: %w", serr)
+		}
+		var spec Spec
+		if strings.TrimSpace(specJSON) != "" {
+			if uerr := json.Unmarshal([]byte(specJSON), &spec); uerr != nil {
+				continue // 脏 spec:按「无绑定」处理,不阻断其它项目
+			}
+		}
+		out[projectID] = collectRegServiceRefs(&spec)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, fmt.Errorf("pipeline: iterate specs for reg refs: %w", rerr)
+	}
+	return out, nil
 }
 
 // collectRegServiceRefs 遍历 spec 收集部署节点上的服务注册引用:regServiceId 优先、

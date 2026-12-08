@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/audit"
 	"github.com/huangchengsir/pipewright/internal/identity"
 	"github.com/huangchengsir/pipewright/internal/project"
+	"github.com/huangchengsir/pipewright/internal/projectpurge"
 	"github.com/huangchengsir/pipewright/internal/run"
 	"github.com/huangchengsir/pipewright/internal/servicereg"
 )
@@ -213,6 +215,11 @@ func writeProjectError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "project_not_found", "项目不存在")
 	case errors.Is(err, project.ErrProjectHasActiveRuns):
 		writeError(w, http.StatusConflict, "project_has_active_runs", "该项目有进行中的运行,无法删除")
+	case errors.Is(err, projectpurge.ErrInvalidOptions):
+		writeError(w, http.StatusBadRequest, "invalid_purge_options", "勾选「清理目标机容器」时必须同时勾选「清理已注册服务」,否则网关会指向已删除的端点")
+	case errors.Is(err, projectpurge.ErrContainerCleanupFailed):
+		// 容器清理失败即中止:平台数据与服务均未改动,可重试。摘要只含容器@机器名与目标机报错。
+		writeError(w, http.StatusConflict, "purge_failed", "目标机容器清理失败,已中止删除(平台数据未改动):"+err.Error())
 	case errors.Is(err, project.ErrEmptyName):
 		writeError(w, http.StatusBadRequest, "invalid_project", "项目名称不能为空")
 	case errors.Is(err, project.ErrEmptyRepoURL):
@@ -390,16 +397,64 @@ func makeUpdateProjectHandler(svc project.Service, aud audit.Recorder, pipe proj
 }
 
 // makeDeleteProjectHandler 返回 DELETE /api/projects/{id} handler。
-// 删除成功后追加 project_delete 审计;并经 mirrorCleaner 回收仓库镜像(磁盘治理:无其它
-// 项目共用同一 repo_url 时删本地 git 镜像;nil = 未装配,保持旧行为,best-effort 不影响删除)。
-func makeDeleteProjectHandler(svc project.Service, aud audit.Recorder, mirrorCleaner func(ctx context.Context, repoURL string)) http.HandlerFunc {
+//
+// 请求体可选:{"purge":{"repoMirror":bool,"services":bool,"containers":bool,
+// "notifications":bool,"artifacts":bool}} —— 逐项勾选「删除项目时的额外清理」。
+//   - 空体 / 无 purge 字段 / 全 false → 旧行为:仅删平台数据 + 回收仓库镜像,204 No Content。
+//   - 有任一勾选项 → 走 projectpurge 编排(容器 → 服务 → 通知 → 平台数据 → 镜像/制品),
+//     200 + 清理结果明细(cleaned / skipped / warnings)。
+//
+// 审计:恒记 project_delete;有勾选项时追加 project_purge(detail 只含名称与计数)。
+// purge 为 nil(未装配)时即使带 body 也退回旧行为。
+func makeDeleteProjectHandler(
+	svc project.Service,
+	aud audit.Recorder,
+	mirrorCleaner func(ctx context.Context, repoURL string),
+	purge *projectpurge.Service,
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusServiceUnavailable, "internal", "项目服务未初始化")
 			return
 		}
 		id := chi.URLParam(r, "id")
-		// 删前取 repo_url(删后行就没了),供镜像回收回调。
+
+		// 可选请求体(空体 = io.EOF,不算错误)。
+		var req struct {
+			Purge *projectpurge.Options `json:"purge"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+		if derr := json.NewDecoder(r.Body).Decode(&req); derr != nil && !errors.Is(derr, io.EOF) {
+			writeError(w, http.StatusBadRequest, "bad_request", "请求体格式错误")
+			return
+		}
+
+		if purge != nil && req.Purge != nil && req.Purge.Any() {
+			res, err := purge.Execute(r.Context(), id, *req.Purge)
+			if err != nil {
+				writeProjectError(w, err)
+				return
+			}
+			recordAudit(r.Context(), aud, audit.Entry{
+				Actor:      auditActor,
+				Action:     audit.ActionProjectDelete,
+				TargetType: audit.TargetProject,
+				TargetID:   id,
+				IP:         clientIP(r),
+			})
+			recordAudit(r.Context(), aud, audit.Entry{
+				Actor:      auditActor,
+				Action:     audit.ActionProjectPurge,
+				TargetType: audit.TargetProject,
+				TargetID:   id,
+				Detail:     purgeAuditDetail(*req.Purge, res),
+				IP:         clientIP(r),
+			})
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+
+		// 旧路径:删前取 repo_url(删后行就没了),供镜像回收回调。
 		var repoURL string
 		if mirrorCleaner != nil {
 			if p, gerr := svc.Get(r.Context(), id); gerr == nil && p != nil {
@@ -421,6 +476,55 @@ func makeDeleteProjectHandler(svc project.Service, aud audit.Recorder, mirrorCle
 			mirrorCleaner(context.WithoutCancel(r.Context()), repoURL)
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// makeProjectPurgePreviewHandler 返回 GET /api/projects/{id}/purge-preview handler(只读)。
+// 列出删除该项目将影响到的资源:必清的平台数据规模、本地镜像是否被共用、已注册服务
+// (独占/共用 + 引用方)、可定位的目标机容器、无法定位的实例告警。不做任何写操作。
+func makeProjectPurgePreviewHandler(purge *projectpurge.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if purge == nil {
+			writeError(w, http.StatusServiceUnavailable, "internal", "清理服务未初始化")
+			return
+		}
+		pv, err := purge.Preview(r.Context(), chi.URLParam(r, "id"))
+		if err != nil {
+			writeProjectError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, pv)
+	}
+}
+
+// purgeAuditDetail 把清理结果压成审计 detail:只含选项、名称与计数,绝无凭据 / 命令输出。
+func purgeAuditDetail(opt projectpurge.Options, res *projectpurge.Result) map[string]any {
+	services := make([]string, 0, len(res.Cleaned.Services))
+	services = append(services, res.Cleaned.Services...)
+	containers := make([]string, 0, len(res.Cleaned.Containers))
+	for _, c := range res.Cleaned.Containers {
+		containers = append(containers, c.Container+"@"+c.ServerName)
+	}
+	skipped := make([]string, 0, len(res.Skipped))
+	for _, sk := range res.Skipped {
+		skipped = append(skipped, sk.Kind+":"+sk.Name+":"+sk.Reason)
+	}
+	return map[string]any{
+		"options": map[string]any{
+			"repoMirror":    opt.RepoMirror,
+			"services":      opt.Services,
+			"containers":    opt.Containers,
+			"notifications": opt.Notifications,
+			"artifacts":     opt.Artifacts,
+		},
+		"services":   services,
+		"containers": containers,
+		"routes":     res.Cleaned.Routes,
+		"templates":  res.Cleaned.Templates,
+		"mirror":     res.Cleaned.MirrorRemoved,
+		"gcRemoved":  res.Cleaned.GCRemoved,
+		"skipped":    skipped,
+		"warnings":   len(res.Warnings),
 	}
 }
 

@@ -149,8 +149,13 @@ export const http = {
       body: encodeBody(data),
     })
   },
-  delete<T>(url: string, options?: RequestInit): Promise<T> {
-    return request<T>(url, { ...options, method: 'DELETE' })
+  /** DELETE;data 为 undefined 时不带请求体(保持旧调用方行为不变)。 */
+  delete<T>(url: string, data?: unknown, options?: RequestInit): Promise<T> {
+    return request<T>(url, {
+      ...options,
+      method: 'DELETE',
+      body: encodeBody(data),
+    })
   },
   /** POST multipart/form-data（流式上传;boundary 由浏览器设置,CSRF 照常附带）。 */
   postForm<T>(url: string, form: FormData, options?: RequestInit): Promise<T> {

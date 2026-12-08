@@ -5,7 +5,9 @@
  * POST   /api/projects                  → Project   (needs CSRF)
  * POST   /api/projects/test-clone       → TestCloneResult (needs CSRF)
  * PATCH  /api/projects/{id}             → Project   (needs CSRF)
- * DELETE /api/projects/{id}             → 204       (needs CSRF)
+ * DELETE /api/projects/{id}             → 204       (needs CSRF;无请求体 = 仅删平台数据)
+ * DELETE /api/projects/{id} + {"purge":{...}} → 200 PurgeResult (逐项勾选额外清理)
+ * GET    /api/projects/{id}/purge-preview → PurgePreview (只读;删除前影响预览)
  *
  * credentialName is read-only display; credentialId is the reference.
  * lastRunStatus is the project's most recent run status (same vocabulary as
@@ -139,7 +141,106 @@ export async function updateProject(id: string, input: UpdateProjectInput): Prom
   return http.patch<Project>(`/api/projects/${id}`, input)
 }
 
-export async function deleteProject(id: string): Promise<void> {
+/**
+ * 删除项目时的额外清理项(逐项独立勾选;全不传 = 只删平台数据,保持 204 契约)。
+ * 平台数据库数据(项目 / 流水线 / 运行历史 / 日志 / 部署记录)恒会清理,不可取消。
+ */
+export interface PurgeOptions {
+  /** 回收平台本地 git 仓库镜像(无其它项目共用同一 repo_url 时才真正删除)。 */
+  repoMirror?: boolean
+  /** 删除本项目独占的已注册服务(级联删实例 + 网关配置收敛);被其它项目引用的服务跳过。 */
+  services?: boolean
+  /** 删除目标机上由这些服务注册出的容器(docker rm -f);必须同时勾选 services。 */
+  containers?: boolean
+  /** 删除项目级通知路由与模板(全局路由 / 模板不动)。 */
+  notifications?: boolean
+  /** 触发一轮制品库孤儿回收(内容寻址跨项目去重,24h 宽限,不会立刻删完)。 */
+  artifacts?: boolean
+}
+
+/** 引用某资源的另一个项目(共用判定结果)。 */
+export interface PurgeProjectRef {
+  id: string
+  name: string
+}
+
+/** 一个与本项目绑定的已注册服务及其影响面。 */
+export interface PurgeServiceImpact {
+  id: string
+  name: string
+  fqdn: string
+  /** true = 仅本项目引用,可安全删除;false = 被其它项目引用,清理时会跳过。 */
+  exclusive: boolean
+  referencedBy: PurgeProjectRef[]
+  instanceCount: number
+  containerCount: number
+}
+
+/** 目标机上一个可定位的容器(来自服务注册实例表)。 */
+export interface PurgeContainerImpact {
+  serverId: string
+  serverName: string
+  container: string
+  serviceId: string
+  serviceName: string
+}
+
+/** GET /api/projects/{id}/purge-preview 的响应:删除该项目将影响到的资源(只读)。 */
+export interface PurgePreview {
+  projectId: string
+  projectName: string
+  /** 必清的平台数据规模(仅展示)。 */
+  platform: {
+    runs: number
+    deployTargets: number
+    runLogs: number
+    artifacts: number
+    routes: number
+    templates: number
+  }
+  repoMirror: { shared: boolean; sharedWith: PurgeProjectRef[] }
+  services: PurgeServiceImpact[]
+  containers: PurgeContainerImpact[]
+  /** 无法定位 / 不在清理范围的告警(如未绑定服务注册的部署容器需手工清理)。 */
+  warnings: string[]
+}
+
+/** 带勾选项删除时返回的清理结果明细(200);未勾选任何项时后端返回 204。 */
+export interface PurgeResult {
+  cleaned: {
+    containers: Array<{ serverId: string; serverName: string; container: string; removed: boolean }>
+    services: string[]
+    routes: number
+    templates: number
+    runs: number
+    deployTargets: number
+    runLogs: number
+    mirrorRemoved: boolean
+    gcRemoved: number
+  }
+  skipped: Array<{
+    kind: 'service' | 'container'
+    id: string
+    name: string
+    reason: string
+    referencedBy?: PurgeProjectRef[]
+  }>
+  warnings: string[]
+}
+
+/** 预览删除该项目将影响到的资源(只读)。 */
+export async function previewProjectPurge(id: string): Promise<PurgePreview> {
+  return http.get<PurgePreview>(`/api/projects/${id}/purge-preview`)
+}
+
+/**
+ * 删除项目。传入 purge 且至少勾选一项时,后端按「容器 → 服务 → 通知 → 平台数据」顺序
+ * 完整清理并返回明细(200);不传 purge 时仅删除平台数据(204)。
+ */
+export async function deleteProject(id: string, purge?: PurgeOptions): Promise<PurgeResult | void> {
+  if (purge) {
+    return http.delete<PurgeResult>(`/api/projects/${id}`, { purge })
+  }
   return http.delete<void>(`/api/projects/${id}`)
 }
 

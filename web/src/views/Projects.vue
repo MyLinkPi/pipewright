@@ -8,11 +8,14 @@ import {
   createProject,
   updateProject,
   deleteProject,
+  previewProjectPurge,
   testClone,
   type Project,
   type RunStatus,
   type CreateProjectInput,
   type UpdateProjectInput,
+  type PurgePreview,
+  type PurgeResult,
 } from '../api/projects'
 import { listCredentials, createCredential, type Credential, type CredentialType } from '../api/credentials'
 import { listPushedRevisions, type PushedRevision } from '../api/mesh'
@@ -23,7 +26,7 @@ import TypedRunParams from '../components/TypedRunParams.vue'
 import CredentialSelect from '../components/projects/CredentialSelect.vue'
 import { getParameters, validateParamValues, type ParamDef } from '../api/parameters'
 import { HttpError } from '../api/http'
-import { repoHost, classifyCredentialReject } from './projects.helpers'
+import { repoHost, classifyCredentialReject, buildPurgeItems, purgeOptionsFrom, type PurgeItem, type PurgeItemKey } from './projects.helpers'
 import ContainerAiPanel from '../components/ops/ContainerAiPanel.vue'
 
 // ─── i18n ─────────────────────────────────────────────────────────────────────
@@ -543,16 +546,73 @@ const deletingProject = ref<Project | null>(null)
 const deleteSubmitting = ref(false)
 const deleteBanner = ref('')
 
+// 完整清理:删除前拉「影响预览」,逐项独立勾选(默认全不勾;平台数据必清)。
+const purgePreview = ref<PurgePreview | null>(null)
+const purgeLoading = ref(false)
+const purgeLoadFailed = ref(false)
+const purgeChecked = ref<Partial<Record<PurgeItemKey, boolean>>>({})
+const purgeResult = ref<PurgeResult | null>(null)
+
+const purgeItems = computed<PurgeItem[]>(() => buildPurgeItems(purgePreview.value))
+
+/** 必清项锁定;依赖项(如容器依赖服务)未勾选时禁用。 */
+function purgeItemDisabled(item: PurgeItem): boolean {
+  if (item.locked) return true
+  if (item.requires) return !purgeChecked.value[item.requires]
+  return false
+}
+
+function togglePurgeItem(key: PurgeItemKey, checked: boolean): void {
+  if (key === 'platform') return
+  const next = { ...purgeChecked.value, [key]: checked }
+  // 取消「已注册服务」时连带取消「目标机容器」(网关不能指向已删端点)。
+  if (key === 'services' && !checked) next.containers = false
+  purgeChecked.value = next
+}
+
+// 预览请求序号:快速切换删除弹窗(A→B)时,丢弃 A 的晚到响应,避免覆盖 B 的预览。
+let purgePreviewSeq = 0
+
+async function loadPurgePreview(id: string): Promise<void> {
+  const seq = ++purgePreviewSeq
+  purgeLoading.value = true
+  purgeLoadFailed.value = false
+  purgePreview.value = null
+  try {
+    const pv = await previewProjectPurge(id)
+    if (seq !== purgePreviewSeq) return
+    purgePreview.value = pv
+  } catch {
+    // 预览失败不阻断删除:降级为「仅清理平台数据」。
+    if (seq !== purgePreviewSeq) return
+    purgeLoadFailed.value = true
+  } finally {
+    if (seq === purgePreviewSeq) purgeLoading.value = false
+  }
+}
+
 function openDeleteModal(p: Project): void {
   deletingProject.value = p
   deleteBanner.value = ''
+  purgeResult.value = null
+  purgeChecked.value = {}
   deleteModalOpen.value = true
+  void loadPurgePreview(p.id)
+}
+
+/** 关闭并清空弹窗状态(提交中由 closeDeleteModal 拦住);在途预览请求一并作废。 */
+function resetDeleteModal(): void {
+  purgePreviewSeq += 1
+  deleteModalOpen.value = false
+  deletingProject.value = null
+  purgePreview.value = null
+  purgeResult.value = null
+  purgeChecked.value = {}
 }
 
 function closeDeleteModal(): void {
   if (deleteSubmitting.value) return
-  deleteModalOpen.value = false
-  deletingProject.value = null
+  resetDeleteModal()
 }
 
 async function confirmDelete(): Promise<void> {
@@ -560,13 +620,18 @@ async function confirmDelete(): Promise<void> {
   deleteSubmitting.value = true
   deleteBanner.value = ''
   const id = deletingProject.value.id
+  const opt = purgeOptionsFrom(purgeChecked.value)
 
   try {
-    await deleteProject(id)
+    const res = await deleteProject(id, opt)
     headProbeRevision += 1
     projects.value = projects.value.filter((p) => p.id !== id)
-    deleteModalOpen.value = false
-    deletingProject.value = null
+    if (opt && res) {
+      // 有勾选项:展示清理结果明细(已清理 / 已跳过 / 警告),用户确认后再关闭。
+      purgeResult.value = res
+    } else {
+      resetDeleteModal()
+    }
   } catch (err) {
     if (err instanceof HttpError) {
       if (err.status === 0) {
@@ -1728,6 +1793,70 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
             {{ t('projects.deleteConfirmPost') }}
           </p>
 
+          <!-- 结果视图:勾选了额外清理项时展示已清理 / 已跳过 / 警告 -->
+          <div v-if="purgeResult" class="purge-result">
+            <p class="purge-result-title">{{ t('projects.purgeResultTitle') }}</p>
+            <ul class="purge-result-list">
+              <li v-for="(name, i) in purgeResult.cleaned.services" :key="`svc-${i}`">
+                {{ t('projects.purgeCleanedService', { name }) }}
+              </li>
+              <li v-for="(c, i) in purgeResult.cleaned.containers" :key="`ctn-${i}`">
+                {{ t('projects.purgeCleanedContainer', { container: c.container, server: c.serverName }) }}
+              </li>
+              <li v-if="purgeResult.cleaned.routes + purgeResult.cleaned.templates > 0">
+                {{ t('projects.purgeCleanedNotifications', { count: purgeResult.cleaned.routes + purgeResult.cleaned.templates }) }}
+              </li>
+              <li v-if="purgeResult.cleaned.mirrorRemoved">{{ t('projects.purgeCleanedMirror') }}</li>
+              <li v-if="purgeResult.cleaned.gcRemoved > 0">
+                {{ t('projects.purgeCleanedArtifacts', { count: purgeResult.cleaned.gcRemoved }) }}
+              </li>
+            </ul>
+            <template v-if="purgeResult.skipped.length">
+              <p class="purge-result-sub">{{ t('projects.purgeSkipped') }}</p>
+              <ul class="purge-result-list">
+                <li v-for="(sk, i) in purgeResult.skipped" :key="`sk-${i}`">
+                  {{ sk.name }}
+                  <span v-if="sk.referencedBy?.length" class="purge-hint">
+                    {{ t('projects.purgeSharedBy', { projects: sk.referencedBy.map((r) => r.name).join('、') }) }}
+                  </span>
+                  <span v-else-if="sk.reason === 'server_not_found'" class="purge-hint">{{ t('projects.purgeSkipServerGone') }}</span>
+                  <span v-else-if="sk.reason === 'invalid_container_name'" class="purge-hint">{{ t('projects.purgeSkipInvalidName') }}</span>
+                </li>
+              </ul>
+            </template>
+            <ul v-if="purgeResult.warnings.length" class="purge-result-list purge-result-list--warn">
+              <li v-for="(w, i) in purgeResult.warnings" :key="`warn-${i}`">{{ w }}</li>
+            </ul>
+          </div>
+
+          <!-- 勾选视图:每项独立勾选,默认全不勾(平台数据必清) -->
+          <template v-else>
+            <p v-if="purgeLoading" class="purge-loading">{{ t('projects.purgeLoading') }}</p>
+            <div v-else class="purge-list" role="group" :aria-label="t('projects.purgeGroupAria')">
+              <label
+                v-for="item in purgeItems"
+                :key="item.key"
+                class="purge-item"
+                :class="{ 'purge-item--disabled': purgeItemDisabled(item) }"
+              >
+                <input
+                  type="checkbox"
+                  class="purge-item-box"
+                  :checked="item.locked || !!purgeChecked[item.key]"
+                  :disabled="purgeItemDisabled(item)"
+                  @change="togglePurgeItem(item.key, ($event.target as HTMLInputElement).checked)"
+                />
+                <span class="purge-item-label">{{ t(item.labelKey) }}</span>
+                <span class="purge-item-count">{{ item.count }}</span>
+                <span v-if="item.hintKey" class="purge-hint">{{ t(item.hintKey) }}</span>
+              </label>
+            </div>
+            <p v-if="purgeLoadFailed" class="purge-hint purge-hint--warn">{{ t('projects.purgeErrLoad') }}</p>
+            <ul v-if="purgePreview?.warnings?.length" class="purge-warnings">
+              <li v-for="(w, i) in purgePreview.warnings" :key="`pw-${i}`">{{ w }}</li>
+            </ul>
+          </template>
+
           <div
             v-if="deleteBanner"
             class="banner banner--error modal-banner-body"
@@ -1741,22 +1870,29 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
         </div>
 
         <div class="modal-footer modal-footer--body">
-          <button
-            type="button"
-            class="btn-secondary"
-            :disabled="deleteSubmitting"
-            @click="closeDeleteModal"
-          >{{ t('projects.cancel') }}</button>
-          <button
-            type="button"
-            class="btn-danger"
-            :disabled="deleteSubmitting"
-            :aria-busy="deleteSubmitting"
-            @click="confirmDelete"
-          >
-            <span v-if="deleteSubmitting" class="spinner spinner--red" aria-hidden="true" />
-            {{ deleteSubmitting ? t('projects.deleting') : t('projects.confirmDelete') }}
-          </button>
+          <template v-if="purgeResult">
+            <button type="button" class="btn-primary" @click="resetDeleteModal">
+              {{ t('projects.purgeDone') }}
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="btn-secondary"
+              :disabled="deleteSubmitting"
+              @click="closeDeleteModal"
+            >{{ t('projects.cancel') }}</button>
+            <button
+              type="button"
+              class="btn-danger"
+              :disabled="deleteSubmitting"
+              :aria-busy="deleteSubmitting"
+              @click="confirmDelete"
+            >
+              <span v-if="deleteSubmitting" class="spinner spinner--red" aria-hidden="true" />
+              {{ deleteSubmitting ? t('projects.deleting') : t('projects.confirmDelete') }}
+            </button>
+          </template>
         </div>
       </div>
     </div>
@@ -2863,6 +2999,104 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
 .delete-name {
   color: var(--color-text);
   font-weight: 600;
+}
+
+/* ─── 删除项目的清理项勾选 ────────────────────────────────────────────────────── */
+.purge-loading {
+  margin-top: 12px;
+  font-size: 0.8rem;
+  color: var(--color-dim);
+}
+
+.purge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.purge-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--rounded-md, 8px);
+  font-size: 0.82rem;
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.purge-item--disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.purge-item-box {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--color-red);
+}
+
+.purge-item-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.purge-item-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-dim);
+}
+
+.purge-hint {
+  grid-column: 2 / -1;
+  font-size: 0.74rem;
+  color: var(--color-dim);
+  line-height: 1.5;
+}
+
+.purge-hint--warn {
+  margin-top: 10px;
+  color: var(--color-amber, #d9a441);
+}
+
+.purge-warnings {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  font-size: 0.74rem;
+  color: var(--color-dim);
+  line-height: 1.6;
+}
+
+.purge-result {
+  margin-top: 14px;
+}
+
+.purge-result-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.purge-result-sub {
+  margin-top: 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--color-dim);
+}
+
+.purge-result-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 0.78rem;
+  color: var(--color-dim);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.purge-result-list--warn {
+  color: var(--color-amber, #d9a441);
 }
 
 /* ─── spinner ────────────────────────────────────────────────────────────────── */

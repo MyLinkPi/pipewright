@@ -540,13 +540,36 @@ func (s *service) Delete(ctx context.Context, id string) error {
 		return ErrProjectHasActiveRuns
 	}
 
-	res, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id)
+	// 单事务删除:先清**未配 ON DELETE CASCADE** 的运行子表,再删项目行(其余子表由外键 CASCADE)。
+	//   - run_logs       : 无外键,不显式删会留孤儿行(最大增长源)。
+	//   - deploy_targets : 对 pipeline_runs 的外键是 RESTRICT(0017 未配 CASCADE),不先删会让
+	//                      「级联删 run」直接失败(FOREIGN KEY constraint failed),项目根本删不掉。
+	// 手法与 internal/retention 的 deleteChunk 一致;子查询目标表与被删表不同,两方言均可用。
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("project: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, stmt := range []string{
+		`DELETE FROM run_logs WHERE run_id IN (SELECT id FROM pipeline_runs WHERE project_id = ?)`,
+		`DELETE FROM deploy_targets WHERE run_id IN (SELECT id FROM pipeline_runs WHERE project_id = ?)`,
+	} {
+		if _, derr := tx.ExecContext(ctx, stmt, id); derr != nil {
+			return fmt.Errorf("project: delete run children: %w", derr)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("project: delete: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return ErrNotFound
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return fmt.Errorf("project: commit: %w", cerr)
 	}
 	return nil
 }

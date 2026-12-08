@@ -341,6 +341,64 @@ func TestDeleteRejectedWithActiveRuns(t *testing.T) {
 	}
 }
 
+// TestDeleteCleansDeployTargetsAndRunLogs 验证删除项目时连带清掉未配 ON DELETE CASCADE 的
+// 运行子表:deploy_targets(RESTRICT 外键,不清会让级联删 run 直接失败)与 run_logs(无外键,不清留孤儿)。
+func TestDeleteCleansDeployTargetsAndRunLogs(t *testing.T) {
+	db := testDB(t)
+	v := vault.New(db, testMasterKey())
+	svc := New(db, v, &stubProber{branch: "main"})
+	credID := newCred(t, v, "tok")
+	p, err := svc.Create(context.Background(), CreateInput{Name: "x", RepoURL: "https://g/a.git", CredentialID: credID})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// 一条终态运行 + 一行部署记录 + 一行日志(部署历史正是此前删除失败的触发条件)。
+	if _, err := db.Exec(
+		`INSERT INTO pipeline_runs (id, project_id, status, created_at) VALUES ('run-1', ?, 'success', '2026-01-01T00:00:00Z')`,
+		p.ID,
+	); err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO deploy_targets (id, run_id, server_id, server_name, status, message, started_at)
+		 VALUES ('dt-1', 'run-1', 'srv-1', 'web-1', 'success', '', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		t.Fatalf("insert deploy_target: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO run_logs (id, run_id, seq, ts, stream, step_ordinal, text)
+		 VALUES ('log-1', 'run-1', 1, '2026-01-01T00:00:00Z', 'stdout', -1, 'hello')`,
+	); err != nil {
+		t.Fatalf("insert run_log: %v", err)
+	}
+
+	if err := svc.Delete(context.Background(), p.ID); err != nil {
+		t.Fatalf("有部署历史应可删, err = %v", err)
+	}
+
+	for _, tc := range []struct{ name, sql string }{
+		{"projects", `SELECT COUNT(1) FROM projects WHERE id = ?`},
+		{"pipeline_runs", `SELECT COUNT(1) FROM pipeline_runs WHERE project_id = ?`},
+		{"deploy_targets", `SELECT COUNT(1) FROM deploy_targets WHERE run_id = 'run-1'`},
+		{"run_logs", `SELECT COUNT(1) FROM run_logs WHERE run_id = 'run-1'`},
+	} {
+		var n int
+		var qerr error
+		if tc.name == "projects" || tc.name == "pipeline_runs" {
+			qerr = db.QueryRow(tc.sql, p.ID).Scan(&n)
+		} else {
+			qerr = db.QueryRow(tc.sql).Scan(&n)
+		}
+		if qerr != nil {
+			t.Fatalf("count %s: %v", tc.name, qerr)
+		}
+		if n != 0 {
+			t.Fatalf("%s 应已清空, 剩余 %d 行", tc.name, n)
+		}
+	}
+}
+
 // TestDeleteCredentialRestrictedWhileReferenced 验证 FK RESTRICT:被项目引用的凭据不可删。
 func TestDeleteCredentialRestrictedWhileReferenced(t *testing.T) {
 	db := testDB(t)
