@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -163,5 +164,98 @@ func TestMeshClientConfigExportSecureMode(t *testing.T) {
 	save(false)
 	if doc := fetch(); doc.Join.SecureMode {
 		t.Fatalf("关闭 Secure Mode 后导出仍为 true:%+v", doc.Join)
+	}
+}
+
+// TestMeshSettingsListenWss443 覆盖 wss 443 监听设置链路:PUT/GET 回读、翻转前的
+// 443 探测守卫(不可绑定 409 拒绝、可绑定放行)、已开启状态重存不重复拦截。
+func TestMeshSettingsListenWss443(t *testing.T) {
+	srv, _, _ := setupCredServer(t)
+	client := newTestClient(t)
+	csrf := loginWithClient(t, client, srv.URL)
+
+	put := func(on bool, probe easytier.PortProbe) *http.Response {
+		t.Helper()
+		old := probeTCPPort
+		probeTCPPort = func(int) easytier.PortProbe { return probe }
+		t.Cleanup(func() { probeTCPPort = old })
+		return doJSON(t, client, http.MethodPut, srv.URL+"/api/mesh/settings", csrf,
+			fmt.Sprintf(`{"listenWss443": %t}`, on))
+	}
+
+	// 翻转 false→true 且探测不可用:409,设置未落库。
+	resp := put(true, easytier.PortProbe{Available: false, Reason: "in_use", Detail: "nginx(pid 1)"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("探测不可用时 status = %d, want 409", resp.StatusCode)
+	}
+	resp.Body.Close()
+	get := func() bool {
+		t.Helper()
+		r := doJSON(t, client, http.MethodGet, srv.URL+"/api/mesh/settings", csrf, "")
+		defer r.Body.Close()
+		var out struct {
+			ListenWss443 bool `json:"listenWss443"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
+			t.Fatalf("decode settings: %v", err)
+		}
+		return out.ListenWss443
+	}
+	if get() {
+		t.Fatal("409 拒绝后 listenWss443 不应落库")
+	}
+
+	// 探测通过:保存成功且回读为 true。
+	resp = put(true, easytier.PortProbe{Available: true})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("探测可用时 status = %d, want 200", resp.StatusCode)
+	}
+	if !get() {
+		t.Fatal("保存成功后 listenWss443 应回读为 true")
+	}
+
+	// 已开启状态下重存 true(其他字段场景):不再探测、不再拦截(探测仅翻转时执行)。
+	resp = put(true, easytier.PortProbe{Available: false, Reason: "in_use"})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("已开启重存 status = %d, want 200(不重复拦截)", resp.StatusCode)
+	}
+
+	// 关闭恒放行(无探测语义)。
+	resp = put(false, easytier.PortProbe{})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || get() {
+		t.Fatalf("关闭应直接生效: status=%d", resp.StatusCode)
+	}
+}
+
+// TestMeshWss443Check 端点回显探测结果(前端勾选时的即时预检数据源)。
+func TestMeshWss443Check(t *testing.T) {
+	srv, _, _ := setupCredServer(t)
+	client := newTestClient(t)
+	csrf := loginWithClient(t, client, srv.URL)
+
+	old := probeTCPPort
+	probeTCPPort = func(int) easytier.PortProbe {
+		return easytier.PortProbe{Available: false, Reason: "in_use", Detail: "nginx(pid 1)"}
+	}
+	t.Cleanup(func() { probeTCPPort = old })
+
+	resp := doJSON(t, client, http.MethodGet, srv.URL+"/api/mesh/wss443-check", csrf, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wss443-check status = %d, want 200", resp.StatusCode)
+	}
+	var out struct {
+		Available bool   `json:"available"`
+		Reason    string `json:"reason"`
+		Detail    string `json:"detail"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode wss443-check: %v", err)
+	}
+	if out.Available || out.Reason != "in_use" || out.Detail != "nginx(pid 1)" {
+		t.Fatalf("wss443-check = %+v, want 不可用+占用详情", out)
 	}
 }

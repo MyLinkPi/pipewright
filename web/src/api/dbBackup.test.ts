@@ -3,7 +3,7 @@
  * 与平台恢复同因(误用 JSON 会把 FormData 序列化成 "{}")。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { restoreDBBackupUpload } from './dbBackup'
+import { restoreDBBackupUpload, setDBBackupConfig } from './dbBackup'
 
 function jsonResponse(status: number, body: unknown, ok = status < 400): Response {
   return {
@@ -49,5 +49,15 @@ describe('dbBackup api client', () => {
     await restoreDBBackupUpload('redis', 'inst-2', new File(['x'], 'dump.rdb'))
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/redis-instances/inst-2/restore')
+  })
+
+  it('setDBBackupConfig sends the compression choice in the PUT body', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, {}))
+    await setDBBackupConfig('mysql', 'inst-3', { intervalHours: 0, retention: 7, compression: 'zstd' })
+
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/db-instances/inst-3/backup-config')
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(init.body as string)).toMatchObject({ intervalHours: 0, retention: 7, compression: 'zstd' })
   })
 })

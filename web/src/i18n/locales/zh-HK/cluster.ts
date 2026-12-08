@@ -118,6 +118,15 @@ export default {
       "接受路由的跨環境網段(手動確認;不填=僅自動路由各環境閘道 /32;每行一個 CIDR):",
     enableExitNode:
       "允許作為用戶端出口節點(用戶端本地代理的非虛擬網流量經本節點 NAT 出網;預設關)",
+    listenWss443: "監聽 wss 443(受限網絡穿透)",
+    listenWss443Hint:
+      "額外以 wss://0.0.0.0:443 監聽,TLS 流量走標準 HTTPS 埠便於穿透防火牆;同時保留 tcp/udp 11010 與 wss 11012。其他節點 peers 可填 wss://域名(不帶埠)。443 被 Web/Nginx 佔用會導致啟動失敗,請先釋放或改用 SNI 分流。",
+    wss443Checking: "正在探測 443…",
+    wss443CheckOk: "443 可用",
+    wss443CheckBusy: "443 已被佔用({detail}),儲存將被拒絕",
+    wss443CheckUnknown: "未知處理程序",
+    wss443CheckDenied: "目前使用者無綁定 443 的權限(Linux 需 root)",
+    wss443CheckError: "443 探測失敗:{detail}",
     clientTitle: "叢集用戶端(Windows 11)",
     clientHint:
       "在 Win11 機器上執行 pwclient 用戶端並匯入下方匯出的設定檔,即可加入叢集網路;用戶端可自由限定本機路由哪些網段。匯出檔含明文網路密鑰,請妥善保管。",

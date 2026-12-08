@@ -119,6 +119,32 @@ func TestBuildArgs(t *testing.T) {
 	assertFlagAbsent(t, got, "--socks5", "socks5 关闭时不应传参")
 }
 
+// TestBuildArgsListenWss443 验证 wss 443 监听:启用时显式传全量监听集(保留 tcp/udp
+// 11010 与默认 wss 11012,新增 443),关闭时不传 --listeners(EasyTier 默认监听)。
+func TestBuildArgsListenWss443(t *testing.T) {
+	on := Config{NetworkName: "net", NetworkSecret: "sec", RPCAddr: "127.0.0.1:15888",
+		Hostname: "h1", ListenWss443: true}
+	got := buildArgs(on, helpFlags{})
+	for _, l := range []string{
+		"tcp://0.0.0.0:11010",
+		"udp://0.0.0.0:11010",
+		"wss://0.0.0.0:11012",
+		"wss://0.0.0.0:443",
+	} {
+		if !containsPair(got, "--listeners", l) {
+			t.Fatalf("启用 wss 443 应传 --listeners %s:%v", l, got)
+		}
+	}
+	if n := countFlag(got, "--listeners"); n != 4 {
+		t.Fatalf("--listeners 应恰好 4 条(全量替换语义),got %d:%v", n, got)
+	}
+
+	off := on
+	off.ListenWss443 = false
+	got = buildArgs(off, helpFlags{})
+	assertFlagAbsent(t, got, "--listeners", "关闭时应保持 EasyTier 默认监听(不传旗子)")
+}
+
 // TestBuildArgsSecureModeAuthForms 验证 Secure Mode 与两种入网认证组合的传参:
 // 长期密钥形态显式 --secure-mode true;凭据形态由 --credential 隐含(同样带
 // --secure-mode),且两种形态都只出现一次(重复布尔旗子会被 clap 拒绝)。服务端开启
@@ -368,8 +394,14 @@ func TestSupervisorStopKillsStubbornChild(t *testing.T) {
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
-			return // 进程已不存在:强杀生效且已回收
+		// syscall.Kill 无 Windows 定义(该用例在 Windows 已 Skip,但裸引用会破坏
+		// 整个测试包的 win32 编译),故经 os.FindProcess + Signal(0) 等价探测。
+		if p, err := os.FindProcess(pid); err == nil {
+			if err := p.Signal(syscall.Signal(0)); err != nil {
+				return // 进程已不存在:强杀生效且已回收
+			}
+		} else {
+			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

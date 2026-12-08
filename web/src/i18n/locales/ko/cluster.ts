@@ -119,6 +119,15 @@ export default {
       "수용할 타 환경 CIDR(수동 확인;비워두면 게이트웨이 /32만 자동 라우팅;한 줄에 하나):",
     enableExitNode:
       "출구 노드로 허용(클라이언트 로컬 프록시의 비가상 트래픽을 이 노드에서 NAT;기본 비활성)",
+    listenWss443: "wss 443 수신(제한 네트워크 통과)",
+    listenWss443Hint:
+      "wss://0.0.0.0:443 추가 수신 — 표준 HTTPS 포트의 TLS는 포트 필터링 방화벽을 통과하며 tcp/udp 11010과 wss 11012는 유지됩니다. 다른 노드는 peers에 wss://도메인(포트 없음)을 추가. 443을 Web/Nginx가 점유하면 easytier-core가 시작 실패 — 먼저 포트를 비우거나 SNI 분할하세요.",
+    wss443Checking: "443 탐색 중…",
+    wss443CheckOk: "443 사용 가능",
+    wss443CheckBusy: "443이 점유되어 있습니다({detail}). 저장이 거부됩니다",
+    wss443CheckUnknown: "알 수 없는 프로세스",
+    wss443CheckDenied: "현재 사용자는 443을 바인드할 수 없음(Linux는 root 필요)",
+    wss443CheckError: "443 탐색 실패: {detail}",
     clientTitle: "클러스터 클라이언트(Windows 11)",
     clientHint:
       "Win11 머신에서 pwclient 클라이언트를 실행하고 아래에서 내보낸 구성 파일을 가져오면 클러스터 네트워크에 참여합니다. 클라이언트는 라우팅할 대역을 자유롭게 선택할 수 있습니다. 내보낸 파일에는 평문 네트워크 시크릿이 포함되어 있으니 주의해서 보관하세요.",

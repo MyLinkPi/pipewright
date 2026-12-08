@@ -122,6 +122,15 @@ export default {
       "Akzeptierte CIDRs aus anderen Umgebungen (manuell; leer = nur Gateway-/32 automatisch; eine pro Zeile):",
     enableExitNode:
       "Als Exit-Knoten dienen (NAT-Ausgang für Client-Proxy-Traffic zu Nicht-Virtual-Zielen; standardmäßig aus)",
+    listenWss443: "wss 443 überwachen (Durchbruch bei eingeschränkten Netzen)",
+    listenWss443Hint:
+      "Zusätzlich auf wss://0.0.0.0:443 überwachen — TLS am Standard-HTTPS-Port durchdringt portfilternde Firewalls; tcp/udp 11010 und wss 11012 bleiben. Andere Knoten tragen wss://Domain (ohne Port) in peers ein. Ist 443 durch Webserver/Nginx belegt, startet easytier-core nicht — Port freigeben oder per SNI trennen.",
+    wss443Checking: "443 wird geprüft…",
+    wss443CheckOk: "443 verfügbar",
+    wss443CheckBusy: "443 ist belegt ({detail}); Speichern wird abgelehnt",
+    wss443CheckUnknown: "unbekannter Prozess",
+    wss443CheckDenied: "Aktueller Benutzer darf 443 nicht binden (Linux: root nötig)",
+    wss443CheckError: "443-Prüfung fehlgeschlagen: {detail}",
     clientTitle: "Cluster-Client (Windows 11)",
     clientHint:
       "Starten Sie den pwclient-Client auf einer Win11-Maschine und importieren Sie die unten exportierte Konfigurationsdatei, um dem Clusternetzwerk beizutreten; der Client waehlt frei, welche Subnetze er routet. Die exportierte Datei enthaelt das Netzwerk-Geheimnis im Klartext - sorgfaeltig behandeln.",

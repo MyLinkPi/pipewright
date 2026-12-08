@@ -94,6 +94,10 @@ type Settings struct {
 	// EnableExitNode 允许本节点充当客户端本地代理的出口节点(foreign network NAT;
 	// EasyTier 以 network secret 校验接入,默认关闭 —— 管理员显式开启)。
 	EnableExitNode bool
+	// ListenWss443 额外以 wss://0.0.0.0:443 监听,供受限网络的节点以标准 HTTPS 端口
+	// 入网(启用时监听集收敛为 tcp/udp 11010 + wss 11012/443;默认关闭保持 EasyTier
+	// 默认监听)。仅 managed 模式生效。
+	ListenWss443 bool
 	// SecureMode 以 --secure-mode 运行本节点 easytier(v2.6.0+:Noise XX 握手认证 +
 	// 接受临时凭据入网;network_secret 持有者照常接入)。常规路径经全集群统一开关协议
 	// 在约定时刻翻转(modeswitch.go);PUT settings 直改仅作节点失联时的恢复舱口。
@@ -121,6 +125,8 @@ type SaveSettingsInput struct {
 	AcceptNetworksCustom *[]string
 	// EnableExitNode nil = 不改。
 	EnableExitNode *bool
+	// ListenWss443 nil = 不改。开启前由 HTTP 层探测 443 可绑定性(域层不感知环境)。
+	ListenWss443 *bool
 	// SecureMode nil = 不改。恢复舱口:统一开关协议之外的单节点手动对齐(节点失联
 	// 错过齐切后重新入 cluster 用);常规启停务必走 mode-change 协议,防混跑分裂。
 	SecureMode *bool
@@ -259,7 +265,7 @@ func New(db *sql.DB, v vault.Vault) Service {
 func (s *service) Settings(ctx context.Context) (*Settings, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT node_id, name, public_key, private_key,
 		enabled, api_port, easytier_mode, easytier_rpc, network_name, network_secret, virtual_ip, peers,
-		proxy_networks_custom, accept_networks_custom, enable_exit_node, secure_mode
+		proxy_networks_custom, accept_networks_custom, enable_exit_node, listen_wss_443, secure_mode
 		FROM mesh_settings WHERE id = 1`)
 	st, err := scanSettings(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -317,6 +323,7 @@ func (s *service) SaveSettings(ctx context.Context, in SaveSettingsInput) (*Sett
 	proxies := cur.ProxyNetworksCustom
 	accepts := cur.AcceptNetworksCustom
 	exitNode := cur.EnableExitNode
+	listenWss := cur.ListenWss443
 	secure := cur.SecureMode
 	if in.Name != nil {
 		name = strings.TrimSpace(*in.Name)
@@ -357,6 +364,9 @@ func (s *service) SaveSettings(ctx context.Context, in SaveSettingsInput) (*Sett
 	if in.EnableExitNode != nil {
 		exitNode = *in.EnableExitNode
 	}
+	if in.ListenWss443 != nil {
+		listenWss = *in.ListenWss443
+	}
 	if in.SecureMode != nil {
 		secure = *in.SecureMode
 	}
@@ -388,10 +398,10 @@ func (s *service) SaveSettings(ctx context.Context, in SaveSettingsInput) (*Sett
 		args = append(args, secretArg)
 	}
 	args = append(args, vip, strings.Join(peers, "\n"), strings.Join(proxies, "\n"),
-		strings.Join(accepts, "\n"), exitNode, secure, nowStr)
+		strings.Join(accepts, "\n"), exitNode, listenWss, secure, nowStr)
 	_, err = s.db.ExecContext(ctx,
 		`UPDATE mesh_settings SET name = ?, enabled = ?, api_port = ?, easytier_mode = ?, easytier_rpc = ?,
-		 network_name = ?`+setSecret+`, virtual_ip = ?, peers = ?, proxy_networks_custom = ?, accept_networks_custom = ?, enable_exit_node = ?, secure_mode = ?, updated_at = ? WHERE id = 1`,
+		 network_name = ?`+setSecret+`, virtual_ip = ?, peers = ?, proxy_networks_custom = ?, accept_networks_custom = ?, enable_exit_node = ?, listen_wss_443 = ?, secure_mode = ?, updated_at = ? WHERE id = 1`,
 		args...,
 	)
 	if err != nil {
@@ -472,10 +482,10 @@ func scanSettings(scan func(dest ...any) error) (*Settings, error) {
 	var priv, secret []byte
 	var enabled int
 	var peersRaw, proxiesRaw, acceptsRaw string
-	var exitNode, secure int
+	var exitNode, listenWss, secure int
 	if err := scan(&st.NodeID, &st.Name, &st.PublicKey, &priv,
 		&enabled, &st.APIPort, &st.EasyTierMode, &st.EasyTierRPC,
-		&st.NetworkName, &secret, &st.VirtualIP, &peersRaw, &proxiesRaw, &acceptsRaw, &exitNode, &secure); err != nil {
+		&st.NetworkName, &secret, &st.VirtualIP, &peersRaw, &proxiesRaw, &acceptsRaw, &exitNode, &listenWss, &secure); err != nil {
 		return nil, err
 	}
 	st.Enabled = enabled != 0
@@ -486,6 +496,7 @@ func scanSettings(scan func(dest ...any) error) (*Settings, error) {
 	st.ProxyNetworksCustom = keepValidCIDRs(strings.Split(proxiesRaw, "\n"))
 	st.AcceptNetworksCustom = keepValidCIDRs(strings.Split(acceptsRaw, "\n"))
 	st.EnableExitNode = exitNode != 0
+	st.ListenWss443 = listenWss != 0
 	st.SecureMode = secure != 0
 	return &st, nil
 }

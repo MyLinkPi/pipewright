@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/huangchengsir/pipewright/internal/backup"
@@ -138,7 +137,7 @@ func (s *Service) waitRecord(id string) (*Record, error) {
 
 // pgNeedsPsql 判断 dump 是否为 pg_dumpall 产物(含 \connect 元命令,只能 psql 回放)。
 func pgNeedsPsql(path string) bool {
-	f, err := os.Open(path)
+	f, err := openDumpReader(path)
 	if err != nil {
 		return false
 	}
@@ -161,7 +160,7 @@ func (s *Service) restoreMySQL(ctx context.Context, ref *instanceRef, dumpPath s
 		return fmt.Errorf("连接实例失败: %w", err)
 	}
 	defer func() { _ = db.Close() }()
-	f, err := os.Open(dumpPath)
+	f, err := openDumpReader(dumpPath)
 	if err != nil {
 		return err
 	}
@@ -171,7 +170,7 @@ func (s *Service) restoreMySQL(ctx context.Context, ref *instanceRef, dumpPath s
 
 // restorePostgresProtocol 协议子集产物回放:按 `-- PWDB:` 段逐库连接回放。
 func (s *Service) restorePostgresProtocol(ctx context.Context, ref *instanceRef, dumpPath string) error {
-	f, err := os.Open(dumpPath)
+	f, err := openDumpReader(dumpPath)
 	if err != nil {
 		return err
 	}

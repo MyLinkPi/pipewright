@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/huangchengsir/pipewright/internal/storetest"
 	"github.com/huangchengsir/pipewright/internal/vault"
@@ -405,6 +406,131 @@ func TestProbeListBuckets(t *testing.T) {
 	noEndpoint := ProbeInput{Type: TypeAliyunOSS, AccessKeyID: "ak", Secret: "s"}
 	if _, err := svc.ProbeListBuckets(ctx, noEndpoint); !errors.Is(err, ErrEmptyEndpoint) {
 		t.Fatalf("空 endpoint 应 ErrEmptyEndpoint, got %v", err)
+	}
+}
+
+// blockingClient 模拟网关不应答:所有触网调用阻塞到 ctx 结束并返回 ctx.Err()
+// (与 minio-go 的重试循环被 ctx 截断后的行为一致)。
+type blockingClient struct{ fakeClient }
+
+func (c *blockingClient) VerifyBucket(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+func (c *blockingClient) ListBuckets(ctx context.Context) ([]BucketEntry, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (c *blockingClient) ListPage(ctx context.Context, in ListPageInput) (ListPageResult, error) {
+	<-ctx.Done()
+	return ListPageResult{}, ctx.Err()
+}
+
+func (c *blockingClient) CreateBucket(ctx context.Context, bucketName string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// slowPutClient 的 PutObject 耗时数倍于 metadataTimeout 仍成功(上传不受元数据时间上界约束)。
+type slowPutClient struct {
+	fakeClient
+	delay time.Duration
+}
+
+func (c *slowPutClient) PutObject(ctx context.Context, objectKey string, body io.Reader) error {
+	select {
+	case <-time.After(c.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return c.fakeClient.PutObject(ctx, objectKey, body)
+}
+
+// TestMetadataOpsTimeout 覆盖交互式元数据操作的整体时间上界:网关不应答时在 metadataTimeout 内
+// 有界失败并标记 ErrTimeout(而不是被 minio-go 的重试拖住数分钟);普通失败不被误标为超时;
+// 上传传输时长未知,不受该上界约束。
+func TestMetadataOpsTimeout(t *testing.T) {
+	orig := metadataTimeout
+	metadataTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { metadataTimeout = orig })
+
+	ctx := context.Background()
+	fv := &fakeVault{configured: true, secrets: map[string]string{"cred-1": "secret-value"}}
+	svc := newTestService(t, fv, &blockingClient{})
+	p, err := svc.Create(ctx, sampleInput())
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// await 在 guard 内等待 call 完成。blockingClient 永不主动返回:没有整体上界时调用会
+	// 一直挂住,由 guard 兜底判失败。
+	const guard = 5 * time.Second
+	await := func(name string, call func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { defer close(done); call() }()
+		select {
+		case <-done:
+		case <-time.After(guard):
+			t.Fatalf("%s 未在整体时间上界内返回(挂住超过 %v)", name, guard)
+		}
+	}
+	assertTimeout := func(name string, domainErr, err error) {
+		t.Helper()
+		if !errors.Is(err, domainErr) || !errors.Is(err, ErrTimeout) {
+			t.Fatalf("%s 超时应返回领域错误 + ErrTimeout, got %v", name, err)
+		}
+	}
+
+	await("ProbeListBuckets", func() {
+		_, err = svc.ProbeListBuckets(ctx, ProbeInput{Type: TypeAliyunOSS, Endpoint: "e", AccessKeyID: "ak", Secret: "s"})
+	})
+	assertTimeout("ProbeListBuckets", ErrListBucketsFailed, err)
+
+	await("ListBuckets", func() { _, err = svc.ListBuckets(ctx, p.ID) })
+	assertTimeout("ListBuckets", ErrListBucketsFailed, err)
+
+	await("Browse", func() { _, err = svc.Browse(ctx, p.ID, "", "", 100) })
+	assertTimeout("Browse", ErrBrowseFailed, err)
+
+	// 建桶超时不得登记配置,也不得遗留已密封的凭据(半程失败回滚语义)。
+	secretsBefore := len(fv.secrets)
+	await("CreateBucket", func() { _, err = svc.CreateBucket(ctx, p.ID, "new-bucket", "") })
+	assertTimeout("CreateBucket", ErrBucketCreateFailed, err)
+	if len(fv.secrets) != secretsBefore {
+		t.Fatalf("建桶超时后不应遗留凭据: before=%d after=%d", secretsBefore, len(fv.secrets))
+	}
+
+	// Test 的失败在 result 里:OK=false / ErrTestFailed,Detail 为明确的「连接超时」人话。
+	var res *TestResult
+	await("Test", func() { res, err = svc.Test(ctx, p.ID) })
+	if err != nil || res == nil || res.OK || !errors.Is(res.Err, ErrTestFailed) {
+		t.Fatalf("超时的 Test 应为 OK=false / ErrTestFailed 且不返回 error: %v, %+v", err, res)
+	}
+	if !strings.HasPrefix(res.Detail, "连接超时") {
+		t.Fatalf("超时的 Test detail 应为明确的连接超时提示: %q", res.Detail)
+	}
+
+	// 网关明确拒绝(非超时)不得被误标为超时,文案仍是服务端 Code/Message。
+	failSvc := newTestService(t, fv, &fakeClient{listBucketsErr: minio.ErrorResponse{Code: "AccessDenied", Message: "Access Denied"}})
+	fp, err := failSvc.Create(ctx, sampleInput())
+	if err != nil {
+		t.Fatalf("Create(fail): %v", err)
+	}
+	_, err = failSvc.ListBuckets(ctx, fp.ID)
+	if !errors.Is(err, ErrListBucketsFailed) || errors.Is(err, ErrTimeout) || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("普通失败不应误标为超时: %v", err)
+	}
+
+	// 上传传输时长未知,不受元数据时间上界约束:慢于 metadataTimeout 的 PutObject 仍成功。
+	slow := &slowPutClient{delay: 5 * metadataTimeout}
+	upSvc := newTestService(t, fv, slow)
+	up, err := upSvc.Create(ctx, sampleInput())
+	if err != nil {
+		t.Fatalf("Create(upload): %v", err)
+	}
+	await("Upload", func() { err = upSvc.Upload(ctx, up.ID, "k", strings.NewReader("v")) })
+	if err != nil || slow.puts["k"] != "v" {
+		t.Fatalf("慢于 metadataTimeout 的上传仍应成功: %v, puts=%v", err, slow.puts)
 	}
 }
 

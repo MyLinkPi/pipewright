@@ -120,6 +120,15 @@ export default {
       "受け入れる他環境の CIDR(手動確認;空 = ゲートウェイ /32 のみ自動ルーティング;1 行 1 CIDR):",
     enableExitNode:
       "出口ノードとして許可(クライアントローカルプロキシの非仮想宛先トラフィックを本ノードから NAT 出力;デフォルト無効)",
+    listenWss443: "wss 443 でリッスン(制限ネットワーク突破)",
+    listenWss443Hint:
+      "wss://0.0.0.0:443 でもリッスン — 標準 HTTPS ポートの TLS はポート絞りファイアウォールを通過;tcp/udp 11010 と wss 11012 は維持。他ノードは peers に wss://ドメイン(ポートなし)を追加。443 が Web/Nginx に占有されていると easytier-core が起動失敗 — 先に解放するか SNI 分割を。",
+    wss443Checking: "443 を探査中…",
+    wss443CheckOk: "443 利用可能",
+    wss443CheckBusy: "443 は占有されています({detail})。保存は拒否されます",
+    wss443CheckUnknown: "不明なプロセス",
+    wss443CheckDenied: "現在のユーザーは 443 をバインドできません(Linux は root 必要)",
+    wss443CheckError: "443 の探査に失敗:{detail}",
     clientTitle: "クラスタクライアント(Windows 11)",
     clientHint:
       "Win11 マシンで pwclient クライアントを実行し、下記からエクスポートした設定ファイルをインポートすればクラスタネットワークに参加できます。クライアント側でルートする網段を自由に選択できます。エクスポートファイルには平文のネットワークシークレットが含まれるため取り扱いに注意してください。",

@@ -52,10 +52,10 @@ func newAliyunOSSClient(endpoint string, useSSL bool, accessKeyID, accessKeySecr
 
 // VerifyBucket 取桶信息(触网):校验凭据可访问 + 桶存在。
 func (c *aliyunObjectClient) VerifyBucket(ctx context.Context) error {
-	if _, err := c.client.GetBucketInfo(c.bucketName); err != nil {
+	return awaitCtx(ctx, func() error {
+		_, err := c.client.GetBucketInfo(c.bucketName)
 		return err
-	}
-	return nil
+	})
 }
 
 // PutObject 上传一个对象。
@@ -82,7 +82,7 @@ func (c *aliyunObjectClient) GetObject(ctx context.Context, objectKey string, w 
 // CreateBucket 显式新建一个桶(浏览页「新建桶」入口;默认私有 ACL,区域跟随 Endpoint)。
 // 桶已存在时由服务端返回错误,归属判定与孤儿桶恢复在 service 层统一处理。
 func (c *aliyunObjectClient) CreateBucket(ctx context.Context, bucketName string) error {
-	return c.client.CreateBucket(bucketName)
+	return awaitCtx(ctx, func() error { return c.client.CreateBucket(bucketName) })
 }
 
 // listBucketsPageSize 是 OSS 列桶的分页步长(账户桶数远小于对象数,200/页翻页拉全)。
@@ -91,26 +91,34 @@ const listBucketsPageSize = 200
 // ListBuckets 列举账户下的桶(Marker 游标翻页拉全;截断上限由 service 层统一处理)。
 func (c *aliyunObjectClient) ListBuckets(ctx context.Context) ([]BucketEntry, error) {
 	var out []BucketEntry
-	marker := ""
-	for {
-		res, err := c.client.ListBuckets(oss.Marker(marker), oss.MaxKeys(listBucketsPageSize))
-		if err != nil {
-			return nil, err
+	err := awaitCtx(ctx, func() error {
+		marker := ""
+		for {
+			res, err := c.client.ListBuckets(oss.Marker(marker), oss.MaxKeys(listBucketsPageSize))
+			if err != nil {
+				return err
+			}
+			for _, b := range res.Buckets {
+				out = append(out, BucketEntry{Name: b.Name, CreatedAt: b.CreationDate})
+			}
+			if !res.IsTruncated || res.NextMarker == "" {
+				return nil
+			}
+			marker = res.NextMarker
 		}
-		for _, b := range res.Buckets {
-			out = append(out, BucketEntry{Name: b.Name, CreatedAt: b.CreationDate})
-		}
-		if !res.IsTruncated || res.NextMarker == "" {
-			return out, nil
-		}
-		marker = res.NextMarker
+	})
+	if err != nil {
+		return nil, err
 	}
+	return out, nil
 }
 
 // ListPage 单页列举一个目录(V1 列举,delimiter 折叠子目录,marker 游标)。
 // 桶内对象可能巨多,SDK 单次调用单页返回,绝不聚合全量。
 func (c *aliyunObjectClient) ListPage(ctx context.Context, in ListPageInput) (ListPageResult, error) {
+	// bucket.ListObjects 走的 bucket.do 会透传 WithContext,ctx 截止即取消请求,无需 awaitCtx。
 	res, err := c.bucket.ListObjects(
+		oss.WithContext(ctx),
 		oss.Prefix(in.Prefix),
 		oss.Marker(in.Marker),
 		oss.Delimiter("/"),
@@ -145,6 +153,25 @@ func (c *aliyunObjectClient) ListPage(ctx context.Context, in ListPageInput) (Li
 		}
 	}
 	return out, nil
+}
+
+// awaitCtx 执行官方 SDK 的同步调用并受 ctx 约束。该 SDK(v3)只有 bucket.do 一族透传 WithContext,
+// GetBucketInfo / ListBuckets / CreateBucket 走的 client.do 不透传 ctx,截止时间打断不了其进行中
+// 的请求;这里在 ctx 结束时先行返回 ctx.Err(),后台的 SDK 调用由其自身的 HTTP 超时(连接 30s /
+// 响应头 60s;该版本无重试逻辑)自行收尾——客户端每次操作即建即弃,不与后续调用共享状态。
+// 仅用于交互式元数据操作;上传 / 下载传输时长未知,不适用。
+func awaitCtx(ctx context.Context, call func() error) error {
+	if ctx.Done() == nil {
+		return call()
+	}
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // isBucketAlreadyOwned 判断建桶错误是否为「桶已存在且归当前账户所有」——可视为建桶成功

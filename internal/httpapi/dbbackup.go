@@ -48,6 +48,7 @@ const (
 type dbbConfigDTO struct {
 	IntervalHours        int    `json:"intervalHours"`
 	Retention            int    `json:"retention"`
+	Compression          string `json:"compression"`
 	LastBackupAt         string `json:"lastBackupAt"`
 	AutoUploadProviderID string `json:"autoUploadProviderId"`
 	Mode                 string `json:"mode"`
@@ -113,6 +114,7 @@ func dbbGetConfig(w http.ResponseWriter, r *http.Request, svc *dbbackup.Service,
 	}
 	writeJSON(w, http.StatusOK, dbbConfigDTO{
 		IntervalHours: cfg.IntervalHours, Retention: cfg.Retention,
+		Compression:  cfg.Compression,
 		LastBackupAt: cfg.LastBackupAt, AutoUploadProviderID: cfg.AutoUploadProviderID,
 		Mode: capability.Mode, Backupable: capability.Backupable,
 		Restoreable: capability.Restoreable, Note: capability.Note,
@@ -128,6 +130,7 @@ func dbbSetConfig(w http.ResponseWriter, r *http.Request, svc *dbbackup.Service,
 	if err := svc.SetConfig(r.Context(), kind, id, dbbackup.Config{
 		IntervalHours: in.IntervalHours, Retention: in.Retention,
 		AutoUploadProviderID: in.AutoUploadProviderID,
+		Compression:          in.Compression,
 	}); err != nil {
 		writeDBBackupError(w, err)
 		return
@@ -135,7 +138,7 @@ func dbbSetConfig(w http.ResponseWriter, r *http.Request, svc *dbbackup.Service,
 	recordAudit(r.Context(), aud, audit.Entry{
 		Actor: auditActor, Action: auditActionDBBackupRun, TargetType: auditTargetDBBackup,
 		TargetID: id, IP: clientIP(r),
-		Detail: map[string]any{"op": "config", "kind": kind, "hours": in.IntervalHours, "retention": in.Retention},
+		Detail: map[string]any{"op": "config", "kind": kind, "hours": in.IntervalHours, "retention": in.Retention, "compression": in.Compression},
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -299,9 +302,11 @@ func dbbDumpExt(kind string) string {
 	return ".sql"
 }
 
-// dbbValidDumpSuffix 校验对象键后缀与引擎匹配。
+// dbbValidDumpSuffix 校验对象键后缀与引擎匹配(含压缩后缀;恢复侧按魔数嗅探,后缀仅门禁)。
 func dbbValidDumpSuffix(kind, key string) bool {
-	return strings.HasSuffix(key, dbbDumpExt(kind))
+	ext := dbbDumpExt(kind)
+	return strings.HasSuffix(key, ext) ||
+		strings.HasSuffix(key, ext+".gz") || strings.HasSuffix(key, ext+".zst")
 }
 
 // ── 薄壳:db-instances 组(kind = 实例 engine) ────────────────────────────────

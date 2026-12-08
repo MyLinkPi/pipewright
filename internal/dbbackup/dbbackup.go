@@ -60,6 +60,7 @@ type Config struct {
 	Retention            int
 	LastBackupAt         string
 	AutoUploadProviderID string
+	Compression          string // none|gzip|zstd(空按 none)
 }
 
 // Capability 告知前端这个实例能不能备份/恢复、走哪条路、有什么限制。
@@ -214,8 +215,8 @@ func (s *Service) GetConfig(ctx context.Context, kind, instanceID string) (Confi
 	}
 	var c Config
 	err = s.db.QueryRowContext(ctx,
-		`SELECT backup_interval_hours, backup_retention, last_backup_at, auto_upload_provider_id FROM `+table+` WHERE id = ?`, instanceID,
-	).Scan(&c.IntervalHours, &c.Retention, &c.LastBackupAt, &c.AutoUploadProviderID)
+		`SELECT backup_interval_hours, backup_retention, last_backup_at, auto_upload_provider_id, backup_compression FROM `+table+` WHERE id = ?`, instanceID,
+	).Scan(&c.IntervalHours, &c.Retention, &c.LastBackupAt, &c.AutoUploadProviderID, &c.Compression)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Config{}, fmt.Errorf("%w: 实例不存在", ErrNotFound)
 	}
@@ -237,9 +238,18 @@ func (s *Service) SetConfig(ctx context.Context, kind, instanceID string, c Conf
 	if c.Retention < 1 || c.Retention > 365 {
 		c.Retention = 7
 	}
+	c.Compression = strings.TrimSpace(c.Compression)
+	if c.Compression == "" {
+		c.Compression = "none"
+	}
+	switch c.Compression {
+	case "none", "gzip", "zstd":
+	default:
+		return fmt.Errorf("%w: 压缩方式须为 none/gzip/zstd", ErrInvalidInput)
+	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE `+table+` SET backup_interval_hours = ?, backup_retention = ?, auto_upload_provider_id = ? WHERE id = ?`,
-		c.IntervalHours, c.Retention, strings.TrimSpace(c.AutoUploadProviderID), instanceID)
+		`UPDATE `+table+` SET backup_interval_hours = ?, backup_retention = ?, auto_upload_provider_id = ?, backup_compression = ? WHERE id = ?`,
+		c.IntervalHours, c.Retention, strings.TrimSpace(c.AutoUploadProviderID), c.Compression, instanceID)
 	if err != nil {
 		return fmt.Errorf("dbbackup: set config: %w", err)
 	}
@@ -296,15 +306,12 @@ func (s *Service) RunBackup(ctx context.Context, kind, instanceID, kindOfRun str
 		return nil, ErrBusy
 	}
 
-	ext := "sql"
-	if ref.Kind == KindRedis {
-		ext = "rdb"
-	}
+	cfg, _ := s.GetConfig(ctx, kind, instanceID)
 	rec := &Record{
 		ID: "dbb-" + uuid.NewString(), InstanceKind: ref.Kind, InstanceID: ref.ID,
 		Kind: kindOfRun, Status: "running", CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	rec.FileName = fmt.Sprintf("%s-%s.%s", sanitizeFileName(ref.Name), strings.ReplaceAll(time.Now().Format("20060102-150405"), ".", ""), ext)
+	rec.FileName = fmt.Sprintf("%s-%s.%s", sanitizeFileName(ref.Name), strings.ReplaceAll(time.Now().Format("20060102-150405"), ".", ""), dumpExt(ref.Kind, cfg.Compression))
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO db_backup_records (id, instance_kind, instance_id, file_name, size_bytes, sha256, kind, status, error, object_key, created_at)
 		 VALUES (?, ?, ?, ?, 0, '', ?, 'running', '', '', ?)`,
@@ -313,7 +320,6 @@ func (s *Service) RunBackup(ctx context.Context, kind, instanceID, kindOfRun str
 		return nil, fmt.Errorf("dbbackup: 登记备份失败: %w", err)
 	}
 
-	cfg, _ := s.GetConfig(ctx, kind, instanceID)
 	// 备份与请求生命周期解耦:页面关闭不中断 dump。
 	go s.runBackup(context.Background(), ref, capability, rec, cfg, release)
 	return rec, nil
@@ -347,35 +353,31 @@ func (s *Service) runBackup(ctx context.Context, ref *instanceRef, capability Ca
 			return err
 		}
 		path := filepath.Join(dir, rec.FileName)
-		f, err := os.Create(path)
+		raw, err := dumpToFile(path, cfg.Compression, func(w io.Writer) error {
+			switch {
+			case ref.Kind == KindMySQL:
+				return s.dumpMySQLProtocol(ctx, ref, w)
+			case ref.Kind == KindPostgres && capability.Mode == "ssh":
+				return s.dumpPostgresSSH(ctx, ref, w)
+			case ref.Kind == KindPostgres:
+				return s.dumpPostgresProtocol(ctx, ref, w)
+			case ref.Kind == KindRedis:
+				return s.dumpRedisSSH(ctx, ref, w)
+			default:
+				return fmt.Errorf("%w: %s", ErrUnsupported, ref.Kind)
+			}
+		})
 		if err != nil {
 			return err
 		}
-		var dumpErr error
-		switch {
-		case ref.Kind == KindMySQL:
-			dumpErr = s.dumpMySQLProtocol(ctx, ref, f)
-		case ref.Kind == KindPostgres && capability.Mode == "ssh":
-			dumpErr = s.dumpPostgresSSH(ctx, ref, f)
-		case ref.Kind == KindPostgres:
-			dumpErr = s.dumpPostgresProtocol(ctx, ref, f)
-		case ref.Kind == KindRedis:
-			dumpErr = s.dumpRedisSSH(ctx, ref, f)
-		default:
-			dumpErr = fmt.Errorf("%w: %s", ErrUnsupported, ref.Kind)
-		}
-		_ = f.Close()
-		if dumpErr != nil {
+		// 空判据用压缩前字节数:压缩后的空 dump 产物非 0 字节。
+		if raw == 0 {
 			_ = os.Remove(path)
-			return dumpErr
+			return fmt.Errorf("备份数据为空(dump 未产出)")
 		}
 		sum, size, err := fileSha256(path)
 		if err != nil {
 			return err
-		}
-		if size == 0 {
-			_ = os.Remove(path)
-			return fmt.Errorf("备份数据为空(dump 未产出)")
 		}
 		rec.Sha256, rec.SizeBytes = sum, size
 		return nil

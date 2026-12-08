@@ -57,6 +57,7 @@ func TestSaveSettingsFullRoundtrip(t *testing.T) {
 		NetworkSecret: strp("shared-secret-24-chars-xxxx"),
 		VirtualIP:     strp("10.126.126.5"),
 		Peers:         &[]string{"tcp://1.2.3.4:11010", "tcp://5.6.7.8:11010", "tcp://1.2.3.4:11010"},
+		ListenWss443:  boolp(true),
 	})
 	if err != nil {
 		t.Fatalf("save: %v", err)
@@ -88,6 +89,25 @@ func TestSaveSettingsFullRoundtrip(t *testing.T) {
 	}
 	if _, err := svc.PrivateKey(ctx); err != nil {
 		t.Fatalf("private key unreadable after save: %v", err)
+	}
+
+	// ListenWss443:已开状态下不携带字段重存其他项 → 保持 true;显式关回 false 生效。
+	if !saved.ListenWss443 {
+		t.Fatalf("ListenWss443 应已开启: %+v", saved)
+	}
+	kept, err := svc.SaveSettings(ctx, SaveSettingsInput{Name: strp("node-beta")})
+	if err != nil {
+		t.Fatalf("resave without ListenWss443: %v", err)
+	}
+	if !kept.ListenWss443 || kept.Name != "node-beta" {
+		t.Fatalf("nil 字段应保持原值: %+v", kept)
+	}
+	off, err := svc.SaveSettings(ctx, SaveSettingsInput{ListenWss443: boolp(false)})
+	if err != nil {
+		t.Fatalf("resave ListenWss443=false: %v", err)
+	}
+	if off.ListenWss443 {
+		t.Fatalf("ListenWss443 显式关闭未生效: %+v", off)
 	}
 }
 

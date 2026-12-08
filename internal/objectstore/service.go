@@ -119,15 +119,18 @@ func (s *service) Test(ctx context.Context, id string) (*TestResult, error) {
 	if err != nil {
 		return nil, mapVaultErr(err)
 	}
+	// 触网调用受整体时间上界约束(网关不应答 / 不可达 → 有界失败,而不是被重试拖住数分钟)。
+	ctx, cancel := withMetaTimeout(ctx)
+	defer cancel()
 	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, p.Bucket)
 	if err != nil {
-		return &TestResult{OK: false, Err: ErrTestFailed, Detail: describeClientError(err)}, nil
+		return &TestResult{OK: false, Err: ErrTestFailed, Detail: describeMetaError(ctx, err)}, nil
 	}
 	start := time.Now()
 	verr := client.VerifyBucket(ctx)
 	latency := time.Since(start).Milliseconds()
 	if verr != nil {
-		return &TestResult{OK: false, LatencyMs: latency, Err: ErrTestFailed, Detail: describeClientError(verr)}, nil
+		return &TestResult{OK: false, LatencyMs: latency, Err: ErrTestFailed, Detail: describeMetaError(ctx, verr)}, nil
 	}
 	return &TestResult{OK: true, LatencyMs: latency, Detail: "连接成功,桶「" + p.Bucket + "」可访问"}, nil
 }
@@ -209,9 +212,11 @@ func (s *service) Browse(ctx context.Context, id, prefix, marker string, maxKeys
 	if err != nil {
 		return nil, mapVaultErr(err)
 	}
+	ctx, cancel := withMetaTimeout(ctx)
+	defer cancel()
 	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, p.Bucket)
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrBrowseFailed, describeClientError(err))
+		return nil, wrapMetaError(ctx, ErrBrowseFailed, err)
 	}
 	// 拼配置级 PathPrefix 并规范成目录前缀形态(以 / 结尾;根目录为空串)。
 	full := strings.Trim(joinPrefixKey(p.PathPrefix, prefix), "/")
@@ -220,7 +225,7 @@ func (s *service) Browse(ctx context.Context, id, prefix, marker string, maxKeys
 	}
 	res, err := client.ListPage(ctx, ListPageInput{Prefix: full, Marker: marker, MaxKeys: maxKeys})
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrBrowseFailed, describeClientError(err))
+		return nil, wrapMetaError(ctx, ErrBrowseFailed, err)
 	}
 	return &res, nil
 }
@@ -239,13 +244,15 @@ func (s *service) ListBuckets(ctx context.Context, id string) (*BucketListResult
 	if err != nil {
 		return nil, mapVaultErr(err)
 	}
+	ctx, cancel := withMetaTimeout(ctx)
+	defer cancel()
 	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, p.Bucket)
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrListBucketsFailed, describeClientError(err))
+		return nil, wrapMetaError(ctx, ErrListBucketsFailed, err)
 	}
 	buckets, err := client.ListBuckets(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrListBucketsFailed, describeClientError(err))
+		return nil, wrapMetaError(ctx, ErrListBucketsFailed, err)
 	}
 	return capBucketList(buckets), nil
 }
@@ -269,13 +276,15 @@ func (s *service) ProbeListBuckets(ctx context.Context, in ProbeInput) (*BucketL
 	if in.Secret == "" {
 		return nil, ErrEmptySecret
 	}
+	ctx, cancel := withMetaTimeout(ctx)
+	defer cancel()
 	client, err := s.dial(in.Type, in.Endpoint, in.UseSSL, in.AccessKeyID, in.Secret, "")
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrListBucketsFailed, describeClientError(err))
+		return nil, wrapMetaError(ctx, ErrListBucketsFailed, err)
 	}
 	buckets, err := client.ListBuckets(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrListBucketsFailed, describeClientError(err))
+		return nil, wrapMetaError(ctx, ErrListBucketsFailed, err)
 	}
 	return capBucketList(buckets), nil
 }
@@ -323,15 +332,19 @@ func (s *service) CreateBucket(ctx context.Context, sourceID, bucket, name strin
 	if err != nil {
 		return nil, mapVaultErr(err)
 	}
+	// 触网调用受整体时间上界约束;之后的凭据密封与落库回到调用方 ctx,不被网络超时牵连。
+	// 建桶请求超时可能在服务端留下孤儿桶,重试时经下方归属校验自动接续。
+	netCtx, cancel := withMetaTimeout(ctx)
+	defer cancel()
 	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, p.Bucket)
 	if err != nil {
-		return nil, fmt.Errorf("%w:%s", ErrBucketCreateFailed, describeClientError(err))
+		return nil, wrapMetaError(netCtx, ErrBucketCreateFailed, err)
 	}
 	creator, ok := client.(bucketCreator)
 	if !ok {
 		return nil, fmt.Errorf("%w:%s", ErrBucketCreateFailed, "该存储类型不支持新建桶")
 	}
-	cerr := creator.CreateBucket(ctx, bucket)
+	cerr := creator.CreateBucket(netCtx, bucket)
 	if cerr != nil {
 		if isBucketAlreadyOwned(cerr) {
 			// 服务端明示桶已存在且归当前账户 → 视为建桶成功(重试接续半程失败)。
@@ -339,13 +352,13 @@ func (s *service) CreateBucket(ctx context.Context, sourceID, bucket, name strin
 		} else if vclient, derr := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, bucket); derr == nil {
 			// 「桶已存在」也可能归当前账户所有(部分 S3 实现不区分归属):用新桶名绑一个客户端
 			// 校验访问权——校验通过视为成功(孤儿桶接续);无权限(名被他人占用)保留原错误。
-			if verr := vclient.VerifyBucket(ctx); verr == nil {
+			if verr := vclient.VerifyBucket(netCtx); verr == nil {
 				cerr = nil
 			}
 		}
 	}
 	if cerr != nil {
-		return nil, fmt.Errorf("%w:%s", ErrBucketCreateFailed, describeClientError(cerr))
+		return nil, wrapMetaError(netCtx, ErrBucketCreateFailed, cerr)
 	}
 	// 凭据独立重封:同账户多份配置各持各的 credentialId,删除级联互不影响。
 	cred, err := s.vaultW.Create(vault.CreateInput{
@@ -500,6 +513,43 @@ func ensureBucketWithRetry(ctx context.Context, be bucketEnsurer) error {
 		}
 	}
 	return err
+}
+
+// metadataTimeout 是交互式元数据操作(测连 / 列桶 / 浏览 / 建桶)单次调用的整体时间上界。
+// minio-go 把拨号超时(30s)、响应头超时(60s)等当作可重试错误且默认最多重试 10 次:Endpoint
+// 不可达时一次调用会空等 5-10 分钟,设置页 / 浏览页的请求必须有界失败。
+// 内网 / 公云的元数据请求通常 1 秒内返回;超过 3 秒的慢响应一律判超时(包级变量便于测试缩短)。
+var metadataTimeout = 3 * time.Second
+
+// withMetaTimeout 给交互式元数据操作派生带整体时间上界的 ctx(只约束触网调用;
+// 上传 / 下载传输时长未知,不受此约束)。
+func withMetaTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, metadataTimeout)
+}
+
+// isMetaTimeout 报告错误是否为「整体时间上界内未得到应答」:minio-go 的重试循环被 ctx 截断后
+// 统一返回 ctx.Err(),具体网络错误已丢失,故以 ctx 状态为准。
+func isMetaTimeout(ctx context.Context, err error) bool {
+	return err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// wrapMetaError 给交互式元数据操作的网络错误套上领域错误:整体超时 → 额外包裹 ErrTimeout
+// (httpapi 据此返回明确的「连接超时」人话,而不是笼统的「凭据无效或 Endpoint 不可达」);
+// 其余按既有方式渲染(Code/Message 或通用短语,绝不含密钥)。
+func wrapMetaError(ctx context.Context, domainErr, err error) error {
+	if isMetaTimeout(ctx, err) {
+		return fmt.Errorf("%w: %w", domainErr, ErrTimeout)
+	}
+	return fmt.Errorf("%w:%s", domainErr, describeClientError(err))
+}
+
+// describeMetaError 是 TestResult.Detail 用的同款渲染:整体超时 → 明确的「连接超时」提示
+// (ctx 超时不是 ServiceError,直接走 describeClientError 只会得到笼统的「无法连接」)。
+func describeMetaError(ctx context.Context, err error) string {
+	if isMetaTimeout(ctx, err) {
+		return "连接超时:Endpoint 不可达或网关无应答,请检查 IP、端口与网络连通性"
+	}
+	return describeClientError(err)
 }
 
 // mapVaultErr 把 vault 领域错误映射为本包语义(其余原样透出)。

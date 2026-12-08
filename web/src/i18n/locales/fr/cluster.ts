@@ -122,6 +122,15 @@ export default {
       "CIDRs inter-environnements acceptés (confirmation manuelle; vide = uniquement les /32 de passerelles; un par ligne):",
     enableExitNode:
       "Servir de nœud de sortie (NAT sortant pour le trafic proxy client vers destinations non virtuelles ; désactivé par défaut)",
+    listenWss443: "Écouter wss 443 (traversée des réseaux restreints)",
+    listenWss443Hint:
+      "Écouter en plus sur wss://0.0.0.0:443 — le TLS sur le port HTTPS standard passe les pare-feu filtrant les ports ; tcp/udp 11010 et wss 11012 sont conservés. Les autres nœuds ajoutent wss://domaine (sans port) aux peers. Si 443 est pris par le web/Nginx, easytier-core ne démarrera pas : libérez le port ou séparez par SNI.",
+    wss443Checking: "Test du 443…",
+    wss443CheckOk: "443 disponible",
+    wss443CheckBusy: "443 est occupé ({detail}) ; l'enregistrement sera refusé",
+    wss443CheckUnknown: "processus inconnu",
+    wss443CheckDenied: "L'utilisateur actuel ne peut pas binder 443 (root requis sous Linux)",
+    wss443CheckError: "Échec du test du 443 : {detail}",
     clientTitle: "Client de cluster (Windows 11)",
     clientHint:
       "Exécutez le client pwclient sur une machine Win11 et importez le fichier exporte ci-dessous pour rejoindre le reseau du cluster ; le client choisit librement les sous-reseaux qu il route. Le fichier exporte contient le secret reseau en clair - a manipuler avec precaution.",

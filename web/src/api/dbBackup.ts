@@ -12,6 +12,8 @@ export type DBBackupKind = 'mysql' | 'postgres' | 'redis'
 export interface DBBackupConfig {
   intervalHours: number
   retention: number
+  /** 压缩方式(none|gzip|zstd;旧后端可能缺省,按 none 兜底)。 */
+  compression: string
   lastBackupAt: string
   autoUploadProviderId: string
   /** 能力判定(mode: protocol|ssh|none;外部 Redis 不可备份时 note 说明原因)。 */
@@ -25,6 +27,7 @@ export interface DBBackupConfigInput {
   intervalHours: number
   retention: number
   autoUploadProviderId?: string
+  compression?: string
 }
 
 export interface DBBackupRecord {

@@ -32,6 +32,9 @@ export interface MeshSettings {
   acceptNetworksCustom: string[]
   /** Allow this node to act as an exit node for client local proxies (foreign-network NAT, off by default). */
   enableExitNode: boolean
+  /** Extra wss listener on 443 for restricted networks (managed mode only; explicit listeners
+   *  narrow the set to tcp/udp 11010 + wss 11012/443). Guarded by a pre-save bind probe. */
+  listenWss443: boolean
   /** Secure Mode (v2.6+): Noise XX handshake auth + temp-credential joins. Flipped by the
    *  cluster-wide switch protocol; direct PUT is the recovery hatch only. */
   secureMode: boolean
@@ -173,6 +176,17 @@ export function getMeshSettings(): Promise<MeshSettings> {
 
 export function saveMeshSettings(body: Partial<MeshSettings> & { networkSecret?: string }): Promise<MeshSettings> {
   return http.put('/api/mesh/settings', body)
+}
+
+/** Probe local 443 bindability (in_use carries the occupying process when identifiable). */
+export function checkWss443(): Promise<Wss443Probe> {
+  return http.get('/api/mesh/wss443-check')
+}
+
+export interface Wss443Probe {
+  available: boolean
+  reason: '' | 'in_use' | 'permission' | 'error'
+  detail: string
 }
 
 /**

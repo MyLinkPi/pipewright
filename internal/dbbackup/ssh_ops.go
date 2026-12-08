@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/google/uuid"
@@ -85,7 +84,8 @@ func (s *Service) restorePostgresSSH(ctx context.Context, ref *instanceRef, dump
 		return err
 	}
 	remote := "/tmp/pw-dbrestore-" + uuid.NewString() + ".sql"
-	f, err := os.Open(dumpPath)
+	// 压缩备份透明解压后上传,远端 psql 收到的永远是明文(容器无需解压二进制)。
+	f, err := openDumpReader(dumpPath)
 	if err != nil {
 		return err
 	}

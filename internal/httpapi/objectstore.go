@@ -59,6 +59,9 @@ func toObjectStoreDTO(p objectstore.Provider) objectStoreDTO {
 // writeObjectStoreError 把对象存储领域错误映射为契约错误码/状态码;绝不回显明文/Secret。
 func writeObjectStoreError(w http.ResponseWriter, err error) {
 	switch {
+	// 超时须先于各操作的领域错误判断:服务层的超时错误同时包裹二者,先判超时才能给出明确提示。
+	case errors.Is(err, objectstore.ErrTimeout):
+		writeError(w, http.StatusGatewayTimeout, "object_store_timeout", "连接对象存储超时:Endpoint 不可达或网关无应答,请检查 IP、端口与网络连通性")
 	case errors.Is(err, objectstore.ErrNotFound):
 		writeError(w, http.StatusNotFound, "object_store_not_found", "对象存储配置不存在")
 	case errors.Is(err, objectstore.ErrInvalidType):

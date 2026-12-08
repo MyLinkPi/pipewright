@@ -35,7 +35,7 @@ const confirm = useConfirm()
 
 // ─── 配置 + 能力 ─────────────────────────────────────────────────────────────
 const cfg = ref<DBBackupConfig | null>(null)
-const plan = ref({ intervalHours: 0, retention: 7, autoUploadProviderId: '' })
+const plan = ref({ intervalHours: 0, retention: 7, autoUploadProviderId: '', compression: 'none' })
 const loading = ref(true)
 const saving = ref(false)
 const savedFlash = ref(false)
@@ -52,6 +52,7 @@ async function loadConfig(): Promise<void> {
       intervalHours: cfg.value.intervalHours,
       retention: cfg.value.retention,
       autoUploadProviderId: cfg.value.autoUploadProviderId,
+      compression: cfg.value.compression ?? 'none',
     }
   } catch (err) {
     error.value = err instanceof HttpError ? err.message : t('dbBackup.errLoadConfig')
@@ -68,6 +69,7 @@ async function savePlan(): Promise<void> {
       intervalHours: plan.value.intervalHours,
       retention: plan.value.retention,
       autoUploadProviderId: plan.value.autoUploadProviderId || undefined,
+      compression: plan.value.compression,
     })
     savedFlash.value = true
     setTimeout(() => { savedFlash.value = false }, 2500)
@@ -172,7 +174,9 @@ async function loadCloudObjects(): Promise<void> {
   error.value = ''
   try {
     const res = await browseObjectStore(cloudProvider.value, { prefix: `db-backups/${props.instanceName}/`, maxKeys: 200 })
-    cloudObjects.value = (res.objects ?? []).filter((o) => o.key.endsWith('.sql') || o.key.endsWith('.rdb'))
+    const ext = props.kind === 'redis' ? '.rdb' : '.sql'
+    cloudObjects.value = (res.objects ?? []).filter((o) =>
+      o.key.endsWith(ext) || o.key.endsWith(ext + '.gz') || o.key.endsWith(ext + '.zst'))
     if (cloudObjects.value.length === 0) error.value = t('dbBackup.cloudEmpty')
   } catch (err) {
     error.value = err instanceof HttpError ? err.message : t('dbBackup.errCloudList')
@@ -268,6 +272,14 @@ onBeforeUnmount(() => {
             <span>{{ t('dbBackup.planRetention') }}</span>
             <input v-model.number="plan.retention" type="number" min="1" max="365" class="dbbp-input dbbp-narrow" />
           </label>
+          <label class="dbbp-field">
+            <span>{{ t('dbBackup.planCompression') }}</span>
+            <select v-model="plan.compression" class="dbbp-input">
+              <option value="none">{{ t('dbBackup.compression_none') }}</option>
+              <option value="gzip">{{ t('dbBackup.compression_gzip') }}</option>
+              <option value="zstd">{{ t('dbBackup.compression_zstd') }}</option>
+            </select>
+          </label>
           <label v-if="providers?.length" class="dbbp-field dbbp-grow">
             <span>{{ t('dbBackup.planAutoUpload') }}</span>
             <select v-model="plan.autoUploadProviderId" class="dbbp-input">
@@ -289,7 +301,7 @@ onBeforeUnmount(() => {
             {{ t('dbBackup.runNow') }}
           </button>
           <label class="dbbp-upload">
-            <input type="file" :accept="kind === 'redis' ? '.rdb' : '.sql'" class="dbbp-file-hidden" @change="onUploadFile" />
+            <input type="file" :accept="kind === 'redis' ? '.rdb,.gz,.zst' : '.sql,.gz,.zst'" class="dbbp-file-hidden" @change="onUploadFile" />
             <span class="dbbp-btn" role="button" tabindex="0">{{ t('dbBackup.restoreUpload') }}</span>
           </label>
           <template v-if="providers?.length">

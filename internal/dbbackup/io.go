@@ -4,7 +4,6 @@ package dbbackup
 import (
 	"context"
 	"fmt"
-	"os"
 	"time"
 )
 
@@ -12,9 +11,10 @@ import (
 func sleepSec(sec int) { time.Sleep(time.Duration(sec) * time.Second) }
 
 // pipeFileToRemote 打开本地文件作为 stdin,在远端执行 sh 脚本(典型:docker run -i
-// + cat > 目标卷文件)。数据经 SSH stdin 直灌,无 argv 长度限制;错误不含命令。
+// + cat > 目标卷文件)。压缩备份透明解压后灌入,远端收到的永远是明文。
+// 数据经 SSH stdin 直灌,无 argv 长度限制;错误不含命令。
 func (s *Service) pipeFileToRemote(ctx context.Context, serverID, localPath, script string) error {
-	f, err := os.Open(localPath)
+	f, err := openDumpReader(localPath)
 	if err != nil {
 		return err
 	}

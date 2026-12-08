@@ -13,7 +13,7 @@
       secret 仅签发时显示一次)+ 供外部系统自动申请的 Bearer API 令牌。
 -->
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   revealMeshNetworkSecret,
@@ -25,6 +25,8 @@ import {
   type MeshOverview,
   getMeshSettings,
   saveMeshSettings,
+  checkWss443,
+  type Wss443Probe,
   getMeshACL,
   saveMeshACL,
   listMeshPeers,
@@ -104,6 +106,7 @@ const form = ref({
   proxyNetworks: "",
   acceptNetworks: "",
   enableExitNode: false,
+  listenWss443: false,
 });
 const acl = ref({
   visibleTo: [] as string[],
@@ -124,6 +127,37 @@ const manualPeer = ref({
 const binaries = ref<EasyTierBinaries | null>(null);
 // 组网密钥回显:点击「显示」拉取已存明文(带审计);「生成」本地造 24 位随机强密钥。
 const secretRevealed = ref(false);
+// wss 443 探测结果(null = 未探测;勾选开关时自动探测,保存另有服务端守卫兜底)。
+const wss443Probe = ref<Wss443Probe | null>(null);
+const wss443Probing = ref(false);
+// 已保存的开关值:页面加载/保存回填把表单置 true 不算「用户勾选」,不发起探测 ——
+// 开关已开启时 443 正被本节点的 easytier-core 自己监听,探测必报「已被占用」,误导。
+const savedListenWss443 = ref(false);
+// 探测代数:快速 off→on 连续触发时,旧响应晚到不得覆盖新响应。
+let wss443ProbeEpoch = 0;
+
+/** probeWss443 拉取 443 可绑定性探测(勾选开关时即时预检)。 */
+async function probeWss443(): Promise<void> {
+  const epoch = ++wss443ProbeEpoch;
+  wss443Probing.value = true;
+  try {
+    const res = await checkWss443();
+    if (epoch === wss443ProbeEpoch) wss443Probe.value = res;
+  } catch {
+    if (epoch === wss443ProbeEpoch) wss443Probe.value = null; // 探测端点失败不阻塞表单操作,保存守卫仍会拦截
+  } finally {
+    if (epoch === wss443ProbeEpoch) wss443Probing.value = false;
+  }
+}
+
+// 用户把开关翻到与已存值不同的 on 才探测(程序化回填不算);取消勾选清掉旧结果。
+watch(
+  () => form.value.listenWss443,
+  (on) => {
+    if (on && on !== savedListenWss443.value) void probeWss443();
+    else wss443Probe.value = null;
+  },
+);
 
 async function toggleSecret(): Promise<void> {
   if (!secretRevealed.value) {
@@ -330,7 +364,10 @@ async function load(): Promise<void> {
       proxyNetworks: (st.proxyNetworksCustom ?? []).join("\n"),
       acceptNetworks: (st.acceptNetworksCustom ?? []).join("\n"),
       enableExitNode: st.enableExitNode ?? false,
+      listenWss443: st.listenWss443 ?? false,
     };
+    savedListenWss443.value = st.listenWss443 ?? false;
+    wss443Probe.value = null;
     acl.value = {
       visibleTo: aclRes.visibleTo ?? [],
       pushAllowed: aclRes.pushAllowed ?? [],
@@ -372,6 +409,7 @@ async function persistSettings(): Promise<void> {
         .map((s) => s.trim())
         .filter(Boolean),
       enableExitNode: form.value.enableExitNode,
+      listenWss443: form.value.listenWss443,
     };
     if (form.value.networkSecret.trim() !== "")
       body.networkSecret = form.value.networkSecret.trim();
@@ -390,7 +428,10 @@ async function persistSettings(): Promise<void> {
       proxyNetworks: (st.proxyNetworksCustom ?? []).join("\n"),
       acceptNetworks: (st.acceptNetworksCustom ?? []).join("\n"),
       enableExitNode: st.enableExitNode ?? false,
+      listenWss443: st.listenWss443 ?? false,
     };
+    savedListenWss443.value = st.listenWss443 ?? false;
+    wss443Probe.value = null;
     secretRevealed.value = false;
     markSaved();
     void loadStatus();
@@ -1237,6 +1278,39 @@ onUnmounted(() => {
           ><input v-model="form.enableExitNode" type="checkbox" />
           {{ t("cluster.settings.enableExitNode") }}</label
         >
+        <template v-if="form.easytierMode === 'managed'">
+          <label class="switch"
+            ><input v-model="form.listenWss443" type="checkbox" />
+            {{ t("cluster.settings.listenWss443") }}</label
+          >
+          <span class="hint">{{ t("cluster.settings.listenWss443Hint") }}</span>
+          <span
+            v-if="form.listenWss443"
+            class="bin-status"
+            :class="{
+              'ok-text': !wss443Probing && wss443Probe?.available,
+              'warn-text': !wss443Probing && wss443Probe && !wss443Probe.available,
+            }"
+          >
+            <template v-if="wss443Probing">{{ t("cluster.settings.wss443Checking") }}</template>
+            <template v-else-if="wss443Probe?.available">{{
+              t("cluster.settings.wss443CheckOk")
+            }}</template>
+            <template v-else-if="wss443Probe?.reason === 'in_use'">{{
+              t("cluster.settings.wss443CheckBusy", {
+                detail: wss443Probe.detail || t("cluster.settings.wss443CheckUnknown"),
+              })
+            }}</template>
+            <template v-else-if="wss443Probe?.reason === 'permission'">{{
+              t("cluster.settings.wss443CheckDenied")
+            }}</template>
+            <template v-else-if="wss443Probe">{{
+              t("cluster.settings.wss443CheckError", {
+                detail: wss443Probe.detail || wss443Probe.reason,
+              })
+            }}</template>
+          </span>
+        </template>
         <div class="bin-row">
           <span class="bin-label">{{ t("cluster.settings.binaries") }}</span>
           <span

@@ -3,6 +3,7 @@ package dbbackup
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,6 +148,37 @@ func TestConfigPersistenceAndRetention(t *testing.T) {
 	}
 	if list, _ := svc.List(ctx, KindMySQL, "mysql-ext"); len(list) != 0 {
 		t.Fatal("DeleteForInstance should remove all records")
+	}
+}
+
+func TestConfigCompression(t *testing.T) {
+	svc, _ := newTestServiceWithRows(t)
+	ctx := context.Background()
+
+	// 三值往返(mysql 与 redis 两张表);空值归一 none(兼容旧前端不发字段)。
+	for _, c := range []struct {
+		kind, id, set, want string
+	}{
+		{KindMySQL, "mysql-ext", "gzip", "gzip"},
+		{KindMySQL, "mysql-ext", "zstd", "zstd"},
+		{KindMySQL, "mysql-ext", "none", "none"},
+		{KindMySQL, "mysql-ext", "", "none"},
+		{KindRedis, "redis-managed", " gzip ", "gzip"},
+		{KindRedis, "redis-managed", "", "none"},
+	} {
+		if err := svc.SetConfig(ctx, c.kind, c.id, Config{Retention: 7, Compression: c.set}); err != nil {
+			t.Fatalf("%s/%s set %q: %v", c.kind, c.id, c.set, err)
+		}
+		cfg, err := svc.GetConfig(ctx, c.kind, c.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Compression != c.want {
+			t.Fatalf("%s/%s: compression = %q, want %q", c.kind, c.id, cfg.Compression, c.want)
+		}
+	}
+	if err := svc.SetConfig(ctx, KindMySQL, "mysql-ext", Config{Retention: 7, Compression: "brotli"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("unknown compression should be ErrInvalidInput, got %v", err)
 	}
 }
 

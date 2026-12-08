@@ -3,11 +3,13 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/huangchengsir/pipewright/internal/audit"
 	"github.com/huangchengsir/pipewright/internal/auth"
@@ -327,7 +329,7 @@ func TestObjectStoreUseSSL(t *testing.T) {
 	}
 }
 
-// --- GET /{id}/buckets:不存在的配置 → 404;不可达端点 → 502(错误码映射) ---
+// --- GET /{id}/buckets:不存在的配置 → 404;不可达端点 → 有界失败(502/504,对象存储专用错误码) ---
 
 func TestObjectStoreListBuckets(t *testing.T) {
 	srv, client, csrf, _, _ := setupObjectStoresAPI(t)
@@ -338,17 +340,46 @@ func TestObjectStoreListBuckets(t *testing.T) {
 		t.Fatalf("不存在应 404, got %d body=%s", resp.StatusCode, raw)
 	}
 
-	// 不可路由端点(127.0.0.1:1)→ 快速连接拒绝 → 502 + 专用错误码。
+	// 端口无监听(127.0.0.1:1,连接被拒)。minio-go 对连接被拒也带随机退避重试,能否在整体
+	// 时间上界内重试完因平台与退避随机量而异:先重试完 → 502 列桶失败;被时间上界截断 → 504
+	// 超时。两者都是正确的有界结果,且都必须是对象存储专用错误码(而不是 500)。
 	id, _, _ := createObjectStorePOST(t, client, srv.URL, csrf,
 		`{"type":"rustfs","name":"dead","endpoint":"127.0.0.1:1","accessKeyId":"ak","secret":"s","bucket":"pipewright"}`)
+	start := time.Now()
 	resp = doJSON(t, client, http.MethodGet, srv.URL+"/api/object-stores/"+id+"/buckets", csrf, "")
 	raw, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("不可达应 502, got %d body=%s", resp.StatusCode, raw)
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("不可达端点应有界失败,实际耗时 %v", elapsed)
 	}
-	if !strings.Contains(string(raw), "object_store_list_buckets_failed") {
-		t.Fatalf("应为列桶专用错误码: %s", raw)
+	body := string(raw)
+	switch resp.StatusCode {
+	case http.StatusBadGateway:
+		if !strings.Contains(body, "object_store_list_buckets_failed") {
+			t.Fatalf("应为列桶专用错误码: %s", body)
+		}
+	case http.StatusGatewayTimeout:
+		if !strings.Contains(body, "object_store_timeout") {
+			t.Fatalf("应为超时专用错误码: %s", body)
+		}
+	default:
+		t.Fatalf("不可达应 502 或 504, got %d body=%s", resp.StatusCode, body)
+	}
+}
+
+// --- 整体超时:服务层的超时错误同时包裹操作领域错误与 ErrTimeout → 504 + 超时专用错误码
+// (必须先于各操作的领域错误判断,否则界面只会得到笼统的「凭据无效或 Endpoint 不可达」) ---
+
+func TestObjectStoreTimeoutMapping(t *testing.T) {
+	for _, domainErr := range []error{objectstore.ErrListBucketsFailed, objectstore.ErrBrowseFailed, objectstore.ErrBucketCreateFailed} {
+		rec := httptest.NewRecorder()
+		writeObjectStoreError(rec, fmt.Errorf("%w: %w", domainErr, objectstore.ErrTimeout))
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("%v + 超时应 504, got %d body=%s", domainErr, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"object_store_timeout"`) {
+			t.Fatalf("%v + 超时应为超时专用错误码: %s", domainErr, rec.Body.String())
+		}
 	}
 }
 

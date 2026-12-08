@@ -104,6 +104,11 @@ type Config struct {
 	// EnableExitNode 允许本节点充当其他节点的出口(foreign network NAT;默认关,
 	// 平台节点显式开启)。
 	EnableExitNode bool
+	// ListenWss443 额外以 wss 监听 443:受限网络常只放行标准 HTTPS 出站,TLS 流量可
+	// 穿透。EasyTier 显式 --listeners 会整体替换默认监听集,故启用时须显式传全量:
+	// tcp/udp 11010(既有 peers 不受影响)+ wss 11012(保留默认 wss 端口)+ wss 443
+	// (新增);默认监听的 ws 11011 / wg / quic / faketcp 随之收敛(未使用)。
+	ListenWss443 bool
 	// SecureMode 启用 EasyTier 安全模式(v2.6.0+):节点间 Noise XX 握手认证,并接受
 	// 管理节点签发的临时凭据入网(临时凭据签发/验证的前提)。network_secret 持有者
 	// 在该模式下照常接入(两套身份并存)。全集群经统一开关协议同时翻转,避免混跑分裂。
@@ -284,6 +289,19 @@ func buildArgs(c Config, flags helpFlags) []string {
 	// 凭据持久化:管理节点重启后保留已签发凭据的落盘文件(签发能力硬前提)。
 	if c.CredentialFile != "" {
 		args = append(args, "--credential-file", c.CredentialFile)
+	}
+	// wss 443 监听:显式 --listeners 整体替换默认集(见 Config.ListenWss443 注释),
+	// 逐值重复传(clap Vec 追加语义)。无条件传参不走 --help 探测:旗子自远古版本存在,
+	// 全量二进制 ≥ v2.6.4 均支持(与 --private-mode 同款约定)。
+	if c.ListenWss443 {
+		for _, l := range []string{
+			"tcp://0.0.0.0:11010",
+			"udp://0.0.0.0:11010",
+			"wss://0.0.0.0:11012",
+			"wss://0.0.0.0:443",
+		} {
+			args = append(args, "--listeners", l)
+		}
 	}
 	return args
 }

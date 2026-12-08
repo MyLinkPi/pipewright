@@ -120,6 +120,8 @@ func (o *options) meshServices() mesh.Service {
 func mountMeshAdmin(ar chi.Router, d meshAdminDeps) {
 	ar.Get("/mesh/settings", makeMeshSettingsGetHandler(d.mesh))
 	ar.Put("/mesh/settings", makeMeshSettingsPutHandler(d.mesh, d.audit))
+	// 443 可绑定性探测(设置界面勾选 wss 443 时的即时预检;与 PUT 守卫同一探测)。
+	ar.Get("/mesh/wss443-check", makeMeshWss443CheckHandler())
 	ar.Get("/mesh/acl", makeMeshACLGetHandler(d.mesh))
 	ar.Put("/mesh/acl", makeMeshACLPutHandler(d.mesh, d.audit))
 	ar.Get("/mesh/peers", makeMeshPeersListHandler(d.mesh))
@@ -328,6 +330,8 @@ type meshSettingsDTO struct {
 	AcceptNetworksCustom []string `json:"acceptNetworksCustom"`
 	// EnableExitNode 允许本节点充当客户端本地代理的出口节点(默认关)。
 	EnableExitNode bool `json:"enableExitNode"`
+	// ListenWss443 额外以 wss 监听 443(受限网络以标准 HTTPS 端口入网;仅 managed 模式)。
+	ListenWss443 bool `json:"listenWss443"`
 	// SecureMode 本节点是否以 --secure-mode 运行(统一开关协议翻转;直改是恢复舱口)。
 	SecureMode bool `json:"secureMode"`
 	HasSecret  bool `json:"hasSecret"`
@@ -341,6 +345,7 @@ func toMeshSettingsDTO(st *mesh.Settings) meshSettingsDTO {
 		ProxyNetworksCustom:  st.ProxyNetworksCustom,
 		AcceptNetworksCustom: st.AcceptNetworksCustom,
 		EnableExitNode:       st.EnableExitNode,
+		ListenWss443:         st.ListenWss443,
 		SecureMode:           st.SecureMode,
 		HasSecret:            st.HasSecret,
 	}
@@ -358,6 +363,21 @@ func makeMeshSettingsGetHandler(svc mesh.Service) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, toMeshSettingsDTO(st))
+	}
+}
+
+// probeTCPPort 是端口探测的可替换入口(生产指向 easytier.ProbeTCP;测试打桩覆盖)。
+var probeTCPPort = easytier.ProbeTCP
+
+// makeMeshWss443CheckHandler 探测本机 443 可绑定性(占用时 best-effort 带占用进程)。
+func makeMeshWss443CheckHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := probeTCPPort(443)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": p.Available,
+			"reason":    p.Reason,
+			"detail":    p.Detail,
+		})
 	}
 }
 
@@ -380,6 +400,7 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.Handl
 			ProxyNetworksCustom  *[]string `json:"proxyNetworksCustom"`
 			AcceptNetworksCustom *[]string `json:"acceptNetworksCustom"`
 			EnableExitNode       *bool     `json:"enableExitNode"`
+			ListenWss443         *bool     `json:"listenWss443"`
 			// SecureMode 直改仅作恢复舱口(节点失联错过齐切后手动对齐);常规启停
 			// 走 /mesh/secure-mode/switch 统一协议。
 			SecureMode *bool `json:"secureMode"`
@@ -387,6 +408,22 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.Handl
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_body", "请求体不是合法 JSON")
 			return
+		}
+		// wss 443 预检守卫:翻转 false→true 时探测端口,不可绑定(被 Web/Nginx 占用、
+		// 非 root 无低位端口权限)直接拒绝 —— 否则 easytier-core 绑定失败进入退避重启
+		// 循环。已开启状态下重存其他字段不重复拦截(探测仅是保存时点快照)。
+		if body.ListenWss443 != nil && *body.ListenWss443 {
+			cur, err := svc.Settings(r.Context())
+			if err != nil {
+				writeServerError(w, err)
+				return
+			}
+			if !cur.ListenWss443 {
+				if p := probeTCPPort(443); !p.Available {
+					writeError(w, http.StatusConflict, "wss_443_unavailable", wss443UnavailableMsg(p))
+					return
+				}
+			}
 		}
 		st, err := svc.SaveSettings(r.Context(), mesh.SaveSettingsInput{
 			Name: body.Name, Enabled: body.Enabled, APIPort: body.APIPort,
@@ -396,6 +433,7 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.Handl
 			ProxyNetworksCustom:  body.ProxyNetworksCustom,
 			AcceptNetworksCustom: body.AcceptNetworksCustom,
 			EnableExitNode:       body.EnableExitNode,
+			ListenWss443:         body.ListenWss443,
 			SecureMode:           body.SecureMode,
 		})
 		if err != nil {
@@ -408,6 +446,21 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.Handl
 			IP:     clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, toMeshSettingsDTO(st))
+	}
+}
+
+// wss443UnavailableMsg 把探测结果转成管理员可读的拒绝原因(占用带进程,无权限带提示)。
+func wss443UnavailableMsg(p easytier.PortProbe) string {
+	switch p.Reason {
+	case "in_use":
+		if p.Detail != "" {
+			return "443 端口已被占用(" + p.Detail + ");请释放端口或改用 Nginx SNI 分流"
+		}
+		return "443 端口已被占用;请释放端口或改用 Nginx SNI 分流"
+	case "permission":
+		return "当前用户无绑定 443 的权限(Linux 低位端口需 root/CAP_NET_BIND_SERVICE)"
+	default:
+		return "443 端口探测失败:" + p.Detail
 	}
 }
 

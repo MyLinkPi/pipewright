@@ -69,6 +69,9 @@ var (
 	ErrBucketCreateFailed = errors.New("objectstore: bucket create failed")
 	// ErrListBucketsFailed 表示列举账户下桶失败(凭据无效 / API 不可达)。错误体绝不含密钥。
 	ErrListBucketsFailed = errors.New("objectstore: list buckets failed")
+	// ErrTimeout 表示交互式操作在整体时间上界内未得到存储应答(Endpoint 不可达 / 网关无响应 /
+	// 网络过慢)。与具体操作的领域错误一同包裹返回;httpapi 据此给出明确的超时提示。
+	ErrTimeout = errors.New("objectstore: request timed out")
 )
 
 // Provider 是一条对象存储接入配置的领域模型。绝不含 AccessKeySecret 明文,只持 CredentialID 引用;

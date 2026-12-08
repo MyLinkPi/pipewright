@@ -118,6 +118,15 @@ export default {
       "接受路由的跨环境网段(手动确认;不填=仅自动路由各环境网关 /32;每行一个 CIDR):",
     enableExitNode:
       "允许作为客户端出口节点(客户端本地代理的非虚拟网流量经本节点 NAT 出网;默认关)",
+    listenWss443: "监听 wss 443(受限网络穿透)",
+    listenWss443Hint:
+      "额外以 wss://0.0.0.0:443 监听,TLS 流量走标准 HTTPS 端口便于穿透防火墙;同时保留 tcp/udp 11010 与 wss 11012。其他节点 peers 可填 wss://域名(不带端口)。443 被 Web/Nginx 占用会导致启动失败,请先释放或改用 SNI 分流。",
+    wss443Checking: "正在探测 443…",
+    wss443CheckOk: "443 可用",
+    wss443CheckBusy: "443 已被占用({detail}),保存将被拒绝",
+    wss443CheckUnknown: "未知进程",
+    wss443CheckDenied: "当前用户无绑定 443 的权限(Linux 需 root)",
+    wss443CheckError: "443 探测失败:{detail}",
     clientTitle: "集群客户端(Windows 11)",
     clientHint:
       "在 Win11 机器上运行 pwclient 客户端,点「导出客户端配置」后复制粘贴到客户端(亦可下载文件导入),即可加入集群网络;客户端可自由限定本机路由哪些网段。导出内容含明文网络密钥,请妥善保管。",

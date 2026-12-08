@@ -120,6 +120,15 @@ export default {
       "Accepted cross-env CIDRs (manual confirm; empty = only auto-routing gateway /32s; one CIDR per line):",
     enableExitNode:
       "Allow acting as an exit node (client local-proxy traffic to non-virtual destinations NATs out via this node; off by default)",
+    listenWss443: "Listen wss 443 (restricted-network passthrough)",
+    listenWss443Hint:
+      "Additionally listen on wss://0.0.0.0:443 — TLS on the standard HTTPS port slips past port-filtering firewalls; tcp/udp 11010 and wss 11012 are kept. Other nodes add wss://domain (no port) to peers. If 443 is taken by your web server/Nginx, easytier-core will fail to start — free the port or split by SNI first.",
+    wss443Checking: "Probing 443…",
+    wss443CheckOk: "443 available",
+    wss443CheckBusy: "443 is occupied ({detail}); saving will be rejected",
+    wss443CheckUnknown: "unknown process",
+    wss443CheckDenied: "Current user cannot bind 443 (root required on Linux)",
+    wss443CheckError: "443 probe failed: {detail}",
     clientTitle: "Cluster client (Windows 11)",
     clientHint:
       "Run the pwclient client on a Win11 machine, click Export client config and paste it into the client (a file download also works) to join the cluster network; the client freely picks which subnets it routes. The export contains the plaintext network secret - handle with care.",
