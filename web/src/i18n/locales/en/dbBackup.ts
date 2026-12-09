@@ -39,7 +39,7 @@ export default {
   deleteTitle: 'Delete backup?',
   deleteBody: 'This removes {name} and its file from disk. This cannot be undone.',
   deleteGo: 'Delete',
-  restoreNote: 'Protocol backups of external PostgreSQL exclude functions/triggers/extensions; external Redis cannot be backed up remotely.',
+  restoreNote: 'External PostgreSQL instances backed up over the network protocol: backups contain only table schemas/indexes/data — no functions, triggers or extensions; external Redis instances do not support remote backup.',
   errLoadConfig: 'Failed to load backup config',
   errSaveConfig: 'Failed to save backup config',
   errRun: 'Backup failed',

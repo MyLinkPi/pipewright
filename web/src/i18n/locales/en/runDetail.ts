@@ -75,7 +75,7 @@ export default {
   targetSelector: "Target selector",
   selectorPlaceholder: "e.g. web,env=prod or server:<id>",
   selectorHint:
-    "Comma-separated label terms, all must match; server:<id> pins one machine; empty = skip deploy. Takes precedence over the target server field",
+    "Comma-separated label terms, all must match; server:<id> pins one specific machine; empty = skip deploy. Takes precedence over the target server field",
   selectorNoMatch: "No servers match this selector",
   selectorMatchCount: "{n} matched",
   noServers:
@@ -93,27 +93,6 @@ export default {
   hcTimeout: "Timeout (s)",
   hcUrlRequired: "Please enter a probe URL.",
   hcCommandRequired: "Please enter a probe command.",
-
-  releaseStrategy: "Release strategy",
-  strategyInstanceRollingLabel: "Instance rolling (default)",
-  strategyInstanceRollingDesc: "per-instance zero-downtime swap",
-  strategyRollingLabel: "Rolling",
-  strategyRollingDesc:
-    "All hosts in parallel, each succeeds or fails on its own",
-  strategyCanaryLabel: "Canary",
-  strategyCanaryDesc:
-    "Release a small batch first, roll out the rest once it passes",
-  strategyBlueGreenLabel: "Blue-green",
-  strategyBlueGreenDesc:
-    "Switch over all at once, roll back everything on failure",
-  strategyInteractiveLabel: "Interactive batches",
-  strategyInteractiveDesc:
-    "Release the first batch, then pause for manual confirmation",
-  canaryCount: "Canary hosts",
-  canaryHint:
-    "Release this many hosts under health gating first, then roll out the rest once they pass",
-  blueGreenHint:
-    "All hosts prepare the release directory first, then switch over atomically together; if any host fails the switch, the whole fleet rolls back to the previous release (dist / jar).",
 
   advancedToggle: "Advanced: zero-downtime release options",
   releaseBase: "Release base directory",

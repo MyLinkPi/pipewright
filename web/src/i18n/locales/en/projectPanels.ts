@@ -35,7 +35,7 @@ export default {
     pushConfigHint: 'In the repository (Gitee / GitHub / Gitea) WebHooks settings, paste the address and secret above and check the events you need (Gitee: Push / Tag Push / Release / Pull Request; GitHub/Gitea: Push / Create / Release / Pull Request). GitHub/Gitea/Gogs require the secret to be filled in, otherwise deliveries are rejected.',
     envLocal: 'This environment',
     envSelectAria: 'Select receive environment address',
-    forwardHint: 'Cluster enabled: the code platform only needs to reach any listed environment address — deliveries are automatically forwarded to the environment that owns this pipeline (that environment must grant the entry node trigger permission under “Cluster → ACL”).',
+    forwardHint: 'Cluster enabled: the code platform only needs to reach any listed environment address — deliveries are automatically forwarded to the environment that owns this pipeline (that environment must grant the entry node trigger permission under “Settings → Cluster → Access Grants”).',
 
     eventsTitle: 'Trigger Events',
     eventsSub: 'Choose which events create a pipeline run',
@@ -51,7 +51,7 @@ export default {
     manualAria: 'Manual trigger (always on)',
     manualName: 'Manual trigger',
     manualDesc: 'Always available · click "Manual trigger" in the run list to specify a branch/commit',
-    alwaysOn: 'always on',
+    alwaysOn: 'Always on',
     branchTitle: 'Branch filter',
     branchSub: 'Empty = all branches trigger',
     branchAria: 'Branch filter glob allowlist, one per line',
@@ -149,7 +149,7 @@ export default {
     errSaveFailed: 'Save failed ({status})',
     errSaveRetry: 'Save failed, please retry',
     maxLabel: 'Max simultaneous runs',
-    maxHint: '0 = no project-level limit; 1..{max} is a hard cap',
+    maxHint: '0 = unlimited (only the global concurrency cap applies); 1~{max} is a hard cap',
     stepperAria: 'Concurrency limit adjustment',
     decrease: 'Decrease',
     increase: 'Increase',
@@ -164,7 +164,7 @@ export default {
 
   parameters: {
     title: 'Run Parameters',
-    sub: 'Parameters filled by type on manual trigger; with no definitions, triggering uses free key-value pairs',
+    sub: 'Filled in by type on manual trigger; when no parameters are defined, the trigger dialog offers free key-value input',
     loading: 'Loading…',
     errLoad: 'Failed to load parameter definitions',
     savedOk: 'Parameter definitions saved',
@@ -199,7 +199,7 @@ export default {
 
   runner: {
     title: 'Build Runner',
-    sub: 'Offload builds to a labeled remote machine pool (label, then priority, then affinity, then load; tokens stay on the control node)',
+    sub: 'Offload builds to a labeled remote machine pool (label → priority → affinity → load); Git credentials stay only on the control node and are never sent to build machines',
     loading: 'Loading…',
     errLoad: 'Failed to load runner settings',
     setRemote: 'Set to remote build',
@@ -209,11 +209,11 @@ export default {
     whereLabel: 'Where the build runs',
     optionLocal: 'Local build (control machine)',
     optionRemote: 'Remote: {name} ({host})',
-    hint: 'Remote build requires a container runtime (docker/nerdctl/podman) on that machine. Only script-type jobs run remotely; test reports / quality gates are not yet collected in remote mode (incremental follow-up).',
+    hint: 'Remote build requires a container runtime (docker/nerdctl/podman) on that machine. Only script-type jobs run remotely; test reports / quality gate results are not yet collected in remote mode (support in a later version).',
     saving: 'Saving…',
     save: 'Save runner settings',
       optionLabel: 'By label (build machine pool)',
-    optionServer: 'Pin to one server',
+    optionServer: 'Pin to one specific server',
     selectorLabel: 'Label selector',
     selectorPlaceholder: 'e.g. linux,arch=arm64',
     selectorHint: 'Comma-separated label terms, all must match (AND). Scheduling picks by priority, then pipeline affinity, then load; queues when all busy. Servers without labels are never selected. A peer:<env> term dispatches the build to a cluster peer’s shared build machines (e.g. peer:prod,linux); queuing happens on the peer.',

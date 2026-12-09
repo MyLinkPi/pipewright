@@ -1,7 +1,7 @@
 export default {
   title: 'Machine Monitoring',
   subtitle:
-    'Server monitoring via ssar (self-maintained fork): deployed collectors sample locally, the platform stores periodic samples for overviews, and each machine keeps 7 days of fine-grained history for drill-down',
+    'Server monitoring via ssar (self-maintained fork): after the collector is deployed to a target machine it samples locally and continuously, the platform stores periodic samples and aggregates them into overviews; each machine keeps 7 days of fine-grained history for on-demand drill-down',
   errLoadTitle: 'Failed to load',
 
   binHeading: 'ssar packages',
@@ -36,7 +36,7 @@ export default {
   hoursLabel: '{n} h',
   daysLabel: '{n} d',
 
-  chartCpu: 'CPU (jiffies/s, all-CPU aggregate)',
+  chartCpu: 'CPU time by state (clock ticks/s, all cores aggregated)',
   chartMem: 'Memory used % (page cache included)',
   chartLoad: 'Load & run queue',
   chartTcp: 'TCP connections & retransmits',

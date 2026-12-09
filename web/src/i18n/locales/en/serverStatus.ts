@@ -41,7 +41,7 @@ export default {
   powerStart: 'Power on',
   powerStop: 'Power off',
   powerBusy: 'Working…',
-  powerUnknown: 'Power unknown',
+  powerUnknown: 'Power state unknown',
   powerStartToast: 'Start command issued; status refreshes shortly',
   powerStopToast: 'Stop command issued (economy mode)',
   powerFailedToast: 'ECS power operation failed',

@@ -6,9 +6,9 @@ export default {
   errTitle: '加载失败',
   errLoad: '无法加载服务注册数据',
   errOp: '操作失败,请重试',
-  apply: '全量收敛',
-  applied: '网关配置已收敛',
-  applyFail: '收敛网关配置失败',
+  apply: '同步全部配置',
+  applied: '网关配置已同步',
+  applyFail: '同步网关配置失败',
 
   btn: {
     save: '保存',
@@ -33,7 +33,7 @@ export default {
     volume: '卷名',
     staticRoot: '静态发布根目录',
     staticRootHint: '各网关主机上的同一路径约定;静态服务的 dist 发布到 <根>/<服务ID> 下,只读挂进网关容器。',
-    lastApply: '最近收敛',
+    lastApply: '上次同步',
     deploy: '部署网关',
     viewConf: '查看配置',
     confTitle: '当前网关 Nginx 配置',
@@ -45,7 +45,7 @@ export default {
     confCopied: '已复制',
     confCopyFailed: '复制失败',
   },
-  gatewayDeployed: '网关已部署并收敛',
+  gatewayDeployed: '网关已部署,配置已同步',
   gatewayDeployFail: '网关部署失败',
   gatewayUpgrade: '升级镜像',
   gatewayUpgradeDone: '{n} 台网关容器已用新镜像重建({image});配置与证书保留在卷中',
@@ -142,7 +142,7 @@ export default {
 
   instances: {
     toggle: '实例',
-    hint: '实例 = 集群 upstream 成员(服务器 + 宿主端口):网关对全部网关主机渲染同一份配置、反代集群所有实例(本机没有部署同样代理)。容器实例由部署自动注册并走「扩容→切换→缩容」零停机轮转;非容器实例部署注册或手动添加,升级走「摘除→升级→健康→挂回」。',
+    hint: '实例 = 网关 upstream 成员(服务器 + 宿主端口):所有网关主机渲染同一份配置、共同反代集群全部实例,无需在各机单独部署代理。容器实例由部署自动注册并走「扩容起新→预热→切换→排空→缩容」零停机轮转;非容器实例由部署自动注册或手动添加,升级走「摘除→升级→健康通过→挂回」。',
     count: '{n} 实例',
     staticUpstream: '静态上游',
     detached: '已摘除',

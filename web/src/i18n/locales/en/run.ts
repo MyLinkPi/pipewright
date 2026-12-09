@@ -1,14 +1,14 @@
 export default {
   // ─── ArtifactList ───────────────────────────────────────────────
   artifacts: 'Build artifacts',
-  artifactsEmpty: 'This run produced no addressable build artifacts.',
+  artifactsEmpty: 'This run produced no downloadable/deployable build artifacts.',
   artifactTypeImage: 'Image',
   artifactTypeAria: 'Artifact type: {label}',
   sourceNodeTitle: 'Producing node: {label}',
   stubTag: 'Stub',
-  stubTitle: 'Stub artifact (no real build; replaced with a real artifact after 3-3)',
-  copyReferenceTitle: 'Copy addressable reference: {ref}',
-  copyReferenceAria: 'Copy artifact addressable reference {ref}',
+  stubTitle: 'Stub artifact (synthesized by the stub executor for this run, not a real build; usually because no container runtime was detected)',
+  copyReferenceTitle: 'Copy artifact reference: {ref}',
+  copyReferenceAria: 'Copy artifact reference {ref}',
   copied: 'Copied',
   sizeUnknown: 'Unknown',
   sizeAria: 'Size {size}',

@@ -165,13 +165,20 @@ function confirmKey(action: VMAction): string {
   return `pveAdmin.action_${action}`
 }
 
+// 硬断电类动作(强制停止/重启/硬重置)确认框用强警告文案;温和类(安全关机/挂起)用普通文案。
+const HARD_ACTIONS: VMAction[] = ['stop', 'reboot', 'reset']
+
 async function runAction(vm: PVEVM, action: VMAction): Promise<void> {
   const cl = current.value
   if (!cl || actingVM.value) return
   if (action !== 'start' && action !== 'resume') {
     const ok = await confirm.open({
       title: t('pveAdmin.actionConfirmTitle', { action: t(confirmKey(action)), name: vm.name }),
-      body: t('pveAdmin.actionConfirmBody'),
+      body: t(
+        HARD_ACTIONS.includes(action)
+          ? 'pveAdmin.actionConfirmHardBody'
+          : 'pveAdmin.actionConfirmBody',
+      ),
       confirmLabel: t(confirmKey(action)),
       variant: 'danger',
     })

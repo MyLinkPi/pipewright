@@ -119,7 +119,7 @@ export default {
   // ─── RiskAnnotationModal ───────────────────────────────────────
   rapAria: 'AI script risk annotation',
   rapTitle: 'AI script risk annotation',
-  rapSubtitle: 'Moat · a check-up before you commit',
+  rapSubtitle: 'Check script risks before committing',
   rapHigh: 'High',
   rapMedium: 'Medium',
   rapLow: 'Notice',
@@ -175,7 +175,7 @@ export default {
   yiCloseAria: 'Close',
   yiYamlLabel: 'YAML document',
   yiLoadStarter: 'Insert sample template',
-  yiOkBanner: 'Validation passed: parsed {count} stages and applied them to the canvas preview (not yet saved).',
+  yiOkBanner: 'Validation passed: parsed {count} stages and loaded them into the canvas preview (not yet saved).',
   yiPreview: 'Preview & validate',
   yiImportToCanvas: 'Import to canvas',
   yiImportAndSave: 'Import and save',

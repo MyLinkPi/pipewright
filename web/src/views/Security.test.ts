@@ -308,7 +308,7 @@ describe('Security 扫描器面板', () => {
     expect(w.text()).toContain('扫描器与安全服务')
     expect(w.text()).not.toContain('Trivy Server)')
     expect(w.text()).toContain('规则库')
-    expect(w.text()).toContain('由控制台自管理')
+    expect(w.text()).toContain('由平台控制台统一管理')
 
     await w.findAll('button').find((b) => b.text().includes('更新'))!.trigger('click')
     await flushPromises()

@@ -2083,6 +2083,7 @@ onUnmounted(() => {
               placeholder="https://…"
           /></label>
         </div>
+        <p class="hint">{{ t("cluster.settings.publicUrlHint") }}</p>
         <div class="row-end">
           <AppButton variant="default" @click="addManualPeer">{{
             t("cluster.settings.addPeer")

@@ -1,6 +1,6 @@
 export default {
   title: 'Redis',
-  subtitle: 'Browse key spaces of managed Redis instances (cursor-paginated SCAN), inspect keys, delete keys or change TTL (write mode required)',
+  subtitle: 'Browse key spaces of managed Redis instances (paginated loading for large datasets), inspect keys, delete keys or change expiry (write mode required)',
   pickInstance: 'Select instance',
   noInstances: 'No Redis instances',
   noInstancesDesc: 'Register one under Settings → Redis first, then come back to manage; Redis can also be deployed from the App Store and auto-registered.',
@@ -43,7 +43,7 @@ export default {
   emptyKeys: 'No matching keys',
   pickKey: 'Click a key on the left to inspect it',
   ttl: 'TTL',
-  ttlPersistent: 'persistent',
+  ttlPersistent: 'never expires',
   ttlMinutes: '{n} min',
   ttlHours: '{h}h {m}m',
   ttlDays: '{d}d {h}h',

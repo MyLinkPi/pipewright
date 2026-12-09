@@ -1,7 +1,7 @@
 export default {
   registryUsername: 'Registry username',
   registryPassword: 'Password or token',
-  registryUsernameOptional: 'Optional; blank preserves legacy tokens',
+  registryUsernameOptional: 'Optional. Leave blank when the credential has no username of its own (e.g. token-only logins); when filled, it is combined with the password for docker login',
   invalidRegistryUsername: 'Username cannot contain colons or control characters',
   title: 'Credential Vault',
   desc: 'All secrets are encrypted with NaCl secretbox and stored on this instance, masked at rest. Revealing plaintext is an explicit, audited action here. Pipelines reference them by scope, and they never reach logs or diagnostic context.',
@@ -86,7 +86,7 @@ export default {
   secretPlaceholderToken: 'Paste the token…',
   secretPlaceholderGitHttp: 'Enter the Git HTTPS password or token…',
   hintSshPassword: 'The SSH login username is set when you register the server; only the password is stored here. It cannot be read back after saving — only the mask is shown.',
-  hintSudoPassword: "Used only for privileged flows (e.g. platform HTTPS writing /etc/nginx) when the login user is neither root nor passwordless-sudo capable; fed via stdin, never echoed back.",
+  hintSudoPassword: "Used only for privileged flows (e.g. platform HTTPS writing /etc/nginx) when the login user is neither root nor passwordless-sudo capable; passed in via stdin, never echoed back.",
   hintSecret: 'The secret cannot be read back after it is saved; the UI only shows the masked value.',
   hintGitHttp: 'Used for Git HTTPS login: enter an account password or a Personal Access Token. Only the mask is shown after saving.',
 

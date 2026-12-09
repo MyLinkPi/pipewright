@@ -179,6 +179,13 @@ function fmtBytes(n: number | null | undefined): string {
   return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`
 }
 
+// 置备方式:Ceph Dashboard API 透传 thin/full 原始值,展示层翻译;其余值原样显示。
+function provisioningLabel(v: string): string {
+  if (v === 'thin') return t('ceph.rbd.provThin')
+  if (v === 'full') return t('ceph.rbd.provFull')
+  return v || '—'
+}
+
 function healthClass(h: string): string {
   if (h === 'HEALTH_OK') return 'ok'
   if (h === 'HEALTH_WARN') return 'warn'
@@ -810,7 +817,7 @@ onUnmounted(() => {
           <div class="row img-cols">
             <span class="strong mono">{{ img.name }}</span>
             <span>{{ fmtBytes(img.sizeBytes) }}</span>
-            <span>{{ img.provisioning || '—' }}</span>
+            <span>{{ provisioningLabel(img.provisioning) }}</span>
             <span class="row-actions">
               <button class="link-btn" @click="toggleSnaps(img)">
                 {{ snapFor === img.name ? t('ceph.snap.collapse') : t('ceph.snap.expand') }}

@@ -112,7 +112,7 @@ export default {
   runnerModeLabel: '构建在哪执行',
   runnerModeInherit: '跟随项目默认',
   runnerModePool: '按标签选择构建机池',
-  runnerModePinned: '指定一台服务器(钉死)',
+  runnerModePinned: '固定指定一台服务器',
   runnerLabel: '标签条件',
   runnerServerLabel: '目标服务器',
   runnerServerPick: '选择服务器…',

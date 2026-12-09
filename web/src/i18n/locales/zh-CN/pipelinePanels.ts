@@ -119,7 +119,7 @@ export default {
   // ─── RiskAnnotationModal ───────────────────────────────────────
   rapAria: 'AI 脚本风险标注',
   rapTitle: 'AI 脚本风险标注',
-  rapSubtitle: '护城河 · 提交前先体检',
+  rapSubtitle: '提交前先体检脚本风险',
   rapHigh: '高危',
   rapMedium: '中危',
   rapLow: '提示',
@@ -175,7 +175,7 @@ export default {
   yiCloseAria: '关闭',
   yiYamlLabel: 'YAML 文档',
   yiLoadStarter: '填入示例模板',
-  yiOkBanner: '校验通过:解析出 {count} 个阶段,已回灌到画布预览(尚未保存)。',
+  yiOkBanner: '校验通过:解析出 {count} 个阶段,已载入画布预览(尚未保存)。',
   yiPreview: '预览校验',
   yiImportToCanvas: '导入到画布',
   yiImportAndSave: '导入并保存',

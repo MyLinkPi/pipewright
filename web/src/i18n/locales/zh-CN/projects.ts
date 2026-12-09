@@ -1,7 +1,7 @@
 export default {
   // ─── page header ───────────────────────────────────────────────
   title: '项目',
-  subtitle: '纳管的 Gitee 仓库,每个项目对应一套流水线配置与部署目标',
+  subtitle: '纳管的 Git 仓库(Gitee / GitHub / Gitea 等),每个项目对应一套流水线配置与部署目标',
   newProject: '新建项目',
   retry: '重试',
 
@@ -15,7 +15,7 @@ export default {
   // ─── list states ───────────────────────────────────────────────
   loading: '加载中',
   emptyTitle: '还没有项目',
-  emptyHint: '接入第一个 Gitee 仓库,后续可配置流水线。',
+  emptyHint: '接入第一个 Git 仓库,后续可配置流水线。',
   noMatchTitle: '没有匹配的项目',
   noMatchHint: '调整搜索词或状态筛选条件后重试。',
   clearFilter: '清除筛选',
@@ -65,7 +65,7 @@ export default {
   runNow: '立即运行',
 
   // ─── create modal ──────────────────────────────────────────────
-  createSub: '接入 Gitee 仓库并绑定仓库凭据',
+  createSub: '接入 Git 仓库并绑定仓库凭据',
   fieldName: '项目名称',
   fieldNamePlaceholder: '例:acme-web',
   fieldRepo: '仓库地址',

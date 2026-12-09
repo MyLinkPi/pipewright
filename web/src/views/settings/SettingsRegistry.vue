@@ -334,18 +334,21 @@ onMounted(() => {
           <h3 class="reg-h3">{{ t('settingsRegistry.cfgTitle') }}</h3>
           <p class="reg-hint">{{ t('settingsRegistry.cfgHint') }}</p>
         </div>
-        <button
-          type="button"
-          class="reg-switch"
-          :class="{ 'reg-switch--on': cfg?.enabled }"
-          role="switch"
-          :aria-checked="!!cfg?.enabled"
-          :aria-label="t('settingsRegistry.cfgTitle')"
-          :disabled="loading"
-          @click="toggleEnabled"
-        >
-          <span class="reg-switch-knob" aria-hidden="true" />
-        </button>
+        <div class="reg-switch-wrap">
+          <span class="reg-switch-text">{{ t('settingsRegistry.cfgSwitchLabel') }}</span>
+          <button
+            type="button"
+            class="reg-switch"
+            :class="{ 'reg-switch--on': cfg?.enabled }"
+            role="switch"
+            :aria-checked="!!cfg?.enabled"
+            :aria-label="t('settingsRegistry.cfgSwitchLabel')"
+            :disabled="loading"
+            @click="toggleEnabled"
+          >
+            <span class="reg-switch-knob" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <div v-if="cfg" class="reg-grid" :class="{ 'reg-grid--off': !cfg.enabled }">
@@ -597,6 +600,8 @@ onMounted(() => {
 .reg-h3 { font-size: 1rem; font-weight: 600; color: var(--color-text); margin: 0 0 4px; }
 .reg-hint { font-size: 0.8rem; color: var(--color-faint); margin: 0; }
 .reg-head-btns { display: flex; gap: 10px; flex: none; }
+.reg-switch-wrap { display: flex; align-items: center; gap: 8px; flex: none; }
+.reg-switch-text { font-size: 12px; color: var(--color-text-muted); white-space: nowrap; }
 
 .reg-switch {
   position: relative; flex: none; width: 40px; height: 22px; border-radius: 999px; border: none;

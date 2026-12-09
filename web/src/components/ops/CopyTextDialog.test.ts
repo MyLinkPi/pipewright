@@ -26,7 +26,7 @@ describe('manual copy dialog', () => {
     expect(document.activeElement).toBe(textarea)
     expect(textarea.selectionEnd).toBe(textarea.value.length)
     expect(dialog.querySelector('untrusted')).toBeNull()
-    expect(dialog.textContent).toContain('尚未确认')
+    expect(dialog.textContent).toContain('自动复制未成功')
     expect(wrapper!.emitted('copied')).toBeUndefined()
   })
 

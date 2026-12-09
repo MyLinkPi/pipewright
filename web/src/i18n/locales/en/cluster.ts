@@ -14,7 +14,7 @@ export default {
     stopped: "Stopped",
     peers: "Peers online",
     disabledHint:
-      "Cluster is disabled. Enable it in Settings → Cluster with the same network name/secret to join the mesh.",
+      "Mesh networking is off. Turn on \"Mesh networking (EasyTier)\" in Settings → Cluster and set the same network name/secret to join the mesh.",
   },
   peers: {
     name: "Node",
@@ -59,8 +59,8 @@ export default {
     nodeName: "Node name",
     nodeId: "Node ID (read-only)",
     publicKey: "Public key (read-only)",
-    enabled: "Enable cluster",
-    enabledHint: "Join the cluster communication when enabled",
+    enabled: "Mesh networking (EasyTier)",
+    enabledHint: "On: starts EasyTier and joins the virtual network; Off: stops networking and leaves the cluster",
     easytier: "EasyTier networking",
     mode: "Mode",
     modeManaged: "Managed (auto-start easytier-core)",
@@ -72,10 +72,10 @@ export default {
     virtualIp: "Static virtual IP",
     dhcp: "leave blank for auto-assign (default 10.126.126.0/24)",
     peers:
-      "Initial peers (one URL per line); leave empty for the first node, later nodes need at least one online peer (e.g. tcp://IP:11010)",
+      "Initial peer nodes (one URL per line); leave empty for the first node, later nodes need at least one online peer (e.g. tcp://IP:11010)",
     save: "Save",
     saved: "Saved ✓",
-    acl: "Permissions (deny by default)",
+    acl: "Access grants (all denied by default)",
     aclHint:
       "Click a badge to toggle: highlighted = granted. Permissions live on this node and apply to inbound peer requests.",
     visibleTo: "Visible (servers/projects/runs)",
@@ -87,7 +87,9 @@ export default {
     noPeers: "No known peers yet",
     saveAcl: "Save permissions",
     peersTitle: "Peer registry",
-    publicUrl: "Public URL",
+    publicUrl: "Peer console URL",
+    publicUrlHint:
+      "URL of the peer Pipewright console (e.g. https://10.126.126.2); the \"Open\" button on the cluster page links to this address.",
     mNodeId: "Node ID",
     mName: "Name",
     mPort: "Port",
@@ -106,10 +108,10 @@ export default {
     secretGenerate: "Generate",
     secretCopy: "Copy",
     secretHint:
-      "Every node in the cluster must use the same secret (paired with the network name); paste the same secret on each joining node. Revealing is audited.",
+      "Every node in the cluster must use the same secret (paired with the network name); paste the same secret on each joining node. Viewing the secret with \"Show\" is recorded in the audit log.",
     actionFailed: "Action failed",
     identitySaveHint:
-      "Node name and the enable toggle are saved by this form (shared with the networking settings below via one Save)",
+      "Node name and the mesh networking toggle are saved with this form (shares the Save button with the networking settings below)",
     secretCopied: "Copied",
     secretCopyFailed: "Copy failed — click Show and copy manually",
     statusTitle: "Runtime status",
@@ -132,9 +134,9 @@ export default {
     relayOnly: "Relay-only (connect configured peers only)",
     relayOnlyHint:
       "No P2P hole-punching to other nodes — all inter-node traffic relays via the connected peers. For restricted networks where P2P attempts to other nodes' ports trip the firewall and get you cut off. Costs p2p latency.",
-    clientTitle: "Cluster client (Windows 11)",
+    clientTitle: "Cluster client (pwclient)",
     clientHint:
-      "Run the pwclient client on a Win11 machine, click Export client config and paste it into the client (a file download also works) to join the cluster network; the client freely picks which subnets it routes. The export contains the plaintext network secret - handle with care.",
+      "Run the pwclient client on the target machine (Windows / Linux / macOS), click Export client config and paste it into the client (a file download also works) to join the cluster network; the client freely picks which subnets it routes. The export contains the plaintext network secret - handle with care.",
     exportClientConfig: "Export client config",
     clientExported:
       "Exported pipewright-client.yaml (contains the plaintext secret - handle with care)",
@@ -149,7 +151,7 @@ export default {
     // Cluster DNS mapping (auto-point a domain's A record at this node's virtual IP)
     dnsTitle: "DNS Mapping (domain → this node's virtual IP)",
     dnsDesc:
-      "Automatically points the chosen domain's A record at this node's virtual IP (DHCP-assigned included): IP changes are followed automatically with periodic re-sync as a safety net; deleting a mapping only removes the local entry — the cloud DNS record is kept.",
+      "Automatically points the chosen domain's A record at this node's virtual IP (DHCP-assigned included): IP changes are followed automatically and re-synced periodically; deleting a mapping only removes the local entry — the cloud DNS record is kept.",
     dnsFqdn: "Domain",
     dnsProvider: "DNS provider",
     dnsStatus: "Status",
@@ -168,7 +170,7 @@ export default {
     dnsZoneHint:
       "The domain must fall under one of the provider's zones (zones: {zones}).",
     dnsWaitingIp:
-      "This node's virtual IP is not available yet (cluster disabled or EasyTier not ready); try again later.",
+      "This node's virtual IP is not available yet (networking off or EasyTier not ready); try again later.",
     dnsNoEnabled: "No enabled mappings to sync.",
     dnsSyncDone: "Synced {ok}/{total} records.",
     dnsSyncFailed: "{fail}/{total} failed to sync: {error}",
@@ -181,29 +183,29 @@ export default {
     // Firewall access guard (two-step: apply temporarily, confirm from local/mesh access)
     fwTitle: "Firewall access guard (two-step)",
     fwHint:
-      'Restrict the ports below to localhost and the mesh network (iptables; Docker-published ports are guarded via the DOCKER-USER chain). "Apply" is temporary - a reboot or an unconfirmed timeout reverts it; solidifying requires reaching the platform from localhost or the mesh network.',
+      'Restrict the ports below to localhost and the cluster virtual network only (iptables; Docker-published ports are guarded via the DOCKER-USER chain). "Apply" is temporary - a reboot or an unconfirmed timeout reverts it; making the rules permanent requires reaching the platform from localhost or the cluster virtual network.',
     fwPorts: "Guarded ports (comma-separated, max 15)",
     fwExtraCidrs: "Extra allow CIDRs (one per line)",
     fwExtraPlaceholder: "192.168.30.0/24",
     fwCidrsHint:
-      "Allow-set = localhost + mesh network (auto: this node's virtual IP /24) + the CIDRs above. If you usually access from outside the mesh, add your network first to avoid locking yourself out.",
+      "Allow-set = localhost + the cluster virtual network (auto: this node's virtual IP /24) + the CIDRs above. If you usually access from outside the cluster virtual network, add your network first to avoid locking yourself out.",
     fwSaveDraft: "Save draft",
     fwApply: "Apply (temporary)",
-    fwConfirm: "Confirm & solidify",
+    fwConfirm: "Confirm (make permanent)",
     fwRollback: "Roll back",
     fwDisable: "Disable & clean up",
     fwStatusOff: "Off",
-    fwStatusPending: "⏳ Temporary (not solidified)",
-    fwStatusActive: "✅ Solidified (persists across reboots)",
+    fwStatusPending: "⏳ Temporary (awaiting confirmation)",
+    fwStatusActive: "✅ Permanent (persists across reboots)",
     fwLblPorts: "Ports:",
     fwLblCidrs: "Allow:",
     fwExcluded: "{ports} is used by the cluster wss listener and is NOT firewalled (auto-excluded from protection)",
     fwRemainHint:
       "Reverts automatically if not confirmed within {min} min (a reboot reverts too)",
     fwConfirmAllowedHint:
-      "Current source {ip} is inside the allow-set - you can confirm now.",
+      "Current source {ip} is inside the allow-set — you can confirm to make the rules permanent.",
     fwConfirmBlockedHint:
-      "Current source {ip} is outside the allow-set: open the platform from localhost or the mesh network, then confirm (the real source IP is used behind reverse proxies).",
+      "Current source {ip} is outside the allow-set: open the platform from localhost or the cluster virtual network, then confirm (the real source IP is used behind reverse proxies).",
     fwApplyConfirmTitle: "Apply the firewall guard?",
     fwApplyConfirmBody:
       "The ports above will be temporarily restricted to localhost and the allow-set. If you are accessing from outside it: established sessions keep working but new connections are rejected; SSH is not affected and can be used to roll back. A reboot or 10 minutes without confirmation reverts everything.",
@@ -216,7 +218,7 @@ export default {
     switchAllowed: "Allowed to deliver Secure Mode cluster-wide switch instructions",
     swTitle: "Secure Mode (cluster-wide switch)",
     swHint:
-      "Enables enhanced inter-node authentication; phones and other temporary devices join with temp credentials (the network secret is never handed out). Secret-holding members must also run in the same mode - pwclient must enable Secure Mode too; after a switch, re-export and re-import the client config (a mixed mode shows connected but no traffic passes). The switch is a two-phase simultaneous flip: deliver, every node acks, then all apply at the agreed moment - avoiding split-brain. The initiating node must hold the switch permission on every peer's ACL.",
+      "Enables enhanced inter-node authentication; phones and other temporary devices join with temp credentials (the network secret is never handed out). Secret-holding members must also run in the same mode - pwclient must enable Secure Mode too; after a switch, re-export and re-import the client config (a mixed mode shows connected but no traffic passes). The switch is a two-phase process: instructions are delivered → each node confirms → all apply simultaneously at the agreed moment, avoiding a split where some nodes run the new mode and others the old one and cannot reach each other. The initiating node must first hold the \"Cluster-wide switch\" grant in each peer's access grants.",
     swOn: "On",
     swOff: "Off",
     swPendingAction: "In progress: {action}",

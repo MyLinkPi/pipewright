@@ -39,7 +39,7 @@ export default {
   fieldTlsMode: 'TLS 校验',
   fieldFingerprint: '证书 SHA256 指纹',
   tlsInsecure: '跳过校验(内网自签)',
-  tlsFingerprint: '指纹固定',
+  tlsFingerprint: '校验证书指纹(SHA256)',
   tlsVerify: '系统 CA 校验',
   secretPlaceholder: 'PVE 生成的 Token UUID',
   secretKeep: '留空 = 保留已存 Token',

@@ -39,7 +39,7 @@ export default {
     pushConfigHint: '在代码仓库(Gitee / GitHub / Gitea)的 WebHooks 设置中粘贴以上地址与密钥,并按需勾选事件(Gitee:Push / Tag Push / Release / Pull Request;GitHub/Gitea:Push / Create / Release / Pull Request)。GitHub/Gitea/Gogs 端必须填写密钥(Secret),否则推送会被拒收。',
     envLocal: '本环境',
     envSelectAria: '选择接收环境地址',
-    forwardHint: '集群已启用:代码平台只需够到任一已列出的环境地址,投递会自动转发到本流水线所属环境处理(需所属环境在「集群 → 授权」中允许入口节点触发)。',
+    forwardHint: '集群已启用:代码平台只需够到任一已列出的环境地址,投递会自动转发到本流水线所属环境处理(需所属环境在「设置 → 集群 → 访问授权」中允许入口节点触发)。',
 
     // Events section
     eventsTitle: '触发事件',
@@ -56,7 +56,7 @@ export default {
     manualAria: '手动触发(始终开启)',
     manualName: '手动触发',
     manualDesc: '始终可用 · 在运行列表点「手动触发」指定分支/commit',
-    alwaysOn: 'always on',
+    alwaysOn: '始终开启',
     branchTitle: '分支过滤',
     branchSub: '留空 = 所有分支触发',
     branchAria: '分支过滤 glob 白名单,每行一条',
@@ -164,7 +164,7 @@ export default {
     errSaveFailed: '保存失败({status})',
     errSaveRetry: '保存失败,请重试',
     maxLabel: '最大同时运行数',
-    maxHint: '0 = 不限项目级;1..{max} 为硬上限',
+    maxHint: '0 = 不限制(仅受全局并发上限约束);1~{max} 为硬上限',
     stepperAria: '并发上限调节',
     decrease: '减少',
     increase: '增加',
@@ -181,7 +181,7 @@ export default {
   // ─── ParametersPanel ────────────────────────────────────────────────────────
   parameters: {
     title: '运行参数',
-    sub: '手动触发时按类型填写的参数;无定义则触发用自由键值对',
+    sub: '手动触发时按类型填写;未定义参数时,触发弹窗提供自由键值对输入',
     loading: '加载中…',
     errLoad: '加载参数定义失败',
     savedOk: '参数定义已保存',
@@ -218,7 +218,7 @@ export default {
   // ─── RunnerPanel ────────────────────────────────────────────────────────────
   runner: {
     title: '构建 runner',
-    sub: '构建下沉到打了标签的远程构建机池(标签 → 优先级 → 亲和 → 负载;token 只在中控机)',
+    sub: '构建下沉到打了标签的远程构建机池(标签 → 优先级 → 亲和 → 负载);Git 凭据仅保存在控制机,不会下发到构建机',
     loading: '加载中…',
     errLoad: '加载 runner 配置失败',
     setRemote: '已设为远程构建',
@@ -228,11 +228,11 @@ export default {
     whereLabel: '构建在哪执行',
     optionLocal: '本地构建(中控机)',
     optionRemote: '远程:{name}({host})',
-    hint: '远程构建需该机装有容器运行时(docker/nerdctl/podman)。仅 script 类型 job 在远程执行;测试报告/质量门禁在远程模式暂不回采(后续增量)。',
+    hint: '远程构建需该机装有容器运行时(docker/nerdctl/podman)。仅 script 类型 job 在远程执行;测试报告/质量门禁结果在远程模式下暂不回传(后续版本支持)。',
     saving: '保存中…',
     save: '保存 runner 配置',
       optionLabel: '按标签选择构建机池',
-    optionServer: '指定一台服务器(钉死)',
+    optionServer: '固定指定一台服务器',
     selectorLabel: '标签选择器',
     selectorPlaceholder: '如 linux,arch=arm64',
     selectorHint: '逗号分隔标签项,全部命中才匹配(AND);调度按「优先级 → 本流水线亲和 → 负载」选机,全忙自动排队。未打标签的服务器不会入选。 可加 peer:<环境名> 项把构建派到集群中已共享构建机的环境(如 peer:prod,linux),排队在对端环境。',

@@ -1,9 +1,9 @@
 /**
- * keyParity.test.ts — 回归:所有 8 个 locale 的 key 集合必须完全一致。
+ * keyParity.test.ts — 回归:所有 locale 的 key 集合必须完全一致。
  *
  * zh-CN 是产品默认语言、词条的唯一真源(source of truth)。任何一种语言漏译 / 多译一个
  * key,都会让用户在该语言下看到回退文案(或界面里出现裸 key)。本测试以 zh-CN 的完整
- * key 路径集合为基准,逐一比对其余 7 种语言:缺失或多出都判红。
+ * key 路径集合为基准,逐一比对其余语言:缺失或多出都判红。
  *
  * 这里只比对「key 结构」(点路径集合),不校验译文内容 —— 译文质量交由人工 / 评审。
  * 基础文件(`locales/<lang>.ts`)与按页面拆分的命名空间(`locales/<lang>/<page>.ts`)
@@ -12,7 +12,7 @@
 import { describe, it, expect } from 'vitest'
 import type { LocaleCode } from './index'
 
-const SUPPORTED: LocaleCode[] = ['zh-CN', 'zh-HK', 'en', 'ja', 'ko', 'es', 'fr', 'de']
+const SUPPORTED: LocaleCode[] = ['zh-CN', 'en']
 
 // 基础文件:locales/<lang>.ts(顶层消息,如 nav / login / dashboard…)。
 const baseModules = import.meta.glob<{ default: Record<string, unknown> }>('./locales/*.ts', {

@@ -13,7 +13,7 @@ export default {
   tablesLoading: 'Loading tables…',
   startCopy: 'Start copy',
   creating: 'Submitting…',
-  note: 'Copy creates a new database only; if the target exists, use "Re-sync" instead. PostgreSQL is subset-fidelity (no functions/triggers/extensions); partial scope copies base tables only.',
+  note: 'Copy creates a new database only; if the target exists, use "Re-sync" instead. PostgreSQL copies table schemas and data only (no functions/triggers/extensions/custom types/materialized views); partial scope copies base tables only (no views).',
   colSource: 'Source',
   colTarget: 'Target',
   colScope: 'Scope',

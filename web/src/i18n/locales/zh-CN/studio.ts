@@ -99,7 +99,7 @@ export default {
   defaultCategory: '自定义',
 
   // ─── bottom: compiled output ───────────────────────────────────
-  compiledTitle: '编译产出 · templated 节点 config(后端原样跑)',
+  compiledTitle: '编译产出 · templated 类型节点配置(后端按原样执行)',
   undeclaredWarn: '⚠ 步骤引用了未提升的参数:{refs}(将原样保留,实例改不动)',
   compiledComment: '# templated 自定义节点 config —— 后端 renderTemplate({open}) 后在容器内跑',
   compiledEmpty: '(还没有任何步骤)',

@@ -13,7 +13,7 @@ export default {
   tablesLoading: '加载表列表…',
   startCopy: '开始复制',
   creating: '提交中…',
-  note: '复制只建新库;目标库已存在时请改用「重新同步」。PostgreSQL 为子集保真(不含函数/触发器/扩展);部分表仅复制基表。',
+  note: '复制只建新库;目标库已存在时请改用「重新同步」。PostgreSQL 仅复制表结构与数据(不含函数/触发器/扩展/自定义类型/物化视图);部分表模式仅复制基表(不含视图)。',
   colSource: '源',
   colTarget: '目标',
   colScope: '范围',

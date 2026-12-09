@@ -1,7 +1,7 @@
 export default {
   title: '机器监控',
   subtitle:
-    '基于 ssar(自维护版本)的服务器监控:安装分发到目标机后本地持续采集,平台侧周期采样入库存总览,机器侧保留 7 天细粒度历史可按需下钻',
+    '基于 ssar(自维护版本)的服务器监控:安装分发到目标机后本地持续采集,平台侧周期采样入库并汇总为总览;机器侧保留 7 天细粒度历史,可按需下钻查看',
   errLoadTitle: '加载失败',
 
   binHeading: 'ssar 安装包',
@@ -36,7 +36,7 @@ export default {
   hoursLabel: '{n} 小时',
   daysLabel: '{n} 天',
 
-  chartCpu: 'CPU(jiffies/s,全 CPU 汇总)',
+  chartCpu: 'CPU 各状态耗时(内核时钟节拍/秒,全核汇总)',
   chartMem: '内存已用 %(含页缓存口径)',
   chartLoad: '负载与运行队列',
   chartTcp: 'TCP 连接与重传',

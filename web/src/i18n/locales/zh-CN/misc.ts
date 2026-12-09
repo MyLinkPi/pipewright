@@ -81,7 +81,7 @@ export default {
     aria: '代码目录树',
     fileAria: '仓库文件树',
     title: '文件',
-    refTitle: '当前 ref: {ref}',
+    refTitle: '当前分支/引用: {ref}',
     loadingDir: '加载目录…',
     emptyRepo: '空仓库 / 源码暂不可读',
     emptyDir: '空目录',

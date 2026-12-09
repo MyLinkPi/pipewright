@@ -13,7 +13,7 @@ export default {
     stopped: "未运行",
     peers: "在线节点",
     disabledHint:
-      "集群未启用:在「设置 → 集群」开启并配置网络名/密钥后,本节点即可与对等节点组网。",
+      "组网未开启:打开「组网开关(EasyTier)」并配置网络名/密钥后,本节点即可与对等节点组网。",
   },
   peers: {
     name: "节点",
@@ -57,8 +57,8 @@ export default {
     nodeName: "节点名称",
     nodeId: "节点 ID(只读)",
     publicKey: "公钥(只读)",
-    enabled: "启用集群",
-    enabledHint: "开启后本节点参与集群通信",
+    enabled: "组网开关(EasyTier)",
+    enabledHint: "开启:启动 EasyTier 进程,本节点加入虚拟网络;关闭:停止组网,退出集群",
     easytier: "EasyTier 组网",
     mode: "模式",
     modeManaged: "托管(自动拉起 easytier-core)",
@@ -70,10 +70,10 @@ export default {
     virtualIp: "静态虚拟 IP",
     dhcp: "留空自动分配（默认 10.126.126.0/24）",
     peers:
-      "初始 peers(每行一个 URL);首台可留空,后续节点至少填一个已在线节点(如 tcp://IP:11010)",
+      "初始对端节点(每行一个 URL);首台可留空,后续节点至少填一个已在线节点(如 tcp://IP:11010)",
     save: "保存",
     saved: "已保存 ✓",
-    acl: "授权单(默认全拒绝)",
+    acl: "访问授权(默认全部拒绝)",
     aclHint:
       "点击徽标切换:亮起 = 已授权。授权配置在本节点,对方向我发起请求时生效。",
     visibleTo: "可见(服务器/项目/运行)",
@@ -85,7 +85,9 @@ export default {
     noPeers: "暂无已知节点",
     saveAcl: "保存授权",
     peersTitle: "节点注册表",
-    publicUrl: "对外访问地址",
+    publicUrl: "对端控制台地址",
+    publicUrlHint:
+      "填写对端 Pipewright 的访问 URL(如 https://10.126.126.2);集群页的「打开」按钮将跳转到该地址。",
     mNodeId: "节点 ID",
     mName: "名称",
     mPort: "端口",
@@ -104,10 +106,10 @@ export default {
     secretGenerate: "生成",
     secretCopy: "复制",
     secretHint:
-      "全集群所有节点必须填同一密钥(与网络名称配套);新节点加入时在对端粘贴同一密钥即可。「显示」会留审计。",
+      "全集群所有节点必须填同一密钥(与网络名称配套);新节点加入时在对端粘贴同一密钥即可。点「显示」查看密钥会记录审计日志。",
     actionFailed: "操作失败",
     identitySaveHint:
-      "节点名称与启用开关随本表单保存(与下方组网配置共用一个「保存」)",
+      "节点名称与组网开关随本表单保存(与下方组网配置共用一个「保存」)",
     secretCopied: "已复制",
     secretCopyFailed: "复制失败,请点「显示」后手动选择复制",
     statusTitle: "运行状态",
@@ -130,9 +132,9 @@ export default {
     relayOnly: "中转模式(仅连接配置的对端)",
     relayOnlyHint:
       "不与其他节点打洞直连,所有跨节点流量经已连接的对端中继 —— 适合受限网络(向其他节点端口的 P2P 直连会被防火墙识别并断网)。代价是放弃 p2p 低延迟。",
-    clientTitle: "集群客户端(Windows 11)",
+    clientTitle: "集群客户端(pwclient)",
     clientHint:
-      "在 Win11 机器上运行 pwclient 客户端,点「导出客户端配置」后复制粘贴到客户端(亦可下载文件导入),即可加入集群网络;客户端可自由限定本机路由哪些网段。导出内容含明文网络密钥,请妥善保管。",
+      "在目标机器(Windows / Linux / macOS)上运行 pwclient 客户端,点「导出客户端配置」后复制粘贴到客户端(亦可下载文件导入),即可加入集群网络;客户端可自由限定本机路由哪些网段。导出内容含明文网络密钥,请妥善保管。",
     exportClientConfig: "导出客户端配置",
     clientExported: "已导出 pipewright-client.yaml(含明文密钥,请妥善保管)",
     clientYamlTitle: "客户端配置(pipewright-client.yaml)",
@@ -146,7 +148,7 @@ export default {
     // 集群 DNS 映射(指定域名 A 记录自动指向本机虚拟 IP)
     dnsTitle: "DNS 映射(域名 → 本机虚拟 IP)",
     dnsDesc:
-      "把指定域名的 A 记录自动指向本机虚拟 IP(含 DHCP 自动分配场景):IP 变化自动跟随,另有周期兜底重同步;删除映射只删本地条目,云端 DNS 记录保留。",
+      "把指定域名的 A 记录自动指向本机虚拟 IP(含 DHCP 自动分配场景):IP 变化自动跟随,并按周期自动重新同步;删除映射只删本地条目,云端 DNS 记录保留。",
     dnsFqdn: "域名",
     dnsProvider: "DNS 提供商",
     dnsStatus: "状态",
@@ -163,7 +165,7 @@ export default {
     dnsNoProviders: "尚未配置任何 DNS 提供商,请先完成提供商配置。",
     dnsGoProviders: "前往 DNS 提供商设置 →",
     dnsZoneHint: "域名须落在所选提供商的某个根区下(根区:{zones})。",
-    dnsWaitingIp: "本机虚拟 IP 尚不可用(集群未启用或 EasyTier 未就绪),请稍后重试。",
+    dnsWaitingIp: "本机虚拟 IP 尚不可用(组网未开启或 EasyTier 未就绪),请稍后重试。",
     dnsNoEnabled: "没有启用中的映射,无需同步。",
     dnsSyncDone: "已同步 {ok}/{total} 条。",
     dnsSyncFailed: "{fail}/{total} 条同步失败:{error}",
@@ -176,27 +178,27 @@ export default {
     // 防火墙访问限制(两步生效:apply 临时 → 从本机/mesh 访问后 confirm 固化)
     fwTitle: "防火墙访问限制(两步生效)",
     fwHint:
-      "把下方端口限制为仅本机与 mesh 网段可访问(iptables;Docker 发布端口经 DOCKER-USER 链限制)。「应用」仅临时生效 —— 重启或超时未确认会自动回退;确认固化需从本机或 mesh 网络访问平台。",
+      "把下方端口限制为仅本机与集群虚拟网段可访问(iptables;Docker 发布端口经 DOCKER-USER 链限制)。「应用」仅临时生效 —— 重启或超时未确认会自动回退;确认永久生效需从本机或集群虚拟网络访问平台。",
     fwPorts: "受限端口(逗号分隔,最多 15 个)",
     fwExtraCidrs: "补充放行网段(每行一个 CIDR)",
     fwExtraPlaceholder: "192.168.30.0/24",
     fwCidrsHint:
-      "放行集 = 本机 + mesh 网段(自动取本节点虚拟 IP 所在 /24)+ 此处补充的网段。若你平时从非 mesh 网段访问,请先补充,避免把自己锁在外面。",
+      "放行集 = 本机 + 集群虚拟网段(自动取本节点虚拟 IP 所在 /24)+ 此处补充的网段。若你平时从非集群虚拟网段访问,请先补充,避免把自己锁在外面。",
     fwSaveDraft: "保存草稿",
     fwApply: "应用(临时生效)",
-    fwConfirm: "确认固化",
+    fwConfirm: "确认永久生效",
     fwRollback: "回退",
     fwDisable: "禁用并清理",
     fwStatusOff: "未开启",
-    fwStatusPending: "⏳ 临时生效中(未固化)",
-    fwStatusActive: "✅ 已固化(跨重启自动保持)",
+    fwStatusPending: "⏳ 临时生效中(待确认)",
+    fwStatusActive: "✅ 已永久生效(跨重启自动保持)",
     fwLblPorts: "端口:",
     fwLblCidrs: "放行:",
     fwExcluded: "{ports} 由集群 wss 监听占用,未受防火墙保护(已自动从保护集排除)",
     fwRemainHint: "{min} 分钟内未确认将自动回退(机器重启同样回退)",
-    fwConfirmAllowedHint: "当前来源 {ip} 在放行集内,可以确认固化。",
+    fwConfirmAllowedHint: "当前来源 {ip} 在放行集内,可以确认永久生效。",
     fwConfirmBlockedHint:
-      "当前来源 {ip} 不在放行集:请从本机或 mesh 网络访问平台后再确认(经反向代理时按真实来源 IP 判定)。",
+      "当前来源 {ip} 不在放行集:请从本机或集群虚拟网络访问平台后再确认(经反向代理时按真实来源 IP 判定)。",
     fwApplyConfirmTitle: "应用防火墙限制?",
     fwApplyConfirmBody:
       "将临时把上述端口限制为仅本机与放行网段可访问。若你正从非放行网段访问:已建立的会话不受影响,但新连接将被拒绝;SSH 不受限制,可登录后回退。重启或 10 分钟内未确认会自动回退。",
@@ -209,7 +211,7 @@ export default {
     switchAllowed: "允许向我下发 Secure Mode 统一切换指令",
     swTitle: "Secure Mode(全集群统一开关)",
     swHint:
-      "开启后节点间启用增强认证,手机等临时设备可用「临时凭据」入网(免发网络密钥);网络密钥成员须以同模式接入 —— 客户端(pwclient)也须开启 Secure Mode,切换后请重新导出并导入客户端配置(模式不一致会显示已连接但访问不了网络)。开关为两阶段齐切:指令下发→各节点确认→约定时刻同时生效,避免混跑分裂。发起节点须先获各对端授权单的「统一切换」授权。",
+      "开启后节点间启用增强认证,手机等临时设备可用「临时凭据」入网(免发网络密钥);网络密钥成员须以同模式接入 —— 客户端(pwclient)也须开启 Secure Mode,切换后请重新导出并导入客户端配置(模式不一致会显示已连接但访问不了网络)。切换为两阶段流程:指令下发 → 各节点确认 → 在约定时刻同时生效,避免部分节点新模式、部分旧模式而互不相通。发起节点须先获得各对端在「访问授权」中的「统一切换」授权。",
     swOn: "已开启",
     swOff: "未开启",
     swPendingAction: "进行中:{action}",
@@ -235,8 +237,8 @@ export default {
     credTitle: "临时凭据",
     credHint:
       "为手机等临时设备签发入网凭据(EasyTier 凭据入网,免发网络密钥);可设有效期、可撤销,撤销后 1~3 秒全网踢下线。默认 24 小时,最长 90 天。",
-    credIssueBtn: "申请凭据",
-    credNeedsSecure: "Secure Mode 未开启,签出的凭据无法入网;请先在上方发起全集群开启。",
+    credIssueBtn: "签发凭据",
+    credNeedsSecure: "Secure Mode 未开启,签发的凭据无法入网;请先在上方发起全集群开启。",
     credColRemark: "备注",
     credColCreated: "签发时间",
     credColExpires: "过期时间",

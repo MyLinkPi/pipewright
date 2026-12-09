@@ -8,26 +8,14 @@
  */
 import { createI18n } from 'vue-i18n'
 import zhCN from './locales/zh-CN'
-import zhHK from './locales/zh-HK'
 import en from './locales/en'
-import ja from './locales/ja'
-import ko from './locales/ko'
-import es from './locales/es'
-import fr from './locales/fr'
-import de from './locales/de'
 
-export type LocaleCode = 'zh-CN' | 'zh-HK' | 'en' | 'ja' | 'ko' | 'es' | 'fr' | 'de'
+export type LocaleCode = 'zh-CN' | 'en'
 
 /** 选择器里展示的语言列表(label 用各语言的母语名)。 */
 export const SUPPORTED_LOCALES: ReadonlyArray<{ code: LocaleCode; label: string }> = [
   { code: 'zh-CN', label: '简体中文' },
-  { code: 'zh-HK', label: '繁體中文' },
   { code: 'en', label: 'English' },
-  { code: 'ja', label: '日本語' },
-  { code: 'ko', label: '한국어' },
-  { code: 'es', label: 'Español' },
-  { code: 'fr', label: 'Français' },
-  { code: 'de', label: 'Deutsch' },
 ]
 
 const STORAGE_KEY = 'pipewright-locale'
@@ -40,17 +28,9 @@ function isSupported(code: string): code is LocaleCode {
 /** 把任意 BCP-47 标签粗匹配到受支持语言。 */
 function matchLocale(tag: string): LocaleCode | null {
   const lower = tag.toLowerCase()
-  if (lower.startsWith('zh')) {
-    // 繁体:zh-Hant / zh-TW / zh-HK / zh-MO 一律归到 zh-HK;其余 zh* 视作简体。
-    if (/hant|tw|hk|mo/.test(lower)) return 'zh-HK'
-    return 'zh-CN'
-  }
+  // 全部中文(含繁体 zh-Hant/zh-TW/zh-HK 等)归到 zh-CN。
+  if (lower.startsWith('zh')) return 'zh-CN'
   if (lower.startsWith('en')) return 'en'
-  if (lower.startsWith('ja')) return 'ja'
-  if (lower.startsWith('ko')) return 'ko'
-  if (lower.startsWith('es')) return 'es'
-  if (lower.startsWith('fr')) return 'fr'
-  if (lower.startsWith('de')) return 'de'
   return null
 }
 
@@ -60,10 +40,9 @@ function matchLocale(tag: string): LocaleCode | null {
  */
 export function detectLocale(): LocaleCode {
   try {
+    // 旧版存过已下线的语言码(zh-TW/zh-HK/ja/ko/es/fr/de),忽略后按浏览器偏好重新侦测。
     const stored = localStorage.getItem(STORAGE_KEY)
-    // 旧版存过 'zh-TW',迁移到新代码,避免老用户语言悄悄回退。
-    const normalized = stored === 'zh-TW' ? 'zh-HK' : stored
-    if (normalized && isSupported(normalized)) return normalized
+    if (stored && isSupported(stored)) return stored
   } catch {
     // ignore — private mode / SecurityError
   }
@@ -76,10 +55,10 @@ export function detectLocale(): LocaleCode {
 }
 
 // 基础词条(阶段一:外壳/登录/概览/公共)。每种语言一个文件;具体类型由此推断。
-const messages = { 'zh-CN': zhCN, 'zh-HK': zhHK, en, ja, ko, es, fr, de }
+const messages = { 'zh-CN': zhCN, en }
 
 // 按页面拆分的命名空间:`locales/<lang>/<page>.ts` 自动并入,文件名即顶层命名空间。
-// 阶段二起每个页面在此各放 8 个语言文件,互不触碰基础文件 → 可并行扩展、零冲突。
+// 每个页面在此各放 2 个语言文件,互不触碰基础文件 → 可并行扩展、零冲突。
 const pageModules = import.meta.glob<{ default: Record<string, unknown> }>('./locales/*/*.ts', {
   eager: true,
 })

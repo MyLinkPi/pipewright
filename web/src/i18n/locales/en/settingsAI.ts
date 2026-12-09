@@ -50,12 +50,12 @@ export default {
 
   budgetLabel: 'Monthly Token Limit',
   budgetHint:
-    'Pauses AI diagnosis once exceeded (blank = unlimited; declared this cycle, enforced in the next Epic)',
+    'Pauses AI diagnosis once usage reaches the limit; blank = unlimited. (The current version only stores this limit and does not enforce it — enforcement arrives in a later version)',
   budgetPlaceholder: 'e.g. 500000, blank = unlimited',
 
   ctxTitle: 'Context management',
   ctxWindowHint:
-    'Context budget for the ops agent: near the window limit older conversation is auto-compacted into a summary; on overflow it compacts and retries. All values are tokens, blank = default.',
+    'Context budget for the ops agent conversations: near the window limit older conversation is auto-compacted into a summary; on overflow it compacts and retries. All values are tokens, blank = default.',
   ctxWindowLabel: 'Context window',
   ctxWindowPlaceholder: 'Default 200000',
   ctxMaxOutputLabel: 'Max output per call',
@@ -104,13 +104,13 @@ export default {
   webEnable: 'Enable web search/fetch tools',
   webEnableDesc: 'Gives the ops agent web_search / web_fetch tools (billed per call, off by default)',
   webProviderLabel: 'Provider',
-  webProviderHint: 'Provider type decides the API dialect and the official default base URL; currently DeepSeek / GLM / Tavily / Bocha / Ollama; future providers extend here',
+  webProviderHint: 'Provider type decides the request format and the official default base URL; currently DeepSeek / GLM / Tavily / Bocha / Ollama',
   webBaseUrlLabel: 'Base URL',
   webBaseUrlHint: 'Leave blank to reuse the LLM base URL; fill in to override (official default: {url})',
   webBaseUrlDefaultHint: 'Leave blank for the official default: {url}',
   webApiKeyHint: 'Leave blank to reuse the LLM key when the base URL matches; a value applies to web tools only, masked afterwards',
   webTest: 'Test search',
-  webAvailable: 'Web tools ready (destination and key resolved)',
+  webAvailable: 'Web tools ready (base URL and key are both in effect)',
   webUnavailable: 'Current configuration is not usable',
   webNote: 'web_search queries the public web; web_fetch reads a page as Markdown (not offered by Bocha). Agent calls are billed per selected provider (failed calls are usually free).',
 }

@@ -27,7 +27,7 @@ export default {
     description: "Description",
     compose: "Compose YAML (use {'{{param}}'} placeholders)",
     params: "Params (one per line)",
-    paramsHint: "Line syntax: name:type:default; a leading * marks required; type ∈ string|int|secret (empty secrets are generated).",
+    paramsHint: "One entry per line, formatted as name:type:default; prefix the name with * to mark it required; type is string|int|secret (a blank secret is generated automatically).",
   },
   templateCreated: "Template created",
   templateCreateFail: "Failed to create template",

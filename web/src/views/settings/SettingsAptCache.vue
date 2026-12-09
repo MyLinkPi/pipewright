@@ -318,18 +318,21 @@ onMounted(() => {
           <h3 class="ac-h3">{{ t('settingsAptCache.cfgTitle') }}</h3>
           <p class="ac-hint">{{ t('settingsAptCache.cfgHint') }}</p>
         </div>
-        <button
-          type="button"
-          class="ac-switch"
-          :class="{ 'ac-switch--on': cfg?.enabled }"
-          role="switch"
-          :aria-checked="!!cfg?.enabled"
-          :aria-label="t('settingsAptCache.cfgTitle')"
-          :disabled="loading"
-          @click="toggleEnabled"
-        >
-          <span class="ac-switch-knob" aria-hidden="true" />
-        </button>
+        <div class="ac-switch-wrap">
+          <span class="ac-switch-text">{{ t('settingsAptCache.cfgSwitchLabel') }}</span>
+          <button
+            type="button"
+            class="ac-switch"
+            :class="{ 'ac-switch--on': cfg?.enabled }"
+            role="switch"
+            :aria-checked="!!cfg?.enabled"
+            :aria-label="t('settingsAptCache.cfgSwitchLabel')"
+            :disabled="loading"
+            @click="toggleEnabled"
+          >
+            <span class="ac-switch-knob" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <div v-if="cfg" class="ac-grid" :class="{ 'ac-grid--off': !cfg.enabled }">
@@ -537,6 +540,8 @@ onMounted(() => {
 .ac-h3 { font-size: 1rem; font-weight: 600; color: var(--color-text); margin: 0 0 4px; }
 .ac-hint { font-size: 0.8rem; color: var(--color-faint); margin: 0; }
 .ac-head-btns { display: flex; gap: 10px; flex: none; }
+.ac-switch-wrap { display: flex; align-items: center; gap: 8px; flex: none; }
+.ac-switch-text { font-size: 12px; color: var(--color-text-muted); white-space: nowrap; }
 
 .ac-switch {
   position: relative; flex: none; width: 40px; height: 22px; border-radius: 999px; border: none;

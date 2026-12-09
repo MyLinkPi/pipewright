@@ -24,7 +24,7 @@ export default {
   rowAria: 'Run {id}, {status}, click for details',
   statusAria: 'Status: {status}',
   viewDiagnosis: 'View diagnosis',
-  paginationAria: 'Pagination (coming in a later release)',
+  paginationAria: 'Pagination',
   paginationHint: 'Pagination · showing all {n} records',
   triggerManual: 'Manual',
   triggerSchedule: 'Scheduled',

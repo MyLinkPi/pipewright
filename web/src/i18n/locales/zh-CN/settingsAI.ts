@@ -47,12 +47,12 @@ export default {
   testFail: '连接失败',
 
   budgetLabel: '月 Token 上限',
-  budgetHint: '超出后暂停 AI 诊断(留空=不限制;本期仅声明,下一 Epic 强制执行)',
+  budgetHint: '用量达到上限后暂停 AI 诊断;留空 = 不限制。(当前版本仅保存该上限、暂不强制执行,将在后续版本生效)',
   budgetPlaceholder: '如 500000,留空不限制',
 
   ctxTitle: '上下文管理',
   ctxWindowHint:
-    '运维对话 agent 的上下文预算:接近窗口上限时自动把旧对话压缩为摘要,溢出时自动压缩重试。单位均为 tokens,留空用默认值。',
+    '运维智能体对话的上下文预算:接近窗口上限时自动把旧对话压缩为摘要,超出时自动压缩后重试。单位均为 tokens,留空用默认值。',
   ctxWindowLabel: '上下文窗口',
   ctxWindowPlaceholder: '默认 200000',
   ctxMaxOutputLabel: '单次输出上限',
@@ -98,13 +98,13 @@ export default {
   webEnable: '启用网页搜索/抓取工具',
   webEnableDesc: '为运维智能体提供 web_search / web_fetch 工具(按次计费,默认关闭)',
   webProviderLabel: '供应商',
-  webProviderHint: '供应商类型决定接口方言与官方默认地址,当前支持 DeepSeek / GLM / Tavily / 博查 / Ollama;新增供应商时在此扩展',
+  webProviderHint: '供应商类型决定请求格式与官方默认地址,当前支持 DeepSeek / GLM / Tavily / 博查 / Ollama',
   webBaseUrlLabel: '接入地址 (Base URL)',
   webBaseUrlHint: '留空默认复用 LLM 的接入地址;填写则用此地址(官方默认: {url})',
   webBaseUrlDefaultHint: '留空用官方默认地址: {url}',
   webApiKeyHint: '留空且接入地址与 LLM 一致时复用其密钥;填写则仅用于网页工具,只显示掩码',
   webTest: '测试搜索',
-  webAvailable: '网页工具可用(已解析到有效目的地与密钥)',
+  webAvailable: '网页工具可用(接入地址与密钥均已生效)',
   webUnavailable: '当前配置不可用',
   webNote: 'web_search 查公网资料、web_fetch 读网页正文(Markdown,博查不支持);智能体调用按所选供应商计费(失败一般不计费)。',
 }

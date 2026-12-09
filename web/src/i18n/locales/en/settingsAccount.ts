@@ -22,7 +22,7 @@ export default {
   unknownError: 'Unknown error',
 
   sessionsTitle: 'Active sessions',
-  sessionsSub: 'Server-side sessions (7-day sliding expiry). Revoke any session to sign out the corresponding device immediately.',
+  sessionsSub: 'Sessions are stored server-side and expire automatically after 7 days of inactivity. Revoke any session to sign out the corresponding device immediately.',
   errLoadSessions: 'Unable to load sessions',
   retry: 'Retry',
   emptyTitle: 'No active sessions',

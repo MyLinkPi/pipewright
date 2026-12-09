@@ -56,6 +56,16 @@ const actionLabel = computed<Partial<Record<ServiceAction, string>>>(() => ({
   start: t('opsServer.ops.start'),
 }))
 
+// 确认框结尾按动作说明后果(停止→不可用直到再启动;重启→短暂中断;启动→恢复运行)。
+const SUFFIX_KEY: Record<string, string> = {
+  restart: 'opsServer.ops.confirmBodySuffixRestart',
+  stop: 'opsServer.ops.confirmBodySuffixStop',
+  start: 'opsServer.ops.confirmBodySuffixStart',
+}
+const confirmSuffixKey = computed(
+  () => (pendingAction.value && SUFFIX_KEY[pendingAction.value]) || 'opsServer.ops.confirmBodySuffixStart',
+)
+
 function isDestructive(a: ServiceAction): boolean {
   return a === 'restart' || a === 'stop'
 }
@@ -201,9 +211,8 @@ async function runAction(a: ServiceAction): Promise<void> {
         <p class="ops-confirm-body">
           {{ t('opsServer.ops.confirmBodyPrefix') }}
           <strong v-if="serverName">{{ serverName }}</strong>
-          {{ t('opsServer.ops.confirmBodyMid') }} <code class="mono">{{ type }}</code> {{ t('opsServer.ops.confirmBodyTarget') }}
-          <code class="mono">{{ targetInput.trim() }}</code>
-          {{ t('opsServer.ops.confirmBodyExec') }}<strong>{{ actionLabel[pendingAction] }}</strong>{{ t('opsServer.ops.confirmBodySuffix') }}
+          {{ t('opsServer.ops.confirmBodyMid') }}<strong>{{ actionLabel[pendingAction] }}</strong> <code class="mono">{{ type }}</code>{{ t('opsServer.ops.confirmBodyTarget') }}
+          <code class="mono">{{ targetInput.trim() }}</code>{{ t(confirmSuffixKey) }}
         </p>
         <div class="ops-confirm-actions">
           <button type="button" class="ops-btn" @click="cancelConfirm">{{ t('opsServer.ops.cancel') }}</button>

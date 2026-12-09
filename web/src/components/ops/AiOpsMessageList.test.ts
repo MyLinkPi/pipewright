@@ -6,7 +6,7 @@ import type { Entry } from '../../api/opsChat'
 describe('analysis failure messages', () => {
   it.each(['unknown','token_limit','timeout','rejected','invalid_response','unavailable','input_limit','invalid_plan'])('accurately renders and copies continuation %s without denying completed discovery', async (code) => {
     const w=mount(AiOpsMessageList,{props:{entries:[{sessionId:'s',seq:1,kind:'assistant',status:'failed',text:`[continuation:${code}]`,createdAt:''}],calls:{},disabled:false,modelAvailable:true,hasHistory:false}})
-    expect(w.text()).toContain('已采集的事实已保留')
+    expect(w.text()).toContain('已采集的信息已保留')
     expect(w.text()).toContain('未执行后续服务器任务')
     expect(w.text()).not.toContain('未执行服务器任务')
     expect(w.text()).not.toContain('[continuation:')

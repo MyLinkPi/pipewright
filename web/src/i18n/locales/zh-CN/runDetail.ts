@@ -82,7 +82,7 @@ export default {
   targetSelector: "目标选择器",
   selectorPlaceholder: "如 web,env=prod 或 server:<id>",
   selectorHint:
-    "逗号分隔标签项,全部命中才圈选;server:<id> 钉单机;留空 = 跳过部署。优先于「目标服务器」字段",
+    "逗号分隔标签项,全部命中才圈选;server:<id> 固定单机;留空 = 跳过部署。优先于「目标服务器」字段",
   selectorNoMatch: "未命中任何服务器",
   selectorMatchCount: "命中 {n} 台",
   noServers: "暂无已登记的服务器,请先在「服务器」页登记。",
@@ -100,23 +100,6 @@ export default {
   hcTimeout: "超时(秒)",
   hcUrlRequired: "请填写探测 URL。",
   hcCommandRequired: "请填写探测命令。",
-
-  // 发布策略
-  releaseStrategy: "发布策略",
-  strategyInstanceRollingLabel: "实例轮转(默认)",
-  strategyInstanceRollingDesc: "逐实例零停机替换",
-  strategyRollingLabel: "滚动",
-  strategyRollingDesc: "全机并行,各自成败",
-  strategyCanaryLabel: "金丝雀",
-  strategyCanaryDesc: "先发小批,通过再铺",
-  strategyBlueGreenLabel: "蓝绿",
-  strategyBlueGreenDesc: "统一切换,失败全退",
-  strategyInteractiveLabel: "交互式分批",
-  strategyInteractiveDesc: "先发首批,暂停等人确认",
-  canaryCount: "金丝雀台数",
-  canaryHint: "先发这么多台并健康门控,通过后再铺其余",
-  blueGreenHint:
-    "全机先就绪发布目录、再统一原子切换;任一机切换失败则整个机群回滚到上一发布(dist / jar)。",
 
   // 零停机高级选项
   advancedToggle: "高级:零停机发布选项",

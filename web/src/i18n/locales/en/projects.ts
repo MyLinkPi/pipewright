@@ -1,7 +1,7 @@
 export default {
   // ─── page header ───────────────────────────────────────────────
   title: 'Projects',
-  subtitle: 'Managed Gitee repositories — each project maps to a pipeline configuration and deploy targets',
+  subtitle: 'Managed Git repositories (Gitee / GitHub / Gitea etc.) — each project maps to a pipeline configuration and deploy targets',
   newProject: 'New project',
   retry: 'Retry',
 
@@ -15,7 +15,7 @@ export default {
   // ─── list states ───────────────────────────────────────────────
   loading: 'Loading',
   emptyTitle: 'No projects yet',
-  emptyHint: 'Connect your first Gitee repository, then configure a pipeline.',
+  emptyHint: 'Connect your first Git repository, then configure a pipeline.',
   noMatchTitle: 'No matching projects',
   noMatchHint: 'Adjust your search term or status filter and try again.',
   clearFilter: 'Clear filters',
@@ -65,7 +65,7 @@ export default {
   runNow: 'Run now',
 
   // ─── create modal ──────────────────────────────────────────────
-  createSub: 'Connect a Gitee repository and bind a repository credential',
+  createSub: 'Connect a Git repository and bind a repository credential',
   fieldName: 'Project name',
   fieldNamePlaceholder: 'e.g. acme-web',
   fieldRepo: 'Repository URL',

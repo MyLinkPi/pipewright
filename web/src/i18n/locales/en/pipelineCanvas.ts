@@ -112,7 +112,7 @@ export default {
   runnerModeLabel: 'Where builds run',
   runnerModeInherit: 'Follow project default',
   runnerModePool: 'Pick build machine pool by labels',
-  runnerModePinned: 'Pin one server',
+  runnerModePinned: 'Pin to one specific server',
   runnerLabel: 'Label conditions',
   runnerServerLabel: 'Target server',
   runnerServerPick: 'Pick a server…',

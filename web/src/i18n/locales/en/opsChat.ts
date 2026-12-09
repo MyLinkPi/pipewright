@@ -1,6 +1,6 @@
 export default {
   continuationError: {
-    preserved: 'Collected facts are preserved. No later server tasks were executed.',
+    preserved: 'Collected information is preserved. No later server tasks were executed.',
     unknown: 'Continuation planning could not be completed.',
     unavailable: 'The AI endpoint is unavailable.',
     invalid_plan: 'The follow-up tasks or arguments are unsupported.',
@@ -46,7 +46,7 @@ export default {
   runResults: 'Turn results',
   analyzeRun: 'Analyze entire turn',
   analyzeGroup: 'Analyze this server',
-  localSummary: 'Local facts',
+  localSummary: 'Local collection summary',
   occupantsMissing: 'Occupier data unavailable',
   occupants: { processes: 'Processes', containers: 'Containers' },
   title: 'AI Operations',
@@ -71,7 +71,7 @@ export default {
   stop: 'Stop task',
   useRemote: 'Use saved draft',
   keepLocal: 'Save local draft',
-  ambiguous: 'Submission is unconfirmed. Retry keeps the same request.',
+  ambiguous: 'The previous submission was not confirmed; resubmitting reuses the same request, so operations will not run twice.',
   retrySubmission: 'Check submission again',
   copy: 'Copy',
   copied: 'Copied',
@@ -95,7 +95,7 @@ export default {
   loadingResult: 'Loading historical result',
   batch: 'Pending changes',
   batchImpact:
-    'Confirmation executes every change listed below against frozen targets and objects.',
+    'After confirmation every change listed below is executed; the target servers and objects are fixed as of this confirmation and will not follow later UI changes.',
   binding: 'Target and parameter fingerprints',
   expires: 'Confirmation expires',
   confirmBatch: 'Confirm this batch',
@@ -103,7 +103,7 @@ export default {
   cancelBatch: 'Cancel this batch',
   analysisPreview: 'Content for this analysis',
   consent:
-    'Send only the content shown above to the displayed model for this analysis.',
+    'You only agree to send the content above to the displayed model, for this analysis.',
   idle: 'Idle',
   refresh: 'Refresh',
   storageNearQuota:
@@ -193,8 +193,8 @@ export default {
     ops_quota:
       'Local storage or execution limit reached. Narrow the scope or start a new session.',
     ops_unavailable:
-      'Local assistant unavailable. Check the instance key, executor or service configuration.',
-    ops_reset: 'Events expired. Reload the snapshot.',
+      'The local ops assistant is unavailable. Check the platform data encryption key settings, the local executor process, or the service settings.',
+    ops_reset: 'Page data is stale. Refresh the session list and reopen it.',
     ops_invalid: 'Invalid parameters or content exceeds limits.',
     ops_not_found: 'Session or object not found.',
     ops_storage_failed: 'Local persistence failed.',

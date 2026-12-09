@@ -14,8 +14,8 @@ export default {
   metricDisk: 'Disk usage',
   operatorGt: 'Greater than',
   operatorLt: 'Less than',
-  scopeAllGlobal: 'All servers (global)',
-  scopeAllServers: 'All servers',
+  scopeAllGlobal: 'All servers (generic rule, applies to every server)',
+  scopeAllServers: 'All servers (generic rule)',
   serverDeleted: '(server deleted)',
   addRule: 'Add rule',
   noServersHint:

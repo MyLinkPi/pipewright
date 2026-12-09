@@ -712,18 +712,21 @@ onMounted(() => {
           <h3 class="rt-title">{{ t('settingsSystem.retentionTitle') }}</h3>
           <p class="rt-sub">{{ t('settingsSystem.retentionSub') }}</p>
         </div>
-        <button
-          type="button"
-          class="rt-switch"
-          :class="{ 'rt-switch--on': rt.enabled }"
-          role="switch"
-          :aria-checked="rt.enabled"
-          :aria-label="t('settingsSystem.retentionTitle')"
-          :disabled="rtLoading"
-          @click="rt.enabled = !rt.enabled"
-        >
-          <span class="rt-switch-knob" aria-hidden="true" />
-        </button>
+        <div class="rt-switch-wrap">
+          <span class="rt-switch-text">{{ t('settingsSystem.retentionSwitchLabel') }}</span>
+          <button
+            type="button"
+            class="rt-switch"
+            :class="{ 'rt-switch--on': rt.enabled }"
+            role="switch"
+            :aria-checked="rt.enabled"
+            :aria-label="t('settingsSystem.retentionSwitchLabel')"
+            :disabled="rtLoading"
+            @click="rt.enabled = !rt.enabled"
+          >
+            <span class="rt-switch-knob" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <div class="rt-fields" :class="{ 'rt-fields--off': !rt.enabled }">
@@ -1377,6 +1380,8 @@ onMounted(() => {
   justify-content: space-between;
   gap: 16px;
 }
+.rt-switch-wrap { display: flex; align-items: center; gap: 8px; flex: none; }
+.rt-switch-text { font-size: 12px; color: var(--color-text-muted); white-space: nowrap; }
 .rt-title {
   font-size: 1rem;
   font-weight: 600;

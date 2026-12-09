@@ -1,8 +1,8 @@
 export default {
   manualCopy: {
-    compatibleHint: "复制可使用兼容或手动方式",
+    compatibleHint: "剪贴板不可用:将尝试兼容方式复制,失败请手动选择文本复制",
     title: "手动复制",
-    unavailable: "自动复制未成功。文本可手动选择复制，尚未确认写入剪贴板。",
+    unavailable: "自动复制未成功。请手动选择文本并复制;系统无法确认内容已进入剪贴板。",
     textAria: "待复制文本",
     selectAll: "全选文本",
   },

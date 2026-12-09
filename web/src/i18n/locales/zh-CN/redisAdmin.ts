@@ -1,6 +1,6 @@
 export default {
   title: 'Redis',
-  subtitle: '浏览受管 Redis 的键空间(SCAN 游标分页),查看键详情,删键/改 TTL(须解锁写模式)',
+  subtitle: '浏览受管 Redis 的键空间(大数据量下分页加载),查看键详情,删除键 / 修改过期时间(须解锁写模式)',
   pickInstance: '选择实例',
   noInstances: '暂无 Redis 实例',
   noInstancesDesc: '先在 设置 → Redis 中登记实例,再回来管理;也可在应用商店一键部署 Redis 并自动登记。',
@@ -43,7 +43,7 @@ export default {
   emptyKeys: '没有匹配的键',
   pickKey: '点击左侧键查看详情',
   ttl: '过期',
-  ttlPersistent: '持久化',
+  ttlPersistent: '永不过期',
   ttlMinutes: '{n} 分钟',
   ttlHours: '{h} 小时 {m} 分',
   ttlDays: '{d} 天 {h} 小时',

@@ -100,7 +100,7 @@ export default {
   shrinkTitle: '缩容 {dev}',
   shrinkTo: '目标容量(GiB)',
   shrinkCurrent: '当前 {n} GiB',
-  ext4OfflineShrink: 'ext4 缩容须在未挂载状态执行;若已挂载请先自行卸载。链路:e2fsck → resize2fs → 分区回缩。',
+  ext4OfflineShrink: 'ext4 缩容须在未挂载状态执行;若已挂载请先自行卸载。执行顺序:e2fsck → resize2fs → 分区回缩。',
   btrfsOnlineShrink: 'btrfs 支持挂载状态下在线缩容。',
 
   pvCreateTitle: '把 {dev} 初始化为 PV?',

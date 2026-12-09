@@ -41,7 +41,7 @@ export default {
   powerStart: '开机',
   powerStop: '关机',
   powerBusy: '执行中…',
-  powerUnknown: '电源未知',
+  powerUnknown: '开关机状态未知',
   powerStartToast: '开机指令已发出,状态稍后自动刷新',
   powerStopToast: '关机指令已发出(节省停机模式)',
   powerFailedToast: 'ECS 开关机失败',

@@ -1,8 +1,8 @@
 export default {
   manualCopy: {
-    compatibleHint: "Copy supports compatibility or manual mode",
+    compatibleHint: "Clipboard unavailable: a fallback copy method will be tried; if it fails, select the text and copy manually",
     title: "Manual copy",
-    unavailable: "Automatic copy did not succeed. The text is available for manual copying; clipboard contents are not confirmed.",
+    unavailable: "Automatic copy did not succeed. Please select the text and copy manually; the system cannot confirm the content reached the clipboard.",
     textAria: "Text to copy",
     selectAll: "Select all text",
   },

@@ -101,7 +101,7 @@ export default {
   shrinkTitle: 'Shrink {dev}',
   shrinkTo: 'Target size (GiB)',
   shrinkCurrent: 'Current {n} GiB',
-  ext4OfflineShrink: 'ext4 can only shrink while unmounted; unmount it yourself first. Chain: e2fsck → resize2fs → shrink partition.',
+  ext4OfflineShrink: 'ext4 can only shrink while unmounted; unmount it yourself first. Run in this order: e2fsck → resize2fs → shrink partition.',
   btrfsOnlineShrink: 'btrfs supports online shrinking while mounted.',
 
   pvCreateTitle: 'Initialize {dev} as PV?',

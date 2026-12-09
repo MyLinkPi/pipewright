@@ -54,7 +54,7 @@ export default {
   groupDescPlaceholder: 'What this group of variables is for',
   selectCredential: 'Select credential…',
   secretToggleOn: 'Vault secret (click to switch back to plaintext)',
-  secretToggleOff: 'Plaintext (click to switch to secret)',
+  secretToggleOff: 'Plaintext (click to convert to a vault secret)',
 
   // ─── custom-node editor ────────────────────────────────────────
   editNode: 'Edit custom node',

@@ -1,14 +1,14 @@
 export default {
   // ─── ArtifactList ───────────────────────────────────────────────
   artifacts: '构建产物',
-  artifactsEmpty: '本次运行未产出可寻址的构建产物。',
+  artifactsEmpty: '本次运行未产出可下载/部署的构建产物。',
   artifactTypeImage: '镜像',
   artifactTypeAria: '产物类型:{label}',
   sourceNodeTitle: '产出节点:{label}',
   stubTag: '桩',
-  stubTitle: '桩产物(无真实构建,3-3 后换真实产物)',
-  copyReferenceTitle: '复制寻址引用:{ref}',
-  copyReferenceAria: '复制产物寻址引用 {ref}',
+  stubTitle: '桩产物(本次运行由桩执行器合成,未经真实构建;通常因未检测到容器运行环境)',
+  copyReferenceTitle: '复制产物引用:{ref}',
+  copyReferenceAria: '复制产物引用 {ref}',
   copied: '已复制',
   sizeUnknown: '未知',
   sizeAria: '大小 {size}',

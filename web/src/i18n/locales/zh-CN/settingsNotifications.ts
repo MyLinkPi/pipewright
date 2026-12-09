@@ -74,7 +74,7 @@ export default {
   smtpPasswordPlaceholder: '粘贴 SMTP 密码…',
 
   placeholderTypeHint:
-    '该渠道类型本期可保存配置,但发送功能尚未实现(测试将返回 not_implemented),敬请后续版本支持。',
+    '该渠道类型当前仅支持保存配置,发送功能尚未实现;点击「测试发送」会提示暂不支持,敬请后续版本支持。',
 
   enableChannel: '启用渠道',
   enableChannelDesc: '停用后该渠道不发送,但配置保留',
@@ -127,11 +127,11 @@ export default {
 
   // 事件
   evBuildSucceeded: '构建成功',
-  evBuildSucceededDesc: '运行成功完成',
+  evBuildSucceededDesc: '流水线运行成功结束并产出结果时触发',
   evBuildFailed: '构建失败',
-  evBuildFailedDesc: '运行失败',
+  evBuildFailedDesc: '流水线运行因构建或步骤失败而结束时触发',
   evDeploySucceeded: '部署成功',
-  evDeploySucceededDesc: '部署完成',
+  evDeploySucceededDesc: '全部目标部署成功后触发',
   evDeployFailed: '部署失败',
   evDeployFailedDesc: '部分目标失败',
   evRollback: '回滚',

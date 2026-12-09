@@ -78,7 +78,7 @@ export default {
     aria: 'Code directory tree',
     fileAria: 'Repository file tree',
     title: 'Files',
-    refTitle: 'Current ref: {ref}',
+    refTitle: 'Current branch/ref: {ref}',
     loadingDir: 'Loading directory…',
     emptyRepo: 'Empty repository / source not readable',
     emptyDir: 'Empty directory',

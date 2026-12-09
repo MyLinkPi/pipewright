@@ -24,7 +24,7 @@ export default {
   rowAria: '运行 {id}，{status}，点击查看详情',
   statusAria: '状态:{status}',
   viewDiagnosis: '查看诊断',
-  paginationAria: '分页(后续版本实现)',
+  paginationAria: '分页',
   paginationHint: '分页 · 当前显示全部 {n} 条',
   triggerManual: '手动',
   triggerSchedule: '定时',

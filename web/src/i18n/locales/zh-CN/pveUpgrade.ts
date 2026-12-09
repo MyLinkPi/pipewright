@@ -137,7 +137,7 @@ export default {
   preflightRunning: '预检中(可能数分钟)…',
   preflightTitle: '预检报告',
   preflightAt: '预检时间',
-  preflightBlocked: '预检未通过:请修复 FAIL 项后重试',
+  preflightBlocked: '预检未通过:请修复「失败」项后重试',
   preflightPass: '预检通过',
   clusterChecks: '集群检查',
   nodeChecks: '节点检查',

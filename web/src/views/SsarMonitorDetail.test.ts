@@ -70,7 +70,7 @@ describe('SsarMonitorDetail(详情页)', () => {
     expect(getSsarHistoryMock).toHaveBeenCalledWith('s2', 24)
     expect(querySsarMock).toHaveBeenCalledWith({ serverId: 's2', view: 'cpu', minutes: 60, step: 1 })
     // 四张总览图表标题 + 细查表格(列头带单位)。
-    expect(wrapper.text()).toContain('CPU(jiffies/s,全 CPU 汇总)')
+    expect(wrapper.text()).toContain('CPU 各状态耗时(内核时钟节拍/秒,全核汇总)')
     expect(wrapper.text()).toContain('内存已用 %(含页缓存口径)')
     expect(wrapper.text()).toContain('负载与运行队列')
     expect(wrapper.text()).toContain('TCP 连接与重传')

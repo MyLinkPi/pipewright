@@ -75,7 +75,7 @@ export default {
   smtpPasswordPlaceholder: 'Paste SMTP password…',
 
   placeholderTypeHint:
-    'This channel type can be saved this release, but sending is not yet implemented (testing returns not_implemented). Support is planned for a future version.',
+    'This channel type currently supports saving its config only; sending is not yet implemented. "Send test" will report that it is unsupported — support is planned for a future version.',
 
   enableChannel: 'Enable Channel',
   enableChannelDesc: 'When disabled, the channel does not send but its config is kept',
@@ -125,11 +125,11 @@ export default {
   deletedChannel: '(deleted channel)',
 
   evBuildSucceeded: 'Build Succeeded',
-  evBuildSucceededDesc: 'Run completed successfully',
+  evBuildSucceededDesc: 'Fires when a pipeline run finishes successfully and produces results',
   evBuildFailed: 'Build Failed',
-  evBuildFailedDesc: 'Run failed',
+  evBuildFailedDesc: 'Fires when a pipeline run ends due to a build or step failure',
   evDeploySucceeded: 'Deploy Succeeded',
-  evDeploySucceededDesc: 'Deployment completed',
+  evDeploySucceededDesc: 'Fires after all targets deploy successfully',
   evDeployFailed: 'Deploy Failed',
   evDeployFailedDesc: 'Some targets failed',
   evRollback: 'Rollback',

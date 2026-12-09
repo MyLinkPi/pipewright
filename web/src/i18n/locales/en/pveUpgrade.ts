@@ -137,7 +137,7 @@ export default {
   preflightRunning: 'Preflight running (may take minutes)…',
   preflightTitle: 'Preflight report',
   preflightAt: 'Preflight time',
-  preflightBlocked: 'Preflight failed: fix FAIL items and retry',
+  preflightBlocked: 'Preflight failed: fix the "Fail" items and retry',
   preflightPass: 'Preflight passed',
   clusterChecks: 'Cluster checks',
   nodeChecks: 'Node checks',

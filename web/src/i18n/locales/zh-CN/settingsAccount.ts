@@ -22,7 +22,7 @@ export default {
   unknownError: '未知错误',
 
   sessionsTitle: '活跃会话',
-  sessionsSub: '服务端会话(7 天滑动过期)。可注销任意会话立即登出对应设备。',
+  sessionsSub: '会话保存在服务端,7 天内无活动自动过期。可注销任意会话,立即登出对应设备。',
   errLoadSessions: '无法加载会话',
   retry: '重试',
   emptyTitle: '暂无活跃会话',

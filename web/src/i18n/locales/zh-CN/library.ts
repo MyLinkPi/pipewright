@@ -53,8 +53,8 @@ export default {
   groupNamePlaceholder: '如 prod-shared-env',
   groupDescPlaceholder: '这组变量的用途',
   selectCredential: '选择凭据…',
-  secretToggleOn: '保险库 secret(点击切回明文)',
-  secretToggleOff: '明文(点击切为 secret)',
+  secretToggleOn: '保险库密文(点击切回明文)',
+  secretToggleOff: '明文(点击转为保险库密文)',
 
   // ─── custom-node editor ────────────────────────────────────────
   editNode: '编辑自定义节点',

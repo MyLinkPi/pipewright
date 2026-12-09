@@ -39,7 +39,7 @@ export default {
   deleteTitle: '删除备份?',
   deleteBody: '将删除 {name} 的记录与磁盘文件,不可恢复。',
   deleteGo: '删除',
-  restoreNote: '外部 PostgreSQL 协议备份不含函数/触发器/扩展;外部 Redis 不支持远程备份。',
+  restoreNote: '经网络协议直连备份的外部 PostgreSQL 实例:备份仅含表结构/索引/数据,不含函数、触发器与扩展;外部 Redis 实例不支持远程备份。',
   errLoadConfig: '读取备份配置失败',
   errSaveConfig: '保存备份配置失败',
   errRun: '备份失败',

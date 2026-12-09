@@ -90,7 +90,7 @@ export default {
   modeHint_dynamic: '动态转发(-D):本机监听端口充 SOCKS5 入口,目标地址由远端解析(等价 ssh -D)。',
   fieldBindHost: '监听地址',
   fieldBindPort: '监听端口',
-  bindHint: '端口 0 = 自动分配(实际端口在运行态显示)。local/dynamic 默认 127.0.0.1,防代理裸奔。',
+  bindHint: '端口 0 = 自动分配(实际端口在运行态显示)。local/dynamic 默认 127.0.0.1,避免监听端口意外暴露到外网。',
   fieldDestHost: '目标地址',
   fieldDestPort: '目标端口',
   destHintLocal: '目标地址从目标主机(ssh 服务端)可达,如内网数据库地址。',

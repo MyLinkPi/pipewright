@@ -90,7 +90,7 @@ export default {
   modeHint_dynamic: 'Dynamic forward (-D): the local port acts as a SOCKS5 entry; target hostnames are resolved on the remote side (same as ssh -D).',
   fieldBindHost: 'Bind address',
   fieldBindPort: 'Bind port',
-  bindHint: 'Port 0 = auto-assign (the actual port shows in runtime state). local/dynamic default to 127.0.0.1 to keep the proxy private.',
+  bindHint: 'Port 0 = auto-assign (the actual port shows in runtime state). local/dynamic default to 127.0.0.1 so the listening port is not accidentally exposed to the outside.',
   fieldDestHost: 'Destination',
   fieldDestPort: 'Dest port',
   destHintLocal: 'The destination must be reachable from the SSH target host, e.g. an internal database address.',

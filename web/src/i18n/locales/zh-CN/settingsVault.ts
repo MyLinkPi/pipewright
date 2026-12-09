@@ -1,7 +1,7 @@
 export default {
   registryUsername: '镜像仓库用户名',
   registryPassword: '密码或 Token',
-  registryUsernameOptional: '可选，留空兼容旧 Token',
+  registryUsernameOptional: '可选。凭据本身没有用户名(如仅用 Token 登录)时留空;填写后与密码组合用于 docker login',
   invalidRegistryUsername: '用户名不能包含冒号或控制字符',
   title: '凭据保险库',
   desc: '所有密钥经 NaCl secretbox 加密后存于本实例,落库即掩码;查看明文需在此页显式操作并留审计。流水线按作用域引用,绝不进日志或诊断上下文。',
@@ -86,7 +86,7 @@ export default {
   secretPlaceholderToken: '粘贴令牌内容…',
   secretPlaceholderGitHttp: '输入 Git HTTPS 密码或 Token…',
   hintSshPassword: 'SSH 登录用户名在「登记服务器」时填写;此处仅存密码。写入后不可读出,仅展示掩码。',
-  hintSudoPassword: "仅当登录用户非 root 且无免密 sudo 时用于提权(如平台 HTTPS 写 /etc/nginx);密码经 stdin 喂入,绝不回显。",
+  hintSudoPassword: "仅当登录用户非 root 且无免密 sudo 时用于提权(如平台 HTTPS 写 /etc/nginx);密码经 stdin 传入,绝不回显。",
   hintSecret: '密钥写入后不可读出，界面仅展示掩码值',
   hintGitHttp: '用于 Git HTTPS 登录：可填写账号密码，也可填写 Personal Access Token。写入后仅展示掩码。',
 

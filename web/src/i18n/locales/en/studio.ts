@@ -99,7 +99,7 @@ export default {
   defaultCategory: 'Custom',
 
   // ─── bottom: compiled output ───────────────────────────────────
-  compiledTitle: 'Compiled output · templated node config (backend runs it as-is)',
+  compiledTitle: 'Compiled output · templated-type node config (backend executes it as-is)',
   undeclaredWarn: '⚠ Steps reference unpromoted parameters: {refs} (kept as-is, not editable per instance)',
   compiledComment: '# templated custom node config — backend runs it in a container after renderTemplate({open})',
   compiledEmpty: '(No steps yet)',
