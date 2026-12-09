@@ -99,6 +99,8 @@ func commentArgs() []string { return []string{"-m", "comment", "--comment", rule
 // 命中端口的流量 ESTABLISHED → 放行网段 ACCEPT → DROP;未命中端口 RETURN 回 INPUT;
 // lo 全放行(本机可信)。ESTABLISHED 首位保证应用动作本身不断管理员已建立的会话
 // (被锁外时旧会话仍可进 UI 执行回退/禁用,只是无法通过确认门)。
+// 生效端口集为空(全部端口被运行时保留,如保护集仅 443 且 mesh wss 443 开启)时,
+// 跳过全部端口命中规则 —— 链退化为纯 passthrough(multiport 空端口列表是非法参数)。
 func inputChainRules(bin string, ports []int, cidrs []string) [][]string {
 	cmds := [][]string{
 		{bin, "-N", chainInput},
@@ -107,12 +109,16 @@ func inputChainRules(bin string, ports []int, cidrs []string) [][]string {
 	hit := func(extra ...string) []string {
 		return append([]string{bin, "-A", chainInput, "-p", "tcp", "-m", "multiport", "--dports", joinPorts(ports)}, extra...)
 	}
-	cmds = append(cmds, hit("-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
-	cmds = append(cmds, []string{bin, "-A", chainInput, "-i", "lo", "-j", "ACCEPT"})
-	for _, c := range cidrs {
-		cmds = append(cmds, hit("-s", c, "-j", "ACCEPT"))
+	if len(ports) > 0 {
+		cmds = append(cmds, hit("-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"))
 	}
-	cmds = append(cmds, hit("-j", "DROP"))
+	cmds = append(cmds, []string{bin, "-A", chainInput, "-i", "lo", "-j", "ACCEPT"})
+	if len(ports) > 0 {
+		for _, c := range cidrs {
+			cmds = append(cmds, hit("-s", c, "-j", "ACCEPT"))
+		}
+		cmds = append(cmds, hit("-j", "DROP"))
+	}
 	cmds = append(cmds, []string{bin, "-A", chainInput, "-j", "RETURN"})
 	return cmds
 }
@@ -120,11 +126,15 @@ func inputChainRules(bin string, ports []int, cidrs []string) [][]string {
 // dockerChainRules 生成 DOCKER-USER 侧专用链规则:命中端口的转发流量 ESTABLISHED/
 // 放行网段 RETURN(继续走 docker 自己的链),其余 DROP;未命中端口一律 RETURN。
 // 容器发布端口的流量走 FORWARD 不走 INPUT,必须在此链限制;本机进程 push registry
-// 的流量不经 FORWARD,不受影响。
+// 的流量不经 FORWARD,不受影响。空端口集同样跳过命中规则(见 inputChainRules)。
 func dockerChainRules(bin string, ports []int, cidrs []string) [][]string {
 	cmds := [][]string{
 		{bin, "-N", chainDocker},
 		{bin, "-F", chainDocker},
+	}
+	if len(ports) == 0 {
+		cmds = append(cmds, []string{bin, "-A", chainDocker, "-j", "RETURN"})
+		return cmds
 	}
 	hit := func(extra ...string) []string {
 		return append([]string{bin, "-A", chainDocker, "-p", "tcp", "-m", "multiport", "--dports", joinPorts(ports)}, extra...)
@@ -230,8 +240,16 @@ func dockerUserChainExists(ctx context.Context, h Host, p privilege, bin string)
 
 // applyRules 全量收敛一套规则(v4 INPUT + v4 DOCKER-USER + v6 INPUT),返回人话 notes
 // (如「DOCKER-USER 不存在,容器发布端口未限制」「ip6tables 缺失,IPv6 未限制」)。
-// 任一硬步骤失败即返回错误(调用方负责清理回滚)。
+// 任一硬步骤失败即返回错误(调用方负责清理回滚)。入口处先经 effectivePorts 排除
+// 运行时保留端口(mesh wss 443)—— 所有写规则路径(Apply/Rollback 重放/Reapply/
+// 保活断言重放)共用此排除,内核态与存储快照由此解耦。
 func (s *service) applyRules(ctx context.Context, ports []int, cidrs []string) ([]string, error) {
+	// 保留命中留痕:只在真正写规则时记(端口归属切换是低频管理动作;保活断言路径只
+	// 比对指纹不写规则,不会走到这里,故不会每拍刷日志)。
+	if dropped := s.excludedPorts(ports); len(dropped) > 0 {
+		logLine("端口 %v 由 mesh 占用,本次保护集排除(生效端口:%v)", dropped, s.effectivePorts(ports))
+	}
+	ports = s.effectivePorts(ports)
 	d := s.detect(ctx)
 	if d.Iptables == "" {
 		return nil, ErrNoIptables
@@ -280,6 +298,8 @@ func (s *service) applyRules(ctx context.Context, ports []int, cidrs []string) (
 	} else {
 		notes = append(notes, "未找到 ip6tables,IPv6 入口未限制")
 	}
+	// 成功收敛后记录生效集指纹(保活断言比对:ReservedPorts 变化即重放,见 assertRules)。
+	s.lastEffKey = fmt.Sprintf("%v|%v", ports, cidrs)
 	return notes, nil
 }
 
@@ -310,8 +330,9 @@ func (s *service) cleanupRules(ctx context.Context) error {
 	return firstErr
 }
 
-// assertRules 断言固化版规则仍在位(KeepAlive 每分钟一拍):只查各挂钩(-C,与端口
-// 无关);任一漂移(机器重启/人工 iptables -F)即整套重放。
+// assertRules 断言固化版规则仍在位(KeepAlive 每分钟一拍):查各挂钩(-C,与端口
+// 无关)+ 生效集指纹(ReservedPorts 变化,如 mesh wss 443 开关);任一漂移(机器
+// 重启/人工 iptables -F/端口归属切换)即整套重放。
 func (s *service) assertRules(ctx context.Context, ports []int, cidrs []string) error {
 	d := s.detect(ctx)
 	if d.Iptables == "" {
@@ -333,6 +354,9 @@ func (s *service) assertRules(ctx context.Context, ports []int, cidrs []string) 
 	}
 	if d.Ip6tables != "" {
 		check(d.Ip6tables, "INPUT", inputHookRule(d.Ip6tables))
+	}
+	if eff := fmt.Sprintf("%v|%v", s.effectivePorts(ports), cidrs); eff != s.lastEffKey {
+		drifted = true
 	}
 	if !drifted {
 		return nil

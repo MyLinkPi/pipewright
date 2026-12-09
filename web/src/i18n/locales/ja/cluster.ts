@@ -194,6 +194,7 @@ export default {
     fwStatusActive: "✅ 確定済み(再起動後も維持)",
     fwLblPorts: "ポート:",
     fwLblCidrs: "許可:",
+    fwExcluded: "{ports} はクラスターの wss リッスンが使用中のためファイアウォール保護の対象外です(保護セットから自動除外)",
     fwRemainHint: "{min} 分以内に確認しないと自動ロールバック(再起動でも同様)",
     fwConfirmAllowedHint:
       "現在のアクセス元 {ip} は許可セット内です。確定できます。",

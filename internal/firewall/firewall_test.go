@@ -495,3 +495,159 @@ func mapToStrings(in []int) []string {
 	}
 	return out
 }
+
+// TestApplyReservesMeshWss443 核心联动语义:ReservedPorts 命中(mesh wss 443 开启)时,
+// 内核规则按排除后的生效端口集生成(443 不再 DROP),而草稿/固化快照保留用户原值
+// (关闭 wss 443 后重放即恢复保护)。
+func TestApplyReservesMeshWss443(t *testing.T) {
+	linuxEnv(t)
+	f := &fakeHost{}
+	db := storetest.OpenDB(t)
+	reserved := false
+	svc := New(db, Options{Host: f, SelfIP: func() string { return "10.126.126.7" },
+		ReservedPorts: func() []int {
+			if reserved {
+				return []int{443}
+			}
+			return nil
+		}})
+
+	// wss 443 关闭:默认集全量保护(443 在内)。
+	if _, err := svc.Apply(context.Background()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !hasCmd(f, []string{"iptables", "-A", chainInput, "-p", "tcp", "-m", "multiport", "--dports", "80,443,5000,5001,8080", "-j", "DROP"}) {
+		t.Fatalf("关闭时应保护含 443 的全量集: %v", f.calls)
+	}
+	if _, err := svc.Confirm(context.Background(), "127.0.0.1"); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+
+	// wss 443 开启:Reapply 后生效集排除 443;固化快照不变。
+	reserved = true
+	f.calls = nil
+	st, err := svc.Reapply(context.Background())
+	if err != nil {
+		t.Fatalf("Reapply: %v", err)
+	}
+	if joinInts(st.ConfirmedPorts) != "80,443,5000,5001,8080" {
+		t.Fatalf("固化快照应保留用户原值: %v", st.ConfirmedPorts)
+	}
+	if !hasCmd(f, []string{"iptables", "-A", chainInput, "-p", "tcp", "-m", "multiport", "--dports", "80,5000,5001,8080", "-j", "DROP"}) {
+		t.Fatalf("开启后生效集应排除 443: %v", f.calls)
+	}
+	assertNoPortInRules(t, f.calls, 443)
+	// 回显口径:固化快照保留原值,但 ExcludedPorts 如实报告 443 未受保护(UI 据此标注)。
+	if got, err := svc.ExcludedPorts(context.Background()); err != nil || joinInts(got) != "443" {
+		t.Fatalf("ExcludedPorts = %v err=%v, want [443]", got, err)
+	}
+
+	// 关闭:再次 Reapply 恢复含 443 的保护(端口归属交还防火墙)。
+	reserved = false
+	f.calls = nil
+	if _, err := svc.Reapply(context.Background()); err != nil {
+		t.Fatalf("Reapply back: %v", err)
+	}
+	if !hasCmd(f, []string{"iptables", "-A", chainInput, "-p", "tcp", "-m", "multiport", "--dports", "80,443,5000,5001,8080", "-j", "DROP"}) {
+		t.Fatalf("关闭后应恢复含 443 的保护集: %v", f.calls)
+	}
+	if got, err := svc.ExcludedPorts(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("关闭后 ExcludedPorts 应为空: %v err=%v", got, err)
+	}
+}
+
+// assertNoPortInRules 断言所有写规则命令(-A)的 --dports 列表都不含 port。命令形态为
+// [bin, -A, chain, ...](fakeHost 把 name 放在首位),且至少要见到一条带 --dports 的
+// 规则,避免断言空转。
+func assertNoPortInRules(t *testing.T, calls [][]string, port int) {
+	t.Helper()
+	want := strconv.Itoa(port)
+	saw := false
+	for _, c := range calls {
+		if len(c) < 3 || c[1] != "-A" {
+			continue
+		}
+		for i := 2; i < len(c)-1; i++ {
+			if c[i] != "--dports" {
+				continue
+			}
+			saw = true
+			for _, p := range strings.Split(c[i+1], ",") {
+				if p == want {
+					t.Fatalf("规则命令不应再含端口 %s: %v", want, c)
+				}
+			}
+		}
+	}
+	if !saw {
+		t.Fatalf("未见到任何带 --dports 的规则命令,断言空转: %v", calls)
+	}
+}
+
+// TestAssertRulesReservedDrift 保活断言的生效集指纹:挂钩未漂移但 ReservedPorts 变化
+// (开关翻转后重放失败/平台重启)时,断言仍要触发重放,否则旧 DROP 一直留在内核。
+func TestAssertRulesReservedDrift(t *testing.T) {
+	linuxEnv(t)
+	f := &fakeHost{resultFor: func(cmd []string) *cmdRes {
+		// 挂钩校验一律「在位」(-C exit 0):让生效集指纹成为唯一漂移源。
+		if len(cmd) >= 2 && cmd[1] == "-C" {
+			return &cmdRes{code: 0}
+		}
+		return nil
+	}}
+	db := storetest.OpenDB(t)
+	reserved := false
+	svc := New(db, Options{Host: f, SelfIP: func() string { return "10.126.126.7" },
+		ReservedPorts: func() []int {
+			if reserved {
+				return []int{443}
+			}
+			return nil
+		}})
+	if _, err := svc.Apply(context.Background()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, err := svc.Confirm(context.Background(), "127.0.0.1"); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+
+	// 挂钩在位但保留集变化 → 仅凭指纹漂移也应重放。
+	f.calls = nil
+	reserved = true
+	svc.(*service).assertRules(context.Background(), []int{80, 443, 5000, 5001, 8080}, []string{"10.126.126.0/24"})
+	if !hasCmd(f, []string{"iptables", "-A", chainInput, "-p", "tcp", "-m", "multiport", "--dports", "80,5000,5001,8080", "-j", "DROP"}) {
+		t.Fatalf("保留集变化应触发重放(排除 443): %v", f.calls)
+	}
+
+	// 无变化 + 挂钩在位 → 不重放(指纹一致)。
+	f.calls = nil
+	svc.(*service).assertRules(context.Background(), []int{80, 443, 5000, 5001, 8080}, []string{"10.126.126.0/24"})
+	for _, c := range f.calls {
+		if len(c) > 1 && (c[1] == "-F" || c[1] == "-A") {
+			t.Fatalf("指纹一致时不应重放规则: %v", c)
+		}
+	}
+}
+
+// TestInputChainRulesEmptyPorts 生效端口集为空(保护集仅 443 且被保留)时,链退化为
+// passthrough:无 multiport 空列表非法参数,无 DROP。
+func TestInputChainRulesEmptyPorts(t *testing.T) {
+	cmds := inputChainRules("iptables", nil, []string{"10.0.0.0/24"})
+	sawLo, sawReturn := false, false
+	for _, c := range cmds {
+		for _, a := range c {
+			if a == "multiport" || a == "DROP" {
+				t.Fatalf("空端口集不应生成端口命中/DROP 规则: %v", c)
+			}
+		}
+		if len(c) >= 6 && c[1] == "-A" && c[4] == "lo" {
+			sawLo = true
+		}
+		if len(c) >= 3 && c[1] == "-A" && c[len(c)-1] == "RETURN" {
+			sawReturn = true
+		}
+	}
+	if !sawLo || !sawReturn {
+		t.Fatalf("空集链应保留 lo ACCEPT 与 RETURN: %v", cmds)
+	}
+}

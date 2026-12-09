@@ -189,6 +189,7 @@ export default {
     fwStatusActive: "✅ 已固化(跨重啟自動保持)",
     fwLblPorts: "端口:",
     fwLblCidrs: "放行:",
+    fwExcluded: "{ports} 由叢集 wss 監聽佔用,未受防火牆保護(已自動從保護集排除)",
     fwRemainHint: "{min} 分鐘內未確認將自動回退(機器重啟同樣回退)",
     fwConfirmAllowedHint: "當前來源 {ip} 在放行集內,可以確認固化。",
     fwConfirmBlockedHint:

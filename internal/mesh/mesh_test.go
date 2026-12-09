@@ -252,3 +252,33 @@ func TestSaveSettingsEnableExitNode(t *testing.T) {
 		t.Fatal("应能关闭")
 	}
 }
+
+// TestReservesWss443 验证 443 归属判定:仅当 wss 443 开启且托管进程确会运行(集群
+// 启用 + 托管模式 + 网络名非空)时为真 —— 集群停用/外部模式/无网络名时进程不跑,
+// 443 必须留在防火墙保护集内。
+func TestReservesWss443(t *testing.T) {
+	on := &Settings{Enabled: true, EasyTierMode: ModeManaged, NetworkName: "net", ListenWss443: true}
+	cases := []struct {
+		name string
+		mut  func(*Settings)
+		want bool
+	}{
+		{"全条件满足", func(*Settings) {}, true},
+		{"wss 443 关闭", func(s *Settings) { s.ListenWss443 = false }, false},
+		{"集群停用", func(s *Settings) { s.Enabled = false }, false},
+		{"外部模式", func(s *Settings) { s.EasyTierMode = ModeExternal }, false},
+		{"网络名为空", func(s *Settings) { s.NetworkName = "" }, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st := *on
+			c.mut(&st)
+			if got := ReservesWss443(&st); got != c.want {
+				t.Fatalf("ReservesWss443 = %v, want %v", got, c.want)
+			}
+		})
+	}
+	if ReservesWss443(nil) {
+		t.Fatal("nil 设置应为 false")
+	}
+}

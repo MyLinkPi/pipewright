@@ -194,6 +194,7 @@ export default {
     fwStatusActive: "✅ Consolidado (persiste tras reinicios)",
     fwLblPorts: "Puertos:",
     fwLblCidrs: "Permitido:",
+    fwExcluded: "{ports} lo usa el listener wss del clúster y NO está protegido por el firewall (excluido automáticamente)",
     fwRemainHint:
       "Se revierte automáticamente si no se confirma en {min} min (un reinicio también)",
     fwConfirmAllowedHint:

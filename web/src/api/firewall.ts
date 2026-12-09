@@ -50,6 +50,10 @@ export interface FirewallStatus {
   sourceIp: string;
   /** Whether sourceIp can pass the confirm gate right now (pending only). */
   confirmAllowed: boolean;
+  /** Ports of the live snapshot (pending/confirmed) that are NOT protected because a runtime
+   *  owner holds them (e.g. the cluster wss listener on 443). They stay listed in the snapshot
+   *  (the stored value is kept) — the banner must flag them as unprotected. Always an array. */
+  excludedPorts: number[];
 }
 
 export function getFirewallStatus(): Promise<FirewallStatus> {

@@ -107,6 +107,15 @@ type Settings struct {
 	HasKey    bool
 }
 
+// ReservesWss443 报告给定设置下 443 是否归本节点托管的 easytier-core 所有(以 wss
+// 监听):ListenWss443 开启,且托管进程确会运行(集群启用 + 托管模式 + 网络名非空,
+// 与 cmd 侧 reconcile 拉起进程的条件一致)。集群防火墙据此把 443 从保护集运行时
+// 排除 —— 集群停用/切外部模式时进程不跑,443 须交还防火墙保护。
+func ReservesWss443(st *Settings) bool {
+	return st != nil && st.ListenWss443 && st.Enabled &&
+		st.EasyTierMode == ModeManaged && st.NetworkName != ""
+}
+
 // SaveSettingsInput 是保存本节点配置的入参;密钥类字段经专用方法轮换,不在此携带。
 type SaveSettingsInput struct {
 	Name          *string

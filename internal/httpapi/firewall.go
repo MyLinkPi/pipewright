@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -62,11 +63,15 @@ type firewallStatusDTO struct {
 	SourceIP string `json:"sourceIp"`
 	// ConfirmAllowed 报告该真实来源当前能否通过确认门(仅 pending 有意义)。
 	ConfirmAllowed bool `json:"confirmAllowed"`
+	// ExcludedPorts 是当前阶段生效快照中被运行时保留项排除出保护的端口(如集群 wss
+	// 443 监听占用 443):它们仍列在 pending/confirmed 的端口列表里(快照保留原值),
+	// 但实际不受限制 —— UI 须据此标注,恒为数组(无则为 [])。
+	ExcludedPorts []int `json:"excludedPorts"`
 }
 
 // toFirewallStatusDTO 组装响应体。fw 为 nil 不可达(路由已挡);d 为探测快照;realIP 为
-// 本次请求的真实来源。
-func toFirewallStatusDTO(st *firewall.State, d *firewall.DetectInfo, realIP string, allowed bool) firewallStatusDTO {
+// 本次请求的真实来源;excluded 为当前未受保护的保留端口(见 fwExcludedPorts)。
+func toFirewallStatusDTO(st *firewall.State, d *firewall.DetectInfo, realIP string, allowed bool, excluded []int) firewallStatusDTO {
 	t := func(v time.Time) string {
 		if v.IsZero() {
 			return ""
@@ -92,7 +97,18 @@ func toFirewallStatusDTO(st *firewall.State, d *firewall.DetectInfo, realIP stri
 			IsRoot: d.IsRoot, SudoOk: d.SudoOk, Notes: d.Notes,
 		},
 		SourceIP: realIP, ConfirmAllowed: allowed,
+		ExcludedPorts: append([]int{}, excluded...),
 	}
+}
+
+// fwExcludedPorts 取当前未受保护的保留端口(恒为数组)。查询失败按空处理:这只是状态
+// 标注,不该让整个防火墙状态接口失败。
+func fwExcludedPorts(ctx context.Context, fw firewall.Service) []int {
+	p, err := fw.ExcludedPorts(ctx)
+	if err != nil {
+		return []int{}
+	}
+	return append([]int{}, p...)
 }
 
 // writeFirewallError 把领域错误映射为契约错误码/状态码(照 writePlatformHTTPSError 风格)。
@@ -141,7 +157,7 @@ func makeGetFirewallStatusHandler(fw firewall.Service) http.HandlerFunc {
 			writeFirewallError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, allowed))
+		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, allowed, fwExcludedPorts(r.Context(), fw)))
 	}
 }
 
@@ -201,7 +217,7 @@ func makeApplyFirewallHandler(fw firewall.Service, aud audit.Recorder) http.Hand
 		})
 		ip := clientIP(r)
 		allowed, _ := fw.AllowsConfirm(r.Context(), ip)
-		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, allowed))
+		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, allowed, fwExcludedPorts(r.Context(), fw)))
 	}
 }
 
@@ -228,7 +244,7 @@ func makeConfirmFirewallHandler(fw firewall.Service, aud audit.Recorder) http.Ha
 			Actor: auditActor, Action: auditActionFirewallConfirm, TargetType: auditTargetFirewall,
 			TargetID: "-", Detail: map[string]any{"ok": true, "sourceIp": ip, "ports": st.ConfirmedPorts, "cidrs": st.ConfirmedCIDRs}, IP: ip,
 		})
-		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, false))
+		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, false, fwExcludedPorts(r.Context(), fw)))
 	}
 }
 
@@ -255,7 +271,7 @@ func makeRollbackFirewallHandler(fw firewall.Service, aud audit.Recorder) http.H
 		})
 		ip := clientIP(r)
 		allowed, _ := fw.AllowsConfirm(r.Context(), ip)
-		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, allowed))
+		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), ip, allowed, fwExcludedPorts(r.Context(), fw)))
 	}
 }
 
@@ -280,6 +296,6 @@ func makeDisableFirewallHandler(fw firewall.Service, aud audit.Recorder) http.Ha
 			Actor: auditActor, Action: auditActionFirewallDisable, TargetType: auditTargetFirewall,
 			TargetID: "-", Detail: map[string]any{"ok": true}, IP: clientIP(r),
 		})
-		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), clientIP(r), false))
+		writeJSON(w, http.StatusOK, toFirewallStatusDTO(st, fw.Detect(r.Context()), clientIP(r), false, fwExcludedPorts(r.Context(), fw)))
 	}
 }

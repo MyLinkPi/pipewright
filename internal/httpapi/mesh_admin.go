@@ -10,6 +10,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/huangchengsir/pipewright/internal/audit"
+	"github.com/huangchengsir/pipewright/internal/firewall"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/mesh/easytier"
 	"github.com/huangchengsir/pipewright/internal/project"
@@ -37,6 +39,9 @@ type meshAdminDeps struct {
 	// switcher 是 Secure Mode 全集群统一开关协调器(nil = 相关端点 503 降级;
 	// 单节点集群仍可用 —— 只剩本端自翻转路径)。装配层经 WithModeSwitcher 注入。
 	switcher *mesh.ModeSwitcher
+	// firewall 是集群防火墙(nil = wss 443 开关翻转后不联动重放)。装配层经
+	// WithFirewallGuard 注入;mesh 设置保存方在 ListenWss443 翻转后调用 Reapply。
+	firewall firewall.Service
 }
 
 // meshRuntimeView 是集群页运行时视图(由 cmd 装配的运行时循环实现;nil → 空态降级)。
@@ -107,6 +112,13 @@ func (d meshAdminDeps) WithModeSwitcher(sw *mesh.ModeSwitcher) meshAdminDeps {
 	return d
 }
 
+// WithFirewallGuard 注入集群防火墙(wss 443 监听开关联动:翻转后立即重放规则,
+// 443 的保护/排除即刻切换;nil = 不联动)。
+func (d meshAdminDeps) WithFirewallGuard(fw firewall.Service) meshAdminDeps {
+	d.firewall = fw
+	return d
+}
+
 // meshServices 返回 mesh 服务(未装配集群时为 nil;供挂在受保护组的只读端点取用,
 // 如 webhook-endpoints 的可选环境地址列表)。
 func (o *options) meshServices() mesh.Service {
@@ -119,7 +131,7 @@ func (o *options) meshServices() mesh.Service {
 // mountMeshAdmin 把管理面端点挂进受保护 /api 组(路径前缀 /mesh;admin 组内)。
 func mountMeshAdmin(ar chi.Router, d meshAdminDeps) {
 	ar.Get("/mesh/settings", makeMeshSettingsGetHandler(d.mesh))
-	ar.Put("/mesh/settings", makeMeshSettingsPutHandler(d.mesh, d.audit))
+	ar.Put("/mesh/settings", makeMeshSettingsPutHandler(d.mesh, d.audit, d.firewall))
 	// 443 可绑定性探测(设置界面勾选 wss 443 时的即时预检;与 PUT 守卫同一探测)。
 	ar.Get("/mesh/wss443-check", makeMeshWss443CheckHandler())
 	ar.Get("/mesh/acl", makeMeshACLGetHandler(d.mesh))
@@ -369,6 +381,15 @@ func makeMeshSettingsGetHandler(svc mesh.Service) http.HandlerFunc {
 // probeTCPPort 是端口探测的可替换入口(生产指向 easytier.ProbeTCP;测试打桩覆盖)。
 var probeTCPPort = easytier.ProbeTCP
 
+// firewallReapply 是防火墙重放的可替换入口(生产直调 fw.Reapply;测试打桩覆盖)。
+var firewallReapply = func(ctx context.Context, fw firewall.Service) error {
+	if fw == nil {
+		return nil
+	}
+	_, err := fw.Reapply(ctx)
+	return err
+}
+
 // makeMeshWss443CheckHandler 探测本机 443 可绑定性(占用时 best-effort 带占用进程)。
 func makeMeshWss443CheckHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -381,7 +402,7 @@ func makeMeshWss443CheckHandler() http.HandlerFunc {
 	}
 }
 
-func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.HandlerFunc {
+func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder, fw firewall.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusServiceUnavailable, "internal", "集群服务未初始化")
@@ -409,16 +430,19 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.Handl
 			writeError(w, http.StatusBadRequest, "invalid_body", "请求体不是合法 JSON")
 			return
 		}
-		// wss 443 预检守卫:翻转 false→true 时探测端口,不可绑定(被 Web/Nginx 占用、
-		// 非 root 无低位端口权限)直接拒绝 —— 否则 easytier-core 绑定失败进入退避重启
-		// 循环。已开启状态下重存其他字段不重复拦截(探测仅是保存时点快照)。
-		if body.ListenWss443 != nil && *body.ListenWss443 {
-			cur, err := svc.Settings(r.Context())
-			if err != nil {
+		// 保存前取当前值(仅当请求携带影响 443 归属的字段时):wss 443 预检守卫与保存后
+		// 的防火墙联动都以「保存前」的状态为基准。
+		var cur *mesh.Settings
+		if body.ListenWss443 != nil || body.Enabled != nil || body.EasyTierMode != nil || body.NetworkName != nil {
+			var err error
+			if cur, err = svc.Settings(r.Context()); err != nil {
 				writeServerError(w, err)
 				return
 			}
-			if !cur.ListenWss443 {
+			// wss 443 预检守卫:翻转 false→true 时探测端口,不可绑定(被 Web/Nginx 占用、
+			// 非 root 无低位端口权限)直接拒绝 —— 否则 easytier-core 绑定失败进入退避重启
+			// 循环。已开启状态下重存其他字段不重复拦截(探测仅是保存时点快照)。
+			if body.ListenWss443 != nil && *body.ListenWss443 && !cur.ListenWss443 {
 				if p := probeTCPPort(443); !p.Available {
 					writeError(w, http.StatusConflict, "wss_443_unavailable", wss443UnavailableMsg(p))
 					return
@@ -440,9 +464,20 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder) http.Handl
 			writeMeshError(w, err)
 			return
 		}
+		// 防火墙联动:443 归属态变化后立即重放集群防火墙规则(归 easytier-core 则从保护集
+		// 排除,否则恢复保护)。判据是保存前后的保留态(mesh.ReservesWss443)而非单个开关:
+		// 停用集群/切外部模式/清空网络名同样会让托管进程停跑,443 须即刻交还防火墙。
+		// 设置已落库,重放失败只记日志不回滚设置 —— 固化(active)阶段 KeepAlive 的生效集
+		// 指纹断言会在下一拍重放自愈(见 firewall.assertRules)。
+		if cur != nil && mesh.ReservesWss443(st) != mesh.ReservesWss443(cur) {
+			if err := firewallReapply(r.Context(), fw); err != nil {
+				log.Printf("[mesh] 443 归属态变化后重放防火墙规则失败(固化阶段将由保活重试): %v", err)
+			}
+		}
 		recordAudit(r.Context(), aud, audit.Entry{
 			Actor: "admin", Action: "mesh_settings_save", TargetType: "mesh_settings", TargetID: st.NodeID,
-			Detail: map[string]any{"enabled": st.Enabled, "easytierMode": st.EasyTierMode},
+			// listenWss443 入审计:该开关经防火墙联动把 443 对公网放开,须可追溯谁开的。
+			Detail: map[string]any{"enabled": st.Enabled, "easytierMode": st.EasyTierMode, "listenWss443": st.ListenWss443},
 			IP:     clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, toMeshSettingsDTO(st))

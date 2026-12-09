@@ -1534,6 +1534,10 @@ onUnmounted(() => {
               {{ fw.confirmed.cidrs.join(", ") || "—" }}</span
             >
           </template>
+          <!-- 443 等端口归集群 wss 监听时不在保护集内(端口列表仍是快照原值),显式标注。 -->
+          <span v-if="fw.excludedPorts?.length" class="warn-text" role="status">{{
+            t("cluster.settings.fwExcluded", { ports: fw.excludedPorts.join(", ") })
+          }}</span>
           <span v-if="fw.statusDetail" class="muted">{{
             fw.statusDetail
           }}</span>

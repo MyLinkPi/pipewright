@@ -1022,14 +1022,13 @@ func main() {
 			return err == nil && mst.Enabled
 		},
 	)
-	meshAdminDeps := httpapi.NewMeshDeps(meshSvc, meshReceiver, meshClient, projectSvc, runSvc, pool, parameterSvc, targetSvc, pipelineSvc, auditRec, pushedStore, webhookReceiver, meshAdvertisePort).
-		WithRuntime(meshRT).WithServiceCatalog(serviceRegSvc).WithSharedBuild(sharedBuildSrv).WithMeshDNS(meshDNSSvc, meshDNSSyncer).
-		WithModeSwitcher(mesh.NewModeSwitcher(meshSvc, meshClient))
-
 	// 集群防火墙访问限制(两步生效):apply 把平台本机端口(默认 80/443/8080/5000/5001,
 	// 8080 取实际监听口)临时限制为仅本机 + mesh 网段可访问;从本机/mesh 访问后 confirm
 	// 固化,此后 KeepAlive 跨重启幂等断言。SelfIP 从 mesh 运行时取(拿不到且无补充网段时
-	// apply 拒绝,宁可不应用不瞎猜网段)。
+	// apply 拒绝,宁可不应用不瞎猜网段)。ReservedPorts:启用 wss 443 监听后 443 归
+	// easytier-core,防火墙生成规则时运行时排除该端口(草稿/固化快照保留原值,关闭后
+	// 重放即恢复保护)—— 否则 DROP 公网 443,wss 入网永远不通。保留态与托管进程的
+	// 运行条件一致(mesh.ReservesWss443):集群停用时进程不跑,443 留在保护集内。
 	firewallSvc := firewall.New(st.DB, firewall.Options{
 		DefaultPorts: []int{80, 443, 5000, 5001, defaultPortFromAddr(cfg.Addr)},
 		SelfIP: func() string {
@@ -1038,7 +1037,17 @@ func main() {
 			}
 			return ""
 		},
+		ReservedPorts: func() []int {
+			mst, err := meshSvc.Settings(context.Background())
+			if err == nil && mesh.ReservesWss443(mst) {
+				return []int{443}
+			}
+			return nil
+		},
 	})
+	meshAdminDeps := httpapi.NewMeshDeps(meshSvc, meshReceiver, meshClient, projectSvc, runSvc, pool, parameterSvc, targetSvc, pipelineSvc, auditRec, pushedStore, webhookReceiver, meshAdvertisePort).
+		WithRuntime(meshRT).WithServiceCatalog(serviceRegSvc).WithSharedBuild(sharedBuildSrv).WithMeshDNS(meshDNSSvc, meshDNSSyncer).
+		WithModeSwitcher(mesh.NewModeSwitcher(meshSvc, meshClient)).WithFirewallGuard(firewallSvc)
 
 	// webhook 集群转发:公网收到本地不存在的 token 时,投递经 mesh 转发给归属环境
 	// (对端按 trigger_allowed 授权;mesh 未启用时转发器自动降级为纯本地)。

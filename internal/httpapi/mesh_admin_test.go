@@ -18,6 +18,7 @@ import (
 
 	"github.com/huangchengsir/pipewright/internal/artifactstore"
 	"github.com/huangchengsir/pipewright/internal/auth"
+	"github.com/huangchengsir/pipewright/internal/firewall"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/mesh/easytier"
 	"github.com/huangchengsir/pipewright/internal/project"
@@ -168,22 +169,47 @@ func TestMeshClientConfigExportSecureMode(t *testing.T) {
 }
 
 // TestMeshSettingsListenWss443 覆盖 wss 443 监听设置链路:PUT/GET 回读、翻转前的
-// 443 探测守卫(不可绑定 409 拒绝、可绑定放行)、已开启状态重存不重复拦截。
+// 443 探测守卫(不可绑定 409 拒绝、可绑定放行)、已开启状态重存不重复拦截、
+// 防火墙重放联动。联动按「443 归属态」是否变化触发(mesh.ReservesWss443):开关翻转、
+// 停用/启用集群都会触发;无关字段保存与被拒绝的保存不触发。
 func TestMeshSettingsListenWss443(t *testing.T) {
-	srv, _, _ := setupCredServer(t)
+	srv, meshSvc, _ := setupCredServer(t)
 	client := newTestClient(t)
 	csrf := loginWithClient(t, client, srv.URL)
 
+	// 集群处于运行态(启用 + 网络名):此时 wss 443 开关才真正改变 443 归属。
+	enabled, netName := true, "mylinkpi-mesh"
+	if _, err := meshSvc.SaveSettings(context.Background(), mesh.SaveSettingsInput{Enabled: &enabled, NetworkName: &netName}); err != nil {
+		t.Fatalf("enable mesh: %v", err)
+	}
+
+	reapplied := 0
+	oldReapply := firewallReapply
+	firewallReapply = func(context.Context, firewall.Service) error {
+		reapplied++
+		return nil
+	}
+	t.Cleanup(func() { firewallReapply = oldReapply })
+
+	putBody := func(body string) *http.Response {
+		t.Helper()
+		return doJSON(t, client, http.MethodPut, srv.URL+"/api/mesh/settings", csrf, body)
+	}
 	put := func(on bool, probe easytier.PortProbe) *http.Response {
 		t.Helper()
 		old := probeTCPPort
 		probeTCPPort = func(int) easytier.PortProbe { return probe }
 		t.Cleanup(func() { probeTCPPort = old })
-		return doJSON(t, client, http.MethodPut, srv.URL+"/api/mesh/settings", csrf,
-			fmt.Sprintf(`{"listenWss443": %t}`, on))
+		return putBody(fmt.Sprintf(`{"listenWss443": %t}`, on))
+	}
+	expectReapplied := func(want int) {
+		t.Helper()
+		if reapplied != want {
+			t.Fatalf("防火墙重放次数 = %d, want %d", reapplied, want)
+		}
 	}
 
-	// 翻转 false→true 且探测不可用:409,设置未落库。
+	// 翻转 false→true 且探测不可用:409,设置未落库,也不触发防火墙重放。
 	resp := put(true, easytier.PortProbe{Available: false, Reason: "in_use", Detail: "nginx(pid 1)"})
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("探测不可用时 status = %d, want 409", resp.StatusCode)
@@ -204,30 +230,67 @@ func TestMeshSettingsListenWss443(t *testing.T) {
 	if get() {
 		t.Fatal("409 拒绝后 listenWss443 不应落库")
 	}
+	expectReapplied(0)
 
-	// 探测通过:保存成功且回读为 true。
-	resp = put(true, easytier.PortProbe{Available: true})
-	defer resp.Body.Close()
+	// 与 443 归属无关的字段保存:不触发防火墙重放。
+	resp = putBody(`{"name": "renamed"}`)
+	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("改名保存 status = %d, want 200", resp.StatusCode)
+	}
+	expectReapplied(0)
+
+	// 探测通过:保存成功且回读为 true;归属态 false→true 触发一次重放。
+	resp = put(true, easytier.PortProbe{Available: true})
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
 		t.Fatalf("探测可用时 status = %d, want 200", resp.StatusCode)
 	}
+	resp.Body.Close()
 	if !get() {
 		t.Fatal("保存成功后 listenWss443 应回读为 true")
 	}
+	expectReapplied(1)
 
-	// 已开启状态下重存 true(其他字段场景):不再探测、不再拦截(探测仅翻转时执行)。
+	// 已开启状态下重存 true(其他字段场景):不再探测、不再拦截(探测仅翻转时执行),
+	// 防火墙重放也不触发(归属态未变化)。
 	resp = put(true, easytier.PortProbe{Available: false, Reason: "in_use"})
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("已开启重存 status = %d, want 200(不重复拦截)", resp.StatusCode)
 	}
+	resp.Body.Close()
+	expectReapplied(1)
 
-	// 关闭恒放行(无探测语义)。
+	// 关闭恒放行(无探测语义),但归属态 true→false 同样触发重放(恢复 443 保护)。
 	resp = put(false, easytier.PortProbe{})
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || get() {
 		t.Fatalf("关闭应直接生效: status=%d", resp.StatusCode)
 	}
+	resp.Body.Close()
+	expectReapplied(2)
+
+	// 再次开启后停用集群:托管进程不再运行,443 须即刻交还防火墙 —— 归属态 true→false,
+	// 即使 listenWss443 本身没变也要重放。
+	resp = put(true, easytier.PortProbe{Available: true})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("再次开启 status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	expectReapplied(3)
+	resp = putBody(`{"enabled": false}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("停用集群 status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	expectReapplied(4)
+
+	// 重新启用集群:归属态 false→true,再重放一次。
+	resp = putBody(`{"enabled": true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("启用集群 status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	expectReapplied(5)
 }
 
 // TestMeshWss443Check 端点回显探测结果(前端勾选时的即时预检数据源)。

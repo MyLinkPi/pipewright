@@ -194,6 +194,7 @@ export default {
     fwStatusActive: "✅ Solidified (persists across reboots)",
     fwLblPorts: "Ports:",
     fwLblCidrs: "Allow:",
+    fwExcluded: "{ports} is used by the cluster wss listener and is NOT firewalled (auto-excluded from protection)",
     fwRemainHint:
       "Reverts automatically if not confirmed within {min} min (a reboot reverts too)",
     fwConfirmAllowedHint:

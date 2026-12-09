@@ -146,6 +146,13 @@ type Service interface {
 	Rollback(ctx context.Context) (*State, error)
 	// Disable 拆除全部规则并复位 off(草稿保留,便于再次启用)。
 	Disable(ctx context.Context) (*State, error)
+	// Reapply 按当前阶段立即重放规则(快照/阶段不变):ReservedPorts 变化(mesh wss 443
+	// 开关)后由设置保存方调用,使端口排除即刻生效,不等下一拍保活。off 阶段无规则在位,
+	// 直接返回状态。
+	Reapply(ctx context.Context) (*State, error)
+	// ExcludedPorts 返回当前阶段生效快照中被运行时保留项排除出保护的端口(off 恒空)。
+	// 快照/草稿保留用户原值,UI 据此标注「列在保护集但实际未保护」的端口。
+	ExcludedPorts(ctx context.Context) ([]int, error)
 	// AllowsConfirm 报告真实来源 IP 是否在 pending 放行集(非 pending 恒 false)。
 	AllowsConfirm(ctx context.Context, ip string) (bool, error)
 	// StartKeepAlive 启动保活循环(阻塞;由 main 以 goroutine 调用):
@@ -163,6 +170,12 @@ type Options struct {
 	// SelfIP 返回 mesh 运行时本节点虚拟 IP(空 = 拿不到;nil 函数同)。由 main 从
 	// mesh runtime 注入;apply 据此推导自动放行网段 <ip>/24。
 	SelfIP func() string
+	// ReservedPorts 返回当前被 mesh 占用的端口(运行时排除项;nil 函数同)。443 在默认
+	// 保护集里的前提是「宿主 nginx 服务平台 Web」——启用 EasyTier wss 443 监听后该端口
+	// 归 easytier-core,继续 DROP 公网 443 会让 wss 入网永远不通(保护集排除的是端口
+	// 归属变化,不是降级:草稿/固化快照保留用户原值,仅生成 iptables 规则时排除,
+	// 关闭 wss 443 后重放即恢复保护)。由 main 从 mesh 设置注入。
+	ReservedPorts func() []int
 }
 
 // service 是 store + Host 支撑的 Service 实现。
@@ -171,11 +184,17 @@ type service struct {
 	host         Host
 	defaultPorts []int
 	selfIP       func() string
+	reserved     func() []int
 
 	// livePending 标记「pending 规则是本进程写入的」:KeepAlive 首拍看到 phase=pending
 	// 而 livePending=false,说明规则是上一次平台运行的遗留(内核规则跨进程存活)→ 主动
 	// 拆掉并重放固化版,即「平台重启回退到未开或上一个固化版本」的落地。
 	livePending atomic.Bool
+
+	// lastEffKey 是最近一次成功写入内核的「生效端口集 ∪ 网段」指纹(进程内)。保活断言
+	// 除挂钩在位外还比对它:ReservedPorts 变化(mesh wss 443 开关)后即使挂钩未漂移也
+	// 要重放,否则旧 DROP 规则一直留在内核里。进程重启首拍指纹为空 → 重放一次(幂等)。
+	lastEffKey string
 
 	// mu 互斥 Apply/Rollback/Disable/KeepAlive 收敛:HTTP 手动动作与后台保活可能并发,
 	// 交错执行 iptables 建链/清链会互相破坏。
@@ -192,7 +211,51 @@ func New(db *sql.DB, opts Options) Service {
 	if len(dp) == 0 {
 		dp = []int{80, 443, 5000, 5001, 8080}
 	}
-	return &service{store: NewStore(db, dp), host: h, defaultPorts: dp, selfIP: opts.SelfIP}
+	return &service{store: NewStore(db, dp), host: h, defaultPorts: dp, selfIP: opts.SelfIP, reserved: opts.ReservedPorts}
+}
+
+// effectivePorts 计算生效端口集:存储端口 − 运行时保留项(mesh wss 443)。纯计算不记
+// 日志 —— 保活断言每拍都会调用它比对指纹,日志只在真正写规则时由 applyRules 打。
+func (s *service) effectivePorts(ports []int) []int {
+	if s.reserved == nil {
+		return ports
+	}
+	rs := s.reserved()
+	if len(rs) == 0 {
+		return ports
+	}
+	drop := make(map[int]struct{}, len(rs))
+	for _, p := range rs {
+		drop[p] = struct{}{}
+	}
+	out := make([]int, 0, len(ports))
+	for _, p := range ports {
+		if _, ok := drop[p]; ok {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// excludedPorts 是 effectivePorts 的补集:存储端口中因运行时保留而未被保护的项
+// (无保留命中返回 nil)。applyRules 据此记日志,ExcludedPorts 据此回显给 UI。
+func (s *service) excludedPorts(ports []int) []int {
+	eff := s.effectivePorts(ports)
+	if len(eff) == len(ports) {
+		return nil
+	}
+	kept := make(map[int]struct{}, len(eff))
+	for _, p := range eff {
+		kept[p] = struct{}{}
+	}
+	var out []int
+	for _, p := range ports {
+		if _, ok := kept[p]; !ok {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // ---------- 草稿 ----------
@@ -352,6 +415,7 @@ func (s *service) Disable(ctx context.Context) (*State, error) {
 		return nil, err
 	}
 	s.livePending.Store(false)
+	s.lastEffKey = "" // 规则已全拆,指纹复位(下次启用按新集记录)
 	return s.store.getOrCreate(ctx)
 }
 
@@ -365,6 +429,52 @@ func (s *service) AllowsConfirm(ctx context.Context, ip string) (bool, error) {
 		return false, nil
 	}
 	return ipAllowed(ip, st.PendingCIDRs), nil
+}
+
+// Reapply 实现 Service:pending/active 各按其快照重放(经 effectivePorts 排除保留端口)。
+// 快照与阶段不动 —— 本方法语义是「让既有意图在新的端口归属下立即生效」,不引入新的
+// 确认门(重放只可能减少 DROP,不存在锁死风险)。
+func (s *service) Reapply(ctx context.Context) (*State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st, err := s.store.getOrCreate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if st.Phase == PhaseOff {
+		return st, nil
+	}
+	if err := s.preconditions(ctx); err != nil {
+		return nil, err
+	}
+	ports, cidrs := st.PendingPorts, st.PendingCIDRs
+	if st.Phase == PhaseActive {
+		ports, cidrs = st.ConfirmedPorts, st.ConfirmedCIDRs
+	}
+	if _, err := s.applyRules(ctx, ports, cidrs); err != nil {
+		_ = s.store.markResult(ctx, resultFailed, truncate(err.Error(), 2000))
+		return nil, fmt.Errorf("%w:%v", ErrApply, trimErr(err))
+	}
+	_ = s.store.markResult(ctx, resultOK, "mesh 端口归属变化,已重放")
+	return s.store.getOrCreate(ctx)
+}
+
+// ExcludedPorts 实现 Service:按当前阶段取生效快照(pending/active),返回其中被运行时
+// 保留项排除的端口;off 阶段无规则在位,恒空。
+func (s *service) ExcludedPorts(ctx context.Context) ([]int, error) {
+	st, err := s.store.getOrCreate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ports []int
+	switch st.Phase {
+	case PhasePending:
+		ports = st.PendingPorts
+	case PhaseActive:
+		ports = st.ConfirmedPorts
+	}
+	return s.excludedPorts(ports), nil
 }
 
 // ---------- 保活 ----------

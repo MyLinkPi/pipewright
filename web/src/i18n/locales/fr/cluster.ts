@@ -196,6 +196,7 @@ export default {
     fwStatusActive: "✅ Consolidé (persiste après redémarrage)",
     fwLblPorts: "Ports :",
     fwLblCidrs: "Autorisé :",
+    fwExcluded: "{ports} est utilisé par l'écouteur wss du cluster et n'est PAS protégé par le pare-feu (exclu automatiquement)",
     fwRemainHint:
       "Annulation automatique si non confirmé sous {min} min (un redémarrage aussi)",
     fwConfirmAllowedHint:

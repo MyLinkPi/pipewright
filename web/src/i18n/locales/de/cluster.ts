@@ -196,6 +196,7 @@ export default {
     fwStatusActive: "✅ Gefestigt (bleibt ueber Reboots hinweg)",
     fwLblPorts: "Ports:",
     fwLblCidrs: "Erlaubt:",
+    fwExcluded: "{ports} wird vom Cluster-wss-Listener belegt und ist NICHT durch die Firewall geschützt (automatisch aus dem Schutz ausgenommen)",
     fwRemainHint:
       "Wird automatisch zurueckgerollt, wenn nicht binnen {min} Min. bestaetigt (Reboot ebenso)",
     fwConfirmAllowedHint:

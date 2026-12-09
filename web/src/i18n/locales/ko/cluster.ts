@@ -193,6 +193,7 @@ export default {
     fwStatusActive: "✅ 확정됨(재부팅 후에도 유지)",
     fwLblPorts: "포트:",
     fwLblCidrs: "허용:",
+    fwExcluded: "{ports}은(는) 클러스터 wss 리스너가 사용 중이므로 방화벽 보호 대상이 아닙니다(보호 집합에서 자동 제외)",
     fwRemainHint: "{min}분 내에 확인하지 않으면 자동 롤백(재부팅 시에도 동일)",
     fwConfirmAllowedHint:
       "현재 접속 원본 {ip} 이(가) 허용 집합 내에 있습니다. 확정할 수 있습니다.",
