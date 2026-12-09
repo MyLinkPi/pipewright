@@ -322,3 +322,29 @@ func TestMeshWss443Check(t *testing.T) {
 		t.Fatalf("wss443-check = %+v, want 不可用+占用详情", out)
 	}
 }
+
+// TestMeshSettingsRelayOnly 轻量回读:PUT 置 relayOnly 后 GET 返回 true(无守卫/
+// 联动语义,与 listenWss443 的归属判定无关)。
+func TestMeshSettingsRelayOnly(t *testing.T) {
+	srv, _, _ := setupCredServer(t)
+	client := newTestClient(t)
+	csrf := loginWithClient(t, client, srv.URL)
+
+	resp := doJSON(t, client, http.MethodPut, srv.URL+"/api/mesh/settings", csrf, `{"relayOnly": true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT relayOnly status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = doJSON(t, client, http.MethodGet, srv.URL+"/api/mesh/settings", csrf, "")
+	defer resp.Body.Close()
+	var out struct {
+		RelayOnly bool `json:"relayOnly"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if !out.RelayOnly {
+		t.Fatal("GET relayOnly 应回读为 true")
+	}
+}

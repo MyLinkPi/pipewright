@@ -35,6 +35,9 @@ export interface MeshSettings {
   /** Extra wss listener on 443 for restricted networks (managed mode only; explicit listeners
    *  narrow the set to tcp/udp 11010 + wss 11012/443). Guarded by a pre-save bind probe. */
   listenWss443: boolean
+  /** Relay-only (--disable-p2p): connect only the configured peers, reach every other node via
+   *  relay — avoids P2P attempts to other nodes' ports that trip restrictive firewalls. */
+  relayOnly: boolean
   /** Secure Mode (v2.6+): Noise XX handshake auth + temp-credential joins. Flipped by the
    *  cluster-wide switch protocol; direct PUT is the recovery hatch only. */
   secureMode: boolean

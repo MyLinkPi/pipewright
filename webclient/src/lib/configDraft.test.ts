@@ -25,6 +25,7 @@ function view(): ConfigView {
       peers: ['tcp://1.2.3.4:11010'],
       virtualIp: '',
       hostname: 'host-a',
+      relayOnly: false,
     },
     routes: ['10.0.0.0/8'],
     socks5: { enabled: true, port: 1080, exitNodes: ['10.126.14.2'] },
@@ -63,6 +64,12 @@ describe('buildJoinPatch', () => {
     expect(buildJoinPatch({ ...base, networkSecret: '' }, base)).toEqual({})
     expect(buildJoinPatch({ ...base, networkSecret: 's3cret' }, base)).toEqual({ networkSecret: 's3cret' })
     expect(buildJoinPatch({ ...base, credential: 'cred' }, base)).toEqual({ credential: 'cred' })
+  })
+
+  it('中转模式翻转才提交,未变不提交', () => {
+    const base = joinDraft(view().join)
+    expect(buildJoinPatch({ ...base, relayOnly: false }, base)).toEqual({})
+    expect(buildJoinPatch({ ...base, relayOnly: true }, base)).toEqual({ relayOnly: true })
   })
 })
 

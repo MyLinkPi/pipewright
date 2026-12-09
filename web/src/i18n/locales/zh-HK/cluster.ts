@@ -127,6 +127,9 @@ export default {
     wss443CheckUnknown: "未知處理程序",
     wss443CheckDenied: "目前使用者無綁定 443 的權限(Linux 需 root)",
     wss443CheckError: "443 探測失敗:{detail}",
+    relayOnly: "中轉模式(僅連接配置的對端)",
+    relayOnlyHint:
+      "不與其他節點打洞直連,所有跨節點流量經已連接的對端中繼 —— 適合受限網絡(向其他節點埠的 P2P 直連會被防火牆識別並斷網)。代價是放棄 p2p 低延遲。",
     clientTitle: "叢集用戶端(Windows 11)",
     clientHint:
       "在 Win11 機器上執行 pwclient 用戶端並匯入下方匯出的設定檔,即可加入叢集網路;用戶端可自由限定本機路由哪些網段。匯出檔含明文網路密鑰,請妥善保管。",

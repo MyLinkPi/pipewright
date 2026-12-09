@@ -170,6 +170,7 @@ type joinView struct {
 	Peers         []string `json:"peers"`
 	VirtualIP     string   `json:"virtualIp"`
 	Hostname      string   `json:"hostname"`
+	RelayOnly     bool     `json:"relayOnly"` // 中转模式:仅连配置对端,其余经中继
 }
 
 func toConfigView(cfg Config) configView {
@@ -196,6 +197,7 @@ func toConfigView(cfg Config) configView {
 			Peers:         nonNil(cfg.Join.Peers),
 			VirtualIP:     cfg.Join.VirtualIP,
 			Hostname:      cfg.Join.Hostname,
+			RelayOnly:     cfg.Join.RelayOnly,
 		},
 		Routes: nonNil(cfg.Routes),
 		Socks5: Socks5Config{
@@ -245,6 +247,7 @@ type ConfigSetRequest struct {
 	Peers             *[]string      `json:"peers"`
 	VirtualIP         *string        `json:"virtualIp"`
 	Hostname          *string        `json:"hostname"`
+	RelayOnly         *bool          `json:"relayOnly"`
 	Routes            *[]string      `json:"routes"`
 	Socks5Enabled     *bool          `json:"socks5Enabled"`
 	Socks5Port        *int           `json:"socks5Port"`
@@ -289,6 +292,9 @@ func (s *ipcServer) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Hostname != nil {
 		cfg.Join.Hostname = *body.Hostname
+	}
+	if body.RelayOnly != nil {
+		cfg.Join.RelayOnly = *body.RelayOnly
 	}
 	if body.Routes != nil {
 		cfg.Routes = *body.Routes

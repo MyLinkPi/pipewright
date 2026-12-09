@@ -408,3 +408,51 @@ func TestNormalizeAliyun(t *testing.T) {
 		t.Fatalf("零值配置应通过且不 ready:%v", err)
 	}
 }
+
+// TestClientArgsRelayOnly 验证中转模式传参:join.relayOnly 开启 → easytier 参数含
+// --disable-p2p true(仅连接配置的对端,其余节点经中继);默认关闭不传。
+func TestClientArgsRelayOnly(t *testing.T) {
+	dir := t.TempDir()
+	rt := NewRuntime(&Store{Path: filepath.Join(dir, "config.yaml")}, dir)
+	rt.newDownloader = nil
+	base := Config{Enabled: true, EasyTier: EasyTierConfig{RPCAddr: "127.0.0.1:15889"},
+		Join: JoinConfig{NetworkName: "n", NetworkSecret: "s", Peers: []string{"tcp://1.1.1.1:11010"}}}
+
+	on := base
+	on.Join.RelayOnly = true
+	args := rt.mainEasyTierConfig(on, "").Args()
+	found := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--disable-p2p" && args[i+1] == "true" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("relayOnly 开启应传 --disable-p2p true:%v", args)
+	}
+
+	args = rt.mainEasyTierConfig(base, "").Args()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--disable-p2p" {
+			t.Fatalf("默认关闭不应传 --disable-p2p:%v", args)
+		}
+	}
+}
+
+// TestStoreRoundtripRelayOnly 配置文件回环:relayOnly 经 Save/Load 不丢。
+func TestStoreRoundtripRelayOnly(t *testing.T) {
+	dir := t.TempDir()
+	st := &Store{Path: filepath.Join(dir, "config.yaml")}
+	cfg := Config{Enabled: true,
+		Join: JoinConfig{NetworkName: "n", NetworkSecret: "s", Peers: []string{"tcp://1.1.1.1:11010"}, RelayOnly: true}}
+	if err := st.Save(cfg); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := st.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !got.Join.RelayOnly {
+		t.Fatalf("relayOnly 回环丢失: %+v", got.Join)
+	}
+}

@@ -344,6 +344,8 @@ type meshSettingsDTO struct {
 	EnableExitNode bool `json:"enableExitNode"`
 	// ListenWss443 额外以 wss 监听 443(受限网络以标准 HTTPS 端口入网;仅 managed 模式)。
 	ListenWss443 bool `json:"listenWss443"`
+	// RelayOnly 中转模式:仅连接配置的对端,其余节点经中继(受限网络防 P2P 直连被断网)。
+	RelayOnly bool `json:"relayOnly"`
 	// SecureMode 本节点是否以 --secure-mode 运行(统一开关协议翻转;直改是恢复舱口)。
 	SecureMode bool `json:"secureMode"`
 	HasSecret  bool `json:"hasSecret"`
@@ -358,6 +360,7 @@ func toMeshSettingsDTO(st *mesh.Settings) meshSettingsDTO {
 		AcceptNetworksCustom: st.AcceptNetworksCustom,
 		EnableExitNode:       st.EnableExitNode,
 		ListenWss443:         st.ListenWss443,
+		RelayOnly:            st.RelayOnly,
 		SecureMode:           st.SecureMode,
 		HasSecret:            st.HasSecret,
 	}
@@ -422,6 +425,7 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder, fw firewal
 			AcceptNetworksCustom *[]string `json:"acceptNetworksCustom"`
 			EnableExitNode       *bool     `json:"enableExitNode"`
 			ListenWss443         *bool     `json:"listenWss443"`
+			RelayOnly            *bool     `json:"relayOnly"`
 			// SecureMode 直改仅作恢复舱口(节点失联错过齐切后手动对齐);常规启停
 			// 走 /mesh/secure-mode/switch 统一协议。
 			SecureMode *bool `json:"secureMode"`
@@ -458,6 +462,7 @@ func makeMeshSettingsPutHandler(svc mesh.Service, aud audit.Recorder, fw firewal
 			AcceptNetworksCustom: body.AcceptNetworksCustom,
 			EnableExitNode:       body.EnableExitNode,
 			ListenWss443:         body.ListenWss443,
+			RelayOnly:            body.RelayOnly,
 			SecureMode:           body.SecureMode,
 		})
 		if err != nil {

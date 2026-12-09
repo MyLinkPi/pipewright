@@ -50,6 +50,7 @@ func TestParseHelpFlags(t *testing.T) {
 			helpFlags{proxyNetwork: "--proxy-network"}},
 		{"两者都没有", "--network-name <NAME>", true, helpFlags{}},
 		{"安全模式", "--secure-mode [<SECURE_MODE>]", true, helpFlags{secureMode: true}},
+		{"中转模式", "--disable-p2p [<DISABLE_P2P>]", true, helpFlags{disableP2P: true}},
 		{"探测失败", "--proxy-networks whatever", false, helpFlags{}},
 	}
 	for _, c := range cases {
@@ -422,4 +423,20 @@ func TestBuildArgsNetworkDirRemoved(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestBuildArgsRelayOnly 验证中转模式:开启时传 --disable-p2p true(仅连接配置的对端,
+// 其余节点经中继 —— 受限网络防 P2P 直连被断网);关闭时不传(保留打洞直连)。
+func TestBuildArgsRelayOnly(t *testing.T) {
+	on := Config{NetworkName: "net", NetworkSecret: "sec", RPCAddr: "127.0.0.1:15888",
+		Hostname: "h1", RelayOnly: true}
+	got := buildArgs(on, helpFlags{})
+	if !containsPair(got, "--disable-p2p", "true") {
+		t.Fatalf("中转模式应传 --disable-p2p true:%v", got)
+	}
+
+	off := on
+	off.RelayOnly = false
+	got = buildArgs(off, helpFlags{})
+	assertFlagAbsent(t, got, "--disable-p2p", "关闭时应保留 P2P 直连(不传旗子)")
 }

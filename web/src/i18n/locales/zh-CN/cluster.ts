@@ -127,6 +127,9 @@ export default {
     wss443CheckUnknown: "未知进程",
     wss443CheckDenied: "当前用户无绑定 443 的权限(Linux 需 root)",
     wss443CheckError: "443 探测失败:{detail}",
+    relayOnly: "中转模式(仅连接配置的对端)",
+    relayOnlyHint:
+      "不与其他节点打洞直连,所有跨节点流量经已连接的对端中继 —— 适合受限网络(向其他节点端口的 P2P 直连会被防火墙识别并断网)。代价是放弃 p2p 低延迟。",
     clientTitle: "集群客户端(Windows 11)",
     clientHint:
       "在 Win11 机器上运行 pwclient 客户端,点「导出客户端配置」后复制粘贴到客户端(亦可下载文件导入),即可加入集群网络;客户端可自由限定本机路由哪些网段。导出内容含明文网络密钥,请妥善保管。",

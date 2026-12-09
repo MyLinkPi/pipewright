@@ -33,6 +33,7 @@ const join = ref<JoinDraft>({
   hostname: '',
   networkSecret: '',
   credential: '',
+  relayOnly: false,
 })
 const baseJoin = ref<JoinDraft>({ ...join.value })
 const easytier = ref<EasytierDraft>({ binDir: '', rpcAddr: '' })
@@ -224,6 +225,17 @@ async function doImport(): Promise<void> {
           </div>
         </div>
         <div v-else class="faint hint">未配置对端地址</div>
+      </div>
+
+      <div class="field-block relay-only">
+        <div class="field-head">
+          <span class="faint">中转模式（仅连接配置的对端）</span>
+          <n-switch v-model:value="join.relayOnly" size="small" />
+        </div>
+        <div class="faint hint">
+          不与其他节点打洞直连，所有跨节点流量经已连接的对端中继 —— 适合受限网络
+          （向其他节点端口的 P2P 直连会被防火墙识别并断网）。代价是放弃 p2p 低延迟。
+        </div>
       </div>
 
       <div class="form">

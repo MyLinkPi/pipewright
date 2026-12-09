@@ -128,6 +128,9 @@ export default {
     wss443CheckUnknown: "알 수 없는 프로세스",
     wss443CheckDenied: "현재 사용자는 443을 바인드할 수 없음(Linux는 root 필요)",
     wss443CheckError: "443 탐색 실패: {detail}",
+    relayOnly: "중계 모드(구성된 피어만 연결)",
+    relayOnlyHint:
+      "다른 노드로 P2P 홀펀칭을 하지 않고 모든 노드 간 트래픽은 연결된 피어를 경유해 중계 — 다른 노드 포트로의 P2P 시도가 방화벽에 걸려 회선이 끊기는 제한 네트워크용. p2p 저지연은 포기.",
     clientTitle: "클러스터 클라이언트(Windows 11)",
     clientHint:
       "Win11 머신에서 pwclient 클라이언트를 실행하고 아래에서 내보낸 구성 파일을 가져오면 클러스터 네트워크에 참여합니다. 클라이언트는 라우팅할 대역을 자유롭게 선택할 수 있습니다. 내보낸 파일에는 평문 네트워크 시크릿이 포함되어 있으니 주의해서 보관하세요.",

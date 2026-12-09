@@ -107,6 +107,7 @@ const form = ref({
   acceptNetworks: "",
   enableExitNode: false,
   listenWss443: false,
+  relayOnly: false,
 });
 const acl = ref({
   visibleTo: [] as string[],
@@ -365,6 +366,7 @@ async function load(): Promise<void> {
       acceptNetworks: (st.acceptNetworksCustom ?? []).join("\n"),
       enableExitNode: st.enableExitNode ?? false,
       listenWss443: st.listenWss443 ?? false,
+      relayOnly: st.relayOnly ?? false,
     };
     savedListenWss443.value = st.listenWss443 ?? false;
     wss443Probe.value = null;
@@ -410,6 +412,7 @@ async function persistSettings(): Promise<void> {
         .filter(Boolean),
       enableExitNode: form.value.enableExitNode,
       listenWss443: form.value.listenWss443,
+      relayOnly: form.value.relayOnly,
     };
     if (form.value.networkSecret.trim() !== "")
       body.networkSecret = form.value.networkSecret.trim();
@@ -429,6 +432,7 @@ async function persistSettings(): Promise<void> {
       acceptNetworks: (st.acceptNetworksCustom ?? []).join("\n"),
       enableExitNode: st.enableExitNode ?? false,
       listenWss443: st.listenWss443 ?? false,
+      relayOnly: st.relayOnly ?? false,
     };
     savedListenWss443.value = st.listenWss443 ?? false;
     wss443Probe.value = null;
@@ -1310,6 +1314,13 @@ onUnmounted(() => {
               })
             }}</template>
           </span>
+        </template>
+        <template v-if="form.easytierMode === 'managed'">
+          <label class="switch"
+            ><input v-model="form.relayOnly" type="checkbox" />
+            {{ t("cluster.settings.relayOnly") }}</label
+          >
+          <span class="hint">{{ t("cluster.settings.relayOnlyHint") }}</span>
         </template>
         <div class="bin-row">
           <span class="bin-label">{{ t("cluster.settings.binaries") }}</span>

@@ -129,6 +129,9 @@ export default {
     wss443CheckUnknown: "proceso desconocido",
     wss443CheckDenied: "El usuario actual no puede enlazar 443 (Linux requiere root)",
     wss443CheckError: "Fallo al comprobar 443: {detail}",
+    relayOnly: "Solo relé (conectar solo los pares configurados)",
+    relayOnlyHint:
+      "Sin perforación P2P hacia otros nodos: todo el tráfico entre nodos se retransmite vía los pares conectados. Para redes restringidas donde los intentos P2P a puertos de otros nodos disparan el cortafuegos y te cortan la red. Cuesta latencia p2p.",
     clientTitle: "Cliente de cluster (Windows 11)",
     clientHint:
       "Ejecute el cliente pwclient en una maquina Win11 e importe el archivo exportado a continuacion para unirse a la red del cluster; el cliente elige libremente que subredes enruta. El archivo exportado contiene el secreto de red en texto claro - tratelo con cuidado.",

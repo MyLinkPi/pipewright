@@ -129,6 +129,9 @@ export default {
     wss443CheckUnknown: "unknown process",
     wss443CheckDenied: "Current user cannot bind 443 (root required on Linux)",
     wss443CheckError: "443 probe failed: {detail}",
+    relayOnly: "Relay-only (connect configured peers only)",
+    relayOnlyHint:
+      "No P2P hole-punching to other nodes — all inter-node traffic relays via the connected peers. For restricted networks where P2P attempts to other nodes' ports trip the firewall and get you cut off. Costs p2p latency.",
     clientTitle: "Cluster client (Windows 11)",
     clientHint:
       "Run the pwclient client on a Win11 machine, click Export client config and paste it into the client (a file download also works) to join the cluster network; the client freely picks which subnets it routes. The export contains the plaintext network secret - handle with care.",

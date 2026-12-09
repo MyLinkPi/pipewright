@@ -41,6 +41,10 @@ type JoinConfig struct {
 	Peers         []string `yaml:"peers"`         // 至少一个公网可达的对端地址(如 tcp://IP:11010)
 	VirtualIP     string   `yaml:"virtualIp"`     // 空 = DHCP 自动分配
 	Hostname      string   `yaml:"hostname"`      // 空 = 计算机名
+	// RelayOnly 中转模式(--disable-p2p):仅连接 Peers 配置的对端,不与其他节点打洞
+	// 直连,其余节点经中继 —— 受限网络下向其他节点端口的 P2P 出站会被防火墙断网。
+	// 本机选择,不随平台导出传播(与 routes/socks5 同级)。
+	RelayOnly bool `yaml:"relayOnly"`
 }
 
 // EasyTierConfig 是 easytier 二进制定位与本地 RPC 状态口。

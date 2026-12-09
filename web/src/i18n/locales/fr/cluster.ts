@@ -131,6 +131,9 @@ export default {
     wss443CheckUnknown: "processus inconnu",
     wss443CheckDenied: "L'utilisateur actuel ne peut pas binder 443 (root requis sous Linux)",
     wss443CheckError: "Échec du test du 443 : {detail}",
+    relayOnly: "Relais uniquement (se connecter aux pairs configurés seulement)",
+    relayOnlyHint:
+      "Pas de perforation P2P vers les autres nœuds — tout le trafic inter-nœuds passe en relais via les pairs connectés. Pour les réseaux restreints où les tentatives P2P vers les ports d'autres nœuds déclenchent le pare-feu et la coupure. Coûte la latence p2p.",
     clientTitle: "Client de cluster (Windows 11)",
     clientHint:
       "Exécutez le client pwclient sur une machine Win11 et importez le fichier exporte ci-dessous pour rejoindre le reseau du cluster ; le client choisit librement les sous-reseaux qu il route. Le fichier exporte contient le secret reseau en clair - a manipuler avec precaution.",

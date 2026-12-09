@@ -304,6 +304,7 @@ func TestIPCConfigViewJSONContract(t *testing.T) {
 	}
 
 	enabled := true
+	relayOnly := true
 	port := 1080
 	exits := []string{"10.126.14.2"}
 	proxies := []ProxyConfig{{Port: 1081, ExitNodes: []string{"10.126.14.2"}}}
@@ -313,6 +314,7 @@ func TestIPCConfigViewJSONContract(t *testing.T) {
 		Enabled:               &enabled,
 		NetworkName:           strPtr("net"),
 		NetworkSecret:         &secret,
+		RelayOnly:             &relayOnly,
 		Socks5Enabled:         &enabled,
 		Socks5Port:            &port,
 		Socks5ExitNodes:       &exits,
@@ -334,6 +336,7 @@ func TestIPCConfigViewJSONContract(t *testing.T) {
 		`"regionId":"cn-hangzhou"`,
 		`"binDir":`,
 		`"rpcAddr":`,
+		`"relayOnly":true`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("配置回显缺键 %s: %s", want, raw)

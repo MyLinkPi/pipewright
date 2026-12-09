@@ -324,7 +324,7 @@ func (rt *meshRuntime) reconcile(ctx context.Context) {
 		rt.lastSeenCIDRs = sp.ProxyCIDRs
 	}
 	manual := mesh.RouteWhitelist(proxies, rt.lastSeenCIDRs, st.AcceptNetworksCustom)
-	key := fmt.Sprintf("%s|%s|%s|%s|%v|%v|%v|%v|%v|%v", st.EasyTierMode, st.NetworkName, st.VirtualIP, st.Peers, st.Enabled, proxies, manual, st.EnableExitNode, st.ListenWss443, st.SecureMode)
+	key := fmt.Sprintf("%s|%s|%s|%s|%v|%v|%v|%v|%v|%v|%v", st.EasyTierMode, st.NetworkName, st.VirtualIP, st.Peers, st.Enabled, proxies, manual, st.EnableExitNode, st.ListenWss443, st.RelayOnly, st.SecureMode)
 	if !st.Enabled || st.EasyTierMode != mesh.ModeManaged || st.NetworkName == "" {
 		rt.mu.Lock()
 		if rt.supervisor != nil {
@@ -391,6 +391,8 @@ func (rt *meshRuntime) reconcile(ctx context.Context) {
 		EnableExitNode: st.EnableExitNode,
 		// wss 443 监听:受限网络节点以标准 HTTPS 端口入网(进上方指纹,翻转即重启)。
 		ListenWss443: st.ListenWss443,
+		// 中转模式:仅连接配置的对端,其余节点经中继(进指纹,翻转即重启)。
+		RelayOnly: st.RelayOnly,
 		// Secure Mode(全集群统一开关):凭据签发/验证的前提;翻转经上方指纹触发重启。
 		SecureMode: st.SecureMode,
 		// 凭据持久化:管理节点重启后保留已签发凭据(签发能力硬前提;路径固定,

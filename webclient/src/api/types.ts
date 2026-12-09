@@ -136,6 +136,8 @@ export interface JoinView {
   peers: string[]
   virtualIp: string
   hostname: string
+  /** 中转模式:仅连接配置的对端,其余节点经中继(受限网络防 P2P 直连被断网)。 */
+  relayOnly: boolean
 }
 
 export interface Socks5Config {
@@ -179,6 +181,7 @@ export interface ConfigSetRequest {
   peers?: string[]
   virtualIp?: string
   hostname?: string
+  relayOnly?: boolean
   routes?: string[]
   socks5Enabled?: boolean
   socks5Port?: number

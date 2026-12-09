@@ -131,6 +131,9 @@ export default {
     wss443CheckUnknown: "unbekannter Prozess",
     wss443CheckDenied: "Aktueller Benutzer darf 443 nicht binden (Linux: root nötig)",
     wss443CheckError: "443-Prüfung fehlgeschlagen: {detail}",
+    relayOnly: "Nur Relay (ausschließlich konfigurierte Peers verbinden)",
+    relayOnlyHint:
+      "Kein P2P-Hole-Punching zu anderen Knoten — der gesamte Knoten-zu-Knoten-Verkehr läuft über die verbundenen Peers. Für eingeschränkte Netze, in denen P2P-Versuche zu anderen Ports die Firewall auslösen und das Netz gesperrt wird. Kostet p2p-Latenz.",
     clientTitle: "Cluster-Client (Windows 11)",
     clientHint:
       "Starten Sie den pwclient-Client auf einer Win11-Maschine und importieren Sie die unten exportierte Konfigurationsdatei, um dem Clusternetzwerk beizutreten; der Client waehlt frei, welche Subnetze er routet. Die exportierte Datei enthaelt das Netzwerk-Geheimnis im Klartext - sorgfaeltig behandeln.",

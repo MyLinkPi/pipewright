@@ -109,6 +109,11 @@ type Config struct {
 	// tcp/udp 11010(既有 peers 不受影响)+ wss 11012(保留默认 wss 端口)+ wss 443
 	// (新增);默认监听的 ws 11011 / wg / quic / faketcp 随之收敛(未使用)。
 	ListenWss443 bool
+	// RelayOnly 中转模式(--disable-p2p true):不再向任何节点发起自动 P2P(打洞/直连),
+	// 其他节点也不主动连本节点;Peers 显式配置的对端连接不受影响,其余节点全部经已连
+	// 对端中转。适合受限网络 —— 向其他节点端口的出站直连会被防火墙识别并断网。代价是
+	// 放弃 p2p 直连的低延迟(流量绕行入口节点)。
+	RelayOnly bool
 	// SecureMode 启用 EasyTier 安全模式(v2.6.0+):节点间 Noise XX 握手认证,并接受
 	// 管理节点签发的临时凭据入网(临时凭据签发/验证的前提)。network_secret 持有者
 	// 在该模式下照常接入(两套身份并存)。全集群经统一开关协议同时翻转,避免混跑分裂。
@@ -303,6 +308,12 @@ func buildArgs(c Config, flags helpFlags) []string {
 			args = append(args, "--listeners", l)
 		}
 	}
+	// 中转模式:布尔旗子显式带值(同 --private-mode 约定)。旗子 v2.5.0 引入(v2.4.0
+	// 实测无此旗子);旧二进制由 Start 的 SupportsDisableP2P 前置校验给出可读错误
+	// (同 --secure-mode 模式),此处不重复探测。
+	if c.RelayOnly {
+		args = append(args, "--disable-p2p", "true")
+	}
 	return args
 }
 
@@ -320,6 +331,9 @@ type helpFlags struct {
 	// secureMode 探测 --secure-mode(v2.6.0+)。服务端已开启 Secure Mode 时客户端也必须
 	// 同模式;旧二进制传该旗子会被 clap 拒绝并秒退,须提前给出可读错误。
 	secureMode bool
+	// disableP2P 探测 --disable-p2p(v2.5.0+)。中转模式依赖它;旧二进制同样会被 clap
+	// 拒绝并秒退,须提前给出可读错误。
+	disableP2P bool
 }
 
 // probeHelp 以 5s 超时跑一次 --help 并解析旗子(结果经 probeCache 缓存,每路径只跑一次)。
@@ -356,6 +370,7 @@ func parseHelpFlags(out string, ok bool) helpFlags {
 	flags.exitNodes = strings.Contains(out, "--exit-nodes")
 	flags.enableExitNode = strings.Contains(out, "--enable-exit-node")
 	flags.secureMode = strings.Contains(out, "--secure-mode")
+	flags.disableP2P = strings.Contains(out, "--disable-p2p")
 	return flags
 }
 
@@ -379,6 +394,10 @@ func SupportsEnableExitNode(corePath string) bool { return probeHelp(corePath).e
 
 // SupportsSecureMode 探测 easytier-core 是否提供 --secure-mode(需 v2.6.0+)。
 func SupportsSecureMode(corePath string) bool { return probeHelp(corePath).secureMode }
+
+// SupportsDisableP2P 探测 easytier-core 是否提供 --disable-p2p(需 v2.5.0+;v2.4.0
+// 实测无此旗子)。中转模式依赖它。
+func SupportsDisableP2P(corePath string) bool { return probeHelp(corePath).disableP2P }
 
 // Start 拉起子进程并进入监督循环(退出按退避重启;ctx 取消或 Stop 后退出循环)。
 // 运行在独立 goroutine;Start 本身只在参数明显非法时同步报错。
@@ -412,6 +431,9 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	}
 	if (s.cfg.SecureMode || s.cfg.Credential != "") && !SupportsSecureMode(s.cfg.CorePath) {
 		return fmt.Errorf("easytier: %s 不支持 --secure-mode(需 v2.6.0+),无法与服务端 Secure Mode 对齐;请升级/删除旧二进制后重试", CoreBinary())
+	}
+	if s.cfg.RelayOnly && !SupportsDisableP2P(s.cfg.CorePath) {
+		return fmt.Errorf("easytier: %s 不支持 --disable-p2p(需 v2.5.0+),无法启用中转模式;请升级/删除旧二进制后重试", CoreBinary())
 	}
 	if s.cfg.Socks5Port < 0 || s.cfg.Socks5Port > 65535 {
 		return fmt.Errorf("easytier: socks5 端口 %d 超出范围(1-65535)", s.cfg.Socks5Port)

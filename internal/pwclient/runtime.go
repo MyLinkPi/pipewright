@@ -243,8 +243,8 @@ func (rt *Runtime) reconcile(ctx context.Context) {
 		return
 	}
 
-	key := fmt.Sprintf("%s|%s|%s|%s|%v|%v|%d|%v", cfg.Join.NetworkName, authFingerprint(cfg),
-		cfg.Join.VirtualIP, rt.hostname(cfg), cfg.Join.Peers, cfg.Routes, socks5Port(cfg), cfg.Socks5.ExitNodes)
+	key := fmt.Sprintf("%s|%s|%s|%s|%v|%v|%d|%v|%v", cfg.Join.NetworkName, authFingerprint(cfg),
+		cfg.Join.VirtualIP, rt.hostname(cfg), cfg.Join.Peers, cfg.Routes, socks5Port(cfg), cfg.Socks5.ExitNodes, cfg.Join.RelayOnly)
 	rt.mu.Lock()
 	unchanged := rt.supervisor != nil && rt.supervisorKey == key
 	rt.mu.Unlock()
@@ -340,9 +340,11 @@ func (rt *Runtime) mainEasyTierConfig(cfg Config, corePath string) easytier.Conf
 		StrictManualRoutes: true,
 		Socks5Port:         socks5Port(cfg),
 		ExitNodes:          cfg.Socks5.ExitNodes,
-		DataDir:            rt.dataDir,
-		CorePath:           corePath,
-		CliPath:            rt.cliPath,
+		// 中转模式:仅连接配置的对端,其余节点经中继(受限网络防 P2P 直连被断网)。
+		RelayOnly: cfg.Join.RelayOnly,
+		DataDir:   rt.dataDir,
+		CorePath:  corePath,
+		CliPath:   rt.cliPath,
 	}
 }
 
@@ -358,8 +360,8 @@ func (rt *Runtime) reconcileProxies(ctx context.Context, cfg Config, corePath st
 	desired := map[int]want{}
 	if corePath != "" && cfg.Enabled && cfg.Configured() {
 		for i, p := range cfg.Proxies {
-			key := fmt.Sprintf("%s|%s|%s|%v|%d|%v", cfg.Join.NetworkName, authFingerprint(cfg),
-				rt.hostname(cfg), cfg.Join.Peers, p.Port, p.ExitNodes)
+			key := fmt.Sprintf("%s|%s|%s|%v|%d|%v|%v", cfg.Join.NetworkName, authFingerprint(cfg),
+				rt.hostname(cfg), cfg.Join.Peers, p.Port, p.ExitNodes, cfg.Join.RelayOnly)
 			desired[p.Port] = want{idx: i, key: key, port: p.Port}
 		}
 	}
@@ -411,9 +413,12 @@ func (rt *Runtime) reconcileProxies(ctx context.Context, cfg Config, corePath st
 			Peers:         cfg.Join.Peers,
 			Socks5Port:    p.Port,
 			ExitNodes:     p.ExitNodes,
-			NetworkDir:    filepath.Join(rt.dataDir, "proxy", strconv.Itoa(p.Port)),
-			CorePath:      corePath,
-			CliPath:       rt.cliPath,
+			// 中转模式与主实例一致:代理实例也是完整成员,开启后同样不得打洞直连
+			// (否则受限网络下仍会向其他节点端口发起 P2P 出站)。
+			RelayOnly:  cfg.Join.RelayOnly,
+			NetworkDir: filepath.Join(rt.dataDir, "proxy", strconv.Itoa(p.Port)),
+			CorePath:   corePath,
+			CliPath:    rt.cliPath,
 		})
 		ps := &proxySup{port: p.Port, key: w.key, sup: sup}
 		if err := sup.Start(ctx); err != nil {

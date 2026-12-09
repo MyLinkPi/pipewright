@@ -58,6 +58,7 @@ func TestSaveSettingsFullRoundtrip(t *testing.T) {
 		VirtualIP:     strp("10.126.126.5"),
 		Peers:         &[]string{"tcp://1.2.3.4:11010", "tcp://5.6.7.8:11010", "tcp://1.2.3.4:11010"},
 		ListenWss443:  boolp(true),
+		RelayOnly:     boolp(true),
 	})
 	if err != nil {
 		t.Fatalf("save: %v", err)
@@ -102,12 +103,22 @@ func TestSaveSettingsFullRoundtrip(t *testing.T) {
 	if !kept.ListenWss443 || kept.Name != "node-beta" {
 		t.Fatalf("nil 字段应保持原值: %+v", kept)
 	}
-	off, err := svc.SaveSettings(ctx, SaveSettingsInput{ListenWss443: boolp(false)})
+	// RelayOnly 同语义:保存/回读、nil 保持、显式关闭。
+	if !saved.RelayOnly {
+		t.Fatalf("RelayOnly 应已开启: %+v", saved)
+	}
+	if !kept.RelayOnly {
+		t.Fatalf("nil 字段应保持 RelayOnly 原值: %+v", kept)
+	}
+	off, err := svc.SaveSettings(ctx, SaveSettingsInput{ListenWss443: boolp(false), RelayOnly: boolp(false)})
 	if err != nil {
-		t.Fatalf("resave ListenWss443=false: %v", err)
+		t.Fatalf("resave close flags: %v", err)
 	}
 	if off.ListenWss443 {
 		t.Fatalf("ListenWss443 显式关闭未生效: %+v", off)
+	}
+	if off.RelayOnly {
+		t.Fatalf("RelayOnly 显式关闭未生效: %+v", off)
 	}
 }
 

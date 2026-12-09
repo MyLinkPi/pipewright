@@ -16,6 +16,7 @@ export interface JoinDraft {
   hostname: string
   networkSecret: string
   credential: string
+  relayOnly: boolean
 }
 
 export interface EasytierDraft {
@@ -43,6 +44,7 @@ export function joinDraft(view: ConfigView['join']): JoinDraft {
     hostname: view.hostname,
     networkSecret: '',
     credential: '',
+    relayOnly: view.relayOnly ?? false,
   }
 }
 
@@ -96,6 +98,7 @@ export function buildJoinPatch(draft: JoinDraft, base: JoinDraft): ConfigSetRequ
   if (draft.hostname.trim() !== base.hostname.trim()) patch.hostname = draft.hostname.trim()
   if (draft.networkSecret.trim() !== '') patch.networkSecret = draft.networkSecret.trim()
   if (draft.credential.trim() !== '') patch.credential = draft.credential.trim()
+  if (draft.relayOnly !== base.relayOnly) patch.relayOnly = draft.relayOnly
   return patch
 }
 
