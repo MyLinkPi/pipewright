@@ -33,6 +33,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/dagrun"
 	"github.com/huangchengsir/pipewright/internal/dbadmin"
 	"github.com/huangchengsir/pipewright/internal/dbbackup"
+	"github.com/huangchengsir/pipewright/internal/dbcopy"
 	"github.com/huangchengsir/pipewright/internal/deploy"
 	"github.com/huangchengsir/pipewright/internal/diskadmin"
 	"github.com/huangchengsir/pipewright/internal/dnsprovider"
@@ -138,6 +139,7 @@ type options struct {
 	retention            *retention.Service
 	backupSvc            *backup.Service
 	dbBackupSvc          *dbbackup.Service
+	dbCopySvc            *dbcopy.Service
 	maintenance          *maintenance.Service
 	projectMirrorCleaner func(ctx context.Context, repoURL string)
 	projectPurge         *projectpurge.Service
@@ -529,6 +531,12 @@ func WithDBBackup(s *dbbackup.Service) Option {
 	return func(o *options) { o.dbBackupSvc = s }
 }
 
+// WithDBCopy 注入数据库复制/同步服务(internal/dbcopy),挂载 /api/db-copies/*。
+// 不传则端点 503,实例删除不做复制记录级联清理。
+func WithDBCopy(s *dbcopy.Service) Option {
+	return func(o *options) { o.dbCopySvc = s }
+}
+
 // WithMaintenance 注入磁盘维护服务,挂载 POST /api/maintenance/cleanup(auth + CSRF + 审计;
 // target 枚举白名单)。与后台定时任务共用同一套清理实现。不传则端点返回 503。
 func WithMaintenance(s *maintenance.Service) Option {
@@ -875,7 +883,7 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 			}
 			// 数据库管理面(管理员):MySQL/PostgreSQL 实例注册 + phpMyAdmin 式在线管理。
 			if o.dbAdmin != nil {
-				mountDBAdmin(ar, o.dbAdmin, o.dbBackupSvc, aud)
+				mountDBAdmin(ar, o.dbAdmin, o.dbBackupSvc, o.dbCopySvc, aud)
 			}
 			// Redis 管理面(管理员):实例注册 + SCAN 分页键浏览 + 删键/改 TTL。
 			if o.redisAdmin != nil {
@@ -883,6 +891,8 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 			}
 			// 已登记实例备份恢复(管理员):挂在上面两组实例资源树下 + 共用 /api/db-backups/*。
 			mountDBBackup(ar, o.dbBackupSvc, o.dbAdmin, o.redisAdmin, o.objectStores, aud)
+			// 数据库复制/同步(管理员):/api/db-copies/*(复制对记录 + 手动重新同步)。
+			mountDBCopy(ar, o.dbCopySvc, aud)
 			// 安全中心(管理员):trivy-server 扫描器登记 + Trivy/Nuclei 扫描 +
 			// 定时规则 + HTML 审计报告 + 漏洞 AI 解读(窄接口断言注入,未配置 → 端点 503)。
 			if o.secScan != nil {

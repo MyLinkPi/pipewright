@@ -5,6 +5,7 @@
 //
 // 导出面(供 internal/dbbackup 做实例级备份;平台自身备份走 Service.dumpMySQL):
 //   - DumpMySQLAll:服务器级连接上 dump 全部可 dump 库(含 CREATE DATABASE/USE 段)
+//   - DumpMySQLDatabase:绑定库连接上 dump 单库(非限定引用,供 internal/dbcopy 改名复制)
 //   - ReplayChunkedSQL:按 PWSTMT-ATOM 标记感知的分块回放(引擎无关,PG 子集 dump 同用)
 package backup
 
@@ -13,6 +14,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -76,6 +78,114 @@ func DumpMySQLAll(ctx context.Context, db *sql.DB, w io.Writer) error {
 type mysqlDumper struct {
 	db *sql.DB
 	w  io.Writer
+	// bound = dump 连接已绑定目标库:对象引用输出非限定名(回放连接同样绑定
+	// 目标库,天然支持改名复制);false = 服务器级连接,输出 `库`.`对象` 限定名。
+	bound bool
+	// viewTargetSchema 非空时把视图体中 `源库`. 限定引用改写为该库名(改名复制)。
+	viewTargetSchema string
+	// stripFKs = 部分表复制:剔除建表 DDL 中的外键子句(引用表可能未选)。
+	stripFKs bool
+}
+
+// ref 输出对象引用:bound 模式用非限定名,否则 `schema`.`obj` 限定名。
+func (d *mysqlDumper) ref(schema, obj string) string {
+	if d.bound {
+		return quoteMySQLIdent(obj)
+	}
+	return qualifiedRef(schema, obj)
+}
+
+// DatabaseDumpOptions 控制单库复制 dump 的范围与视图改写。
+type DatabaseDumpOptions struct {
+	// Tables 非空 = 仅复制这些基表(跳过视图/触发器/例程,并剔除建表 DDL 的外键子句)。
+	Tables []string
+	// ViewTargetSchema 非空时把视图体中 `源库`. 限定引用改写为该库名(改名复制场景)。
+	ViewTargetSchema string
+}
+
+// DumpMySQLDatabase 在已绑定 schema 的连接上 dump 单库:非限定引用、无 CREATE
+// DATABASE/USE 段,回放到另一绑定连接即完成(改名)复制。整库 = 基表+视图+触发器+
+// 例程;部分表 = 仅所选基表。供 internal/dbcopy 复用。
+func DumpMySQLDatabase(ctx context.Context, db *sql.DB, schema string, opt DatabaseDumpOptions, w io.Writer) error {
+	d := &mysqlDumper{db: db, w: w, bound: true, viewTargetSchema: opt.ViewTargetSchema, stripFKs: len(opt.Tables) > 0}
+	if err := d.printf("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\nSET UNIQUE_CHECKS=0;\n\n"); err != nil {
+		return err
+	}
+	if len(opt.Tables) == 0 {
+		if err := d.dumpSchema(ctx, schema); err != nil {
+			return err
+		}
+	} else {
+		tables, _, err := d.listTables(ctx, schema)
+		if err != nil {
+			return err
+		}
+		existing := make(map[string]bool, len(tables))
+		for _, t := range tables {
+			existing[t] = true
+		}
+		sorted := append([]string(nil), opt.Tables...)
+		sort.Strings(sorted)
+		for _, t := range sorted {
+			if !existing[t] {
+				return fmt.Errorf("backup: 表 %s.%s 不存在(或非基表)", schema, t)
+			}
+			if err := d.dumpTable(ctx, schema, t); err != nil {
+				return err
+			}
+		}
+	}
+	return d.printf("\nSET FOREIGN_KEY_CHECKS=1;\nSET UNIQUE_CHECKS=1;\n")
+}
+
+// stripMySQLForeignKeys 剔除 SHOW CREATE TABLE 产物中的外键子句(部分表复制时
+// 引用表可能未选)。服务端生成格式每条 CONSTRAINT 独占一行;删除后须去掉末条
+// 定义行残留的尾逗号。纯函数,单测覆盖。
+func stripMySQLForeignKeys(ddl string) string {
+	lines := strings.Split(ddl, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "CONSTRAINT ") && strings.Contains(t, "FOREIGN KEY") {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	// 从尾部找闭合括号前的最后一条定义行,去掉残留尾逗号。
+	for i := len(kept) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(kept[i])
+		if strings.HasPrefix(t, ")") {
+			continue
+		}
+		kept[i] = strings.TrimSuffix(strings.TrimRight(kept[i], " \t"), ",")
+		break
+	}
+	return strings.Join(kept, "\n")
+}
+
+// rewriteViewSchema 把视图体中 `源库`. 限定引用改写为目标库名(best-effort:
+// 字符串字面量恰好含同形文本时也会被替换,概率极低,spec 注明边界)。
+func rewriteViewSchema(ddl, sourceSchema, targetSchema string) string {
+	if sourceSchema == "" || targetSchema == "" || sourceSchema == targetSchema {
+		return ddl
+	}
+	return strings.ReplaceAll(ddl, quoteMySQLIdent(sourceSchema)+".", quoteMySQLIdent(targetSchema)+".")
+}
+
+// mysqlDefinerRe 匹配 SHOW CREATE 产物里的 DEFINER=`用户`@`主机` 子句。
+var mysqlDefinerRe = regexp.MustCompile("DEFINER\\s*=\\s*`[^`]*`\\s*@\\s*`[^`]*`\\s*")
+
+// stripMySQLDefiner 去除视图/例程 DDL 的 DEFINER 子句(仅复制模式):跨实例复制时
+// 目标服务器上未必存在该账号,带 DEFINER 回放会报 1449;去掉后属主即回放账号
+// (触发器本就按 information_schema 重建、不带 DEFINER,口径一致)。备份路径不动。
+// 只替换首个匹配:SHOW CREATE 产物的 DEFINER 子句必在语句头(CREATE / ALGORITHM 之后),
+// 例程体内恰好同形的字符串字面量不受影响。
+func stripMySQLDefiner(ddl string) string {
+	loc := mysqlDefinerRe.FindStringIndex(ddl)
+	if loc == nil {
+		return ddl
+	}
+	return ddl[:loc[0]] + ddl[loc[1]:]
 }
 
 func (d *mysqlDumper) printf(format string, args ...any) error {
@@ -173,10 +283,13 @@ func qualifiedRef(schema, obj string) string {
 // dumpTable 输出单表:DROP + CREATE + 数据 INSERT。DDL 用 PWSTMT-ATOM 标记包裹
 // (回放器据此切分语句块:服务端生成的 DDL 内部可能含分号,不能按行尾分号切)。
 func (d *mysqlDumper) dumpTable(ctx context.Context, schema, table string) error {
-	ref := qualifiedRef(schema, table)
+	ref := d.ref(schema, table)
 	var name, ddl string
 	if err := d.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+ref).Scan(&name, &ddl); err != nil {
 		return fmt.Errorf("backup: show create %s: %w", table, err)
+	}
+	if d.stripFKs {
+		ddl = stripMySQLForeignKeys(ddl)
 	}
 	if err := d.printf(atomStart+"\nDROP TABLE IF EXISTS %s;\n%s;\n"+atomEnd+"\n\n", ref, ddl); err != nil {
 		return err
@@ -264,10 +377,13 @@ func (d *mysqlDumper) tableColumns(ctx context.Context, schema, table string) ([
 
 // dumpView 输出单视图:DROP VIEW + CREATE(SHOW CREATE TABLE 对视图同样适用)。
 func (d *mysqlDumper) dumpView(ctx context.Context, schema, view string) error {
-	ref := qualifiedRef(schema, view)
+	ref := d.ref(schema, view)
 	var name, ddl string
 	if err := d.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+ref).Scan(&name, &ddl); err != nil {
 		return fmt.Errorf("backup: show create view %s: %w", view, err)
+	}
+	if d.bound {
+		ddl = stripMySQLDefiner(rewriteViewSchema(ddl, schema, d.viewTargetSchema))
 	}
 	if err := d.printf(atomStart+"\nDROP VIEW IF EXISTS %s;\n%s;\n"+atomEnd+"\n\n", ref, ddl); err != nil {
 		return err
@@ -307,8 +423,8 @@ func (d *mysqlDumper) dumpTriggers(ctx context.Context, schema string) error {
 
 	for _, t := range trigs {
 		stmt := fmt.Sprintf("CREATE TRIGGER %s %s %s ON %s FOR EACH ROW %s",
-			quoteMySQLIdent(t.Name), t.Timing, t.Event, qualifiedRef(schema, t.Table), t.Statement)
-		if err := d.printf(atomStart+"\nDROP TRIGGER IF EXISTS %s;\n%s;\n"+atomEnd+"\n\n", qualifiedRef(schema, t.Name), stmt); err != nil {
+			quoteMySQLIdent(t.Name), t.Timing, t.Event, d.ref(schema, t.Table), t.Statement)
+		if err := d.printf(atomStart+"\nDROP TRIGGER IF EXISTS %s;\n%s;\n"+atomEnd+"\n\n", d.ref(schema, t.Name), stmt); err != nil {
 			return err
 		}
 	}
@@ -348,7 +464,7 @@ func (d *mysqlDumper) dumpRoutines(ctx context.Context, schema string) error {
 			ddlCol = "Create Function"
 			dropCmd = "FUNCTION"
 		}
-		res, err := d.db.QueryContext(ctx, showCmd+qualifiedRef(schema, r.name))
+		res, err := d.db.QueryContext(ctx, showCmd+d.ref(schema, r.name))
 		if err != nil {
 			return fmt.Errorf("backup: show create routine %s: %w", r.name, err)
 		}
@@ -383,7 +499,10 @@ func (d *mysqlDumper) dumpRoutines(ctx context.Context, schema string) error {
 		if ddl == "" {
 			continue // 无法取得 DDL(权限不足等)→ 跳过该例程,dump 继续
 		}
-		if err := d.printf(atomStart+"\nDROP %s IF EXISTS %s;\n%s;\n"+atomEnd+"\n\n", dropCmd, qualifiedRef(schema, r.name), ddl); err != nil {
+		if d.bound {
+			ddl = stripMySQLDefiner(ddl)
+		}
+		if err := d.printf(atomStart+"\nDROP %s IF EXISTS %s;\n%s;\n"+atomEnd+"\n\n", dropCmd, d.ref(schema, r.name), ddl); err != nil {
 			return err
 		}
 	}

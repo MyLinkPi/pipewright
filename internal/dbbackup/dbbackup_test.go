@@ -206,8 +206,13 @@ func TestRenderPGPure(t *testing.T) {
 	if got := renderPGValue(nil); got != "NULL" {
 		t.Fatalf("nil: %s", got)
 	}
-	if got := renderPGValue([]byte{0x0a, 0xff}); got != `E'\x0aff'` {
+	// bytea 走 decode():E'' 转义串里 \x 只吃 1–2 位十六进制(E'\x0aff' 会被 PG
+	// 解析成 3 个字节),真实服务器实测确认;原断言固化的是错误格式。
+	if got := renderPGValue([]byte{0x0a, 0xff}); got != `decode('0aff', 'hex')` {
 		t.Fatalf("bytes: %s", got)
+	}
+	if got := renderPGValue([]byte{}); got != `decode('', 'hex')` {
+		t.Fatalf("empty bytes: %s", got)
 	}
 	if got := renderPGValue(true); got != "true" {
 		t.Fatalf("bool: %s", got)

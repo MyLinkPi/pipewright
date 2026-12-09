@@ -19,7 +19,7 @@ import { NIcon } from 'naive-ui'
 import {
   Database, Lock, LockOpen, PlugConnected, Plus, Trash, Refresh,
   Pencil, Table as TableIcon, ListDetails, Code, Users, FileImport, Download,
-  ChevronLeft, ChevronRight,
+  ChevronLeft, ChevronRight, Copy,
 } from '@vicons/tabler'
 import {
   listDBInstances, setDBInstanceReadonly, getDBServerInfo, testDBInstance,
@@ -33,6 +33,7 @@ import {
 import { HttpError } from '../api/http'
 import { listObjectStores, type ObjectStore } from '../api/objectStores'
 import BackupPanel from '../components/dbbackup/BackupPanel.vue'
+import CopyPanel from '../components/dbcopy/CopyPanel.vue'
 import { useToast } from '../composables/useToast'
 
 const { t } = useI18n()
@@ -161,7 +162,7 @@ async function relock(): Promise<void> {
 }
 
 // ─── 库列表 ────────────────────────────────────────────────────────────────────
-const tab = ref<'schema' | 'sql' | 'users' | 'import' | 'backup'>('schema')
+const tab = ref<'schema' | 'sql' | 'users' | 'import' | 'backup' | 'copy'>('schema')
 
 // 对象存储配置(备份面板「自动上云/从云端恢复」下拉;加载失败静默降级为不显示)。
 const objectProviders = ref<ObjectStore[]>([])
@@ -834,6 +835,9 @@ watch(currentDb, (db) => {
             <button class="dba-tab" :class="{ 'dba-tab--active': tab === 'backup' }" @click="tab = 'backup'">
               <NIcon :size="14"><Database /></NIcon>{{ t('dbBackup.tab') }}
             </button>
+            <button class="dba-tab" :class="{ 'dba-tab--active': tab === 'copy' }" @click="tab = 'copy'">
+              <NIcon :size="14"><Copy /></NIcon>{{ t('dbCopy.tab') }}
+            </button>
           </nav>
 
           <!-- 表列表 + 表详情 -->
@@ -1181,6 +1185,18 @@ watch(currentDb, (db) => {
               :instance-name="current.name"
               :providers="objectProviders"
               :restore-gate="restoreGate"
+            />
+          </div>
+
+          <!-- 复制/同步(库级;目标实例只读等拒绝由服务端把关并呈现文案) -->
+          <div v-else-if="tab === 'copy'" class="tab-body">
+            <CopyPanel
+              :key="current.id"
+              :instance-id="current.id"
+              :instance-name="current.name"
+              :engine="current.engine"
+              :current-db="currentDb"
+              :instances="instances"
             />
           </div>
         </section>

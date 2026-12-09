@@ -37,7 +37,7 @@ func replayMySQLDump(dsn, dumpPath string) error {
 	if err := db.Ping(); err != nil {
 		return fmt.Errorf("backup: ping mysql: %w", err)
 	}
-	if err := dropAllObjects(db); err != nil {
+	if err := DropAllObjects(db); err != nil {
 		return err
 	}
 	f, err := os.Open(dumpPath)
@@ -48,8 +48,9 @@ func replayMySQLDump(dsn, dumpPath string) error {
 	return ReplayChunkedSQL(db, f)
 }
 
-// dropAllObjects 删除当前库的全部触发器/视图/基表(外键约束关闭下任意顺序)。
-func dropAllObjects(db *sql.DB) error {
+// DropAllObjects 删除当前库的全部触发器/视图/基表/例程(外键约束关闭下任意顺序)。
+// 平台恢复兜底与数据库同步清库(internal/dbcopy)共用。
+func DropAllObjects(db *sql.DB) error {
 	if _, err := db.Exec("SET FOREIGN_KEY_CHECKS=0"); err != nil {
 		return fmt.Errorf("backup: disable fk checks: %w", err)
 	}
@@ -115,6 +116,33 @@ func dropAllObjects(db *sql.DB) error {
 	for _, t := range tables {
 		if _, err := db.Exec("DROP TABLE IF EXISTS " + quoteMySQLIdent(t)); err != nil {
 			return fmt.Errorf("backup: drop table %s: %w", t, err)
+		}
+	}
+
+	// 残留例程(同步场景:上次复制之后新建的过程/函数,dump 的 DROP 段兜不住)。
+	rows, err = db.Query(
+		`SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema = DATABASE()`)
+	if err != nil {
+		return fmt.Errorf("backup: list routines: %w", err)
+	}
+	type routine struct{ name, typ string }
+	var routines []routine
+	for rows.Next() {
+		var r routine
+		if err := rows.Scan(&r.name, &r.typ); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		routines = append(routines, r)
+	}
+	_ = rows.Close()
+	for _, r := range routines {
+		kind := "PROCEDURE"
+		if strings.EqualFold(r.typ, "FUNCTION") {
+			kind = "FUNCTION"
+		}
+		if _, err := db.Exec("DROP " + kind + " IF EXISTS " + quoteMySQLIdent(r.name)); err != nil {
+			return fmt.Errorf("backup: drop routine %s: %w", r.name, err)
 		}
 	}
 	return nil
