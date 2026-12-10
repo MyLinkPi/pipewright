@@ -69,9 +69,17 @@ type pgColumn struct {
 	IdentitySeq string
 	// Binary = bytea 列:取值不经 ::text,原始字节走十六进制字面量回放。
 	Binary bool
+	// GeneratedKind 非空 = 生成列(STORED / VIRTUAL):表达式存放在列默认值槽位
+	// (pg_attrdef)。默认表达式里不能引用其他列,按 DEFAULT 输出回放必败(0A000),须
+	// 渲染成 GENERATED ALWAYS AS (…) 子句;INSERT 不得给生成列赋值。
+	GeneratedKind string
+	Generated     string // 生成表达式
+	// Collation 非空 = 列上显式指定的排序规则(与类型默认不同):建表输出 COLLATE 子句。
+	// 不输出的话列会落到库默认排序规则,文本的比较/排序/唯一性语义随之一变。
+	Collation string
 }
 
-// pgFK 是一条外键声明(表全部建完后统一输出)。
+// pgFK 是一条表级约束声明(外键与 CHECK;表数据灌完后统一输出)。
 type pgFK struct {
 	Table, Name, Def string
 }
@@ -143,7 +151,13 @@ func (s *Service) dumpPostgresProtocol(ctx context.Context, ref *instanceRef, w 
 			_ = db.Close()
 			return err
 		}
-		err = dumpPostgresDatabase(ctx, dbQueryer{db: db}, nil, w)
+		q, closeQ, err := pinPGDump(ctx, db) // 每个库各自一个一致性快照
+		if err != nil {
+			_ = db.Close()
+			return err
+		}
+		err = dumpPostgresDatabase(ctx, q, nil, w)
+		closeQ()
 		_ = db.Close()
 		if err != nil {
 			return err
@@ -156,7 +170,38 @@ func (s *Service) dumpPostgresProtocol(ctx context.Context, ref *instanceRef, w 
 // 基表(形如 schema.name,裸名归 public;跳过视图与引用未选表的外键)。
 // 供数据库复制(internal/dbcopy)复用;整库备份传 nil。
 func DumpPostgresDatabase(ctx context.Context, db *sql.DB, tables []string, w io.Writer) error {
-	return dumpPostgresDatabase(ctx, dbQueryer{db: db}, tables, w)
+	q, closeQ, err := pinPGDump(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer closeQ()
+	return dumpPostgresDatabase(ctx, q, tables, w)
+}
+
+// pgConnQueryer 适配钉住的 *sql.Conn → pgQueryer。
+type pgConnQueryer struct{ conn *sql.Conn }
+
+func (c pgConnQueryer) Query(ctx context.Context, query string, args ...any) (pgRows, error) {
+	return c.conn.QueryContext(ctx, query, args...)
+}
+
+// pinPGDump 在钉住的连接上开 REPEATABLE READ READ ONLY 事务:整个 dump 读同一时间点的
+// 快照——逐语句各自 autocommit 时,并发写入会拷出互相矛盾的父子数据(子表读完后父行
+// 被删,复制件里留下孤儿)。与 pg_dump 同语义;代价是 dump 期间的源库 DDL 会等到 dump
+// 结束。close 回滚只读事务(无副作用)并归还连接。
+func pinPGDump(ctx context.Context, db *sql.DB) (pgQueryer, func(), error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("钉住 dump 连接失败: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("开启 dump 快照事务失败: %w", err)
+	}
+	return pgConnQueryer{conn}, func() {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		_ = conn.Close()
+	}, nil
 }
 
 // dumpPostgresDatabase dump 单个 PG 库(连接已绑定该库)。
@@ -183,7 +228,7 @@ func dumpPostgresDatabase(ctx context.Context, q pgQueryer, tables []string, w i
 	if err := d.dumpTables(ctx); err != nil {
 		return err
 	}
-	// 外键统一段(全部表已建,任意建表顺序可回放)。
+	// 外键与 CHECK 约束统一段(全部表已建并灌完数据,任意建表顺序可回放)。
 	for _, fk := range d.fks {
 		if err := d.printf("-- PWSTMT-ATOM-START\nALTER TABLE %s DROP CONSTRAINT IF EXISTS %s;\nALTER TABLE %s ADD CONSTRAINT %s %s;\n-- PWSTMT-ATOM-END\n\n",
 			fk.Table, pgQuoteIdent(fk.Name), fk.Table, pgQuoteIdent(fk.Name), fk.Def); err != nil {
@@ -475,13 +520,23 @@ func (d *pgDumper) dumpOneTable(ctx context.Context, schema, table string) error
 }
 
 // tableColumns 取列元数据(默认值经 pg_get_expr 求值;bytea 列打二进制标记)。
+// 生成列标记经 to_jsonb(a) 读取:PG 12 之前没有 attgenerated 列,直接引用会报 42703,
+// 按行转 JSON 取键则新旧版本通吃(没有该键即 NULL → ”)。
 func (d *pgDumper) tableColumns(ctx context.Context, schema, table string) ([]pgColumn, error) {
 	rows, err := d.q.Query(ctx,
 		`SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
-			pg_get_expr(def.adbin, def.adrelid), a.atttypid = 'bytea'::regtype
+			pg_get_expr(def.adbin, def.adrelid), a.atttypid = 'bytea'::regtype,
+			coalesce(to_jsonb(a) ->> 'attgenerated', ''),
+			CASE WHEN a.attcollation <> at.typcollation THEN
+				(SELECT CASE WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname)
+						ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
+				 FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace
+				 WHERE co.oid = a.attcollation)
+			END
 		 FROM pg_attribute a
 		 JOIN pg_class c ON c.oid = a.attrelid
 		 JOIN pg_namespace n ON n.oid = c.relnamespace
+		 JOIN pg_type at ON at.oid = a.atttypid
 		 LEFT JOIN pg_attrdef def ON def.adrelid = a.attrelid AND def.adnum = a.attnum
 		 WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
 		 ORDER BY a.attnum`, schema, table)
@@ -491,12 +546,21 @@ func (d *pgDumper) tableColumns(ctx context.Context, schema, table string) ([]pg
 	var cols []pgColumn
 	for rows.Next() {
 		var c pgColumn
-		var def sql.NullString
-		if err := rows.Scan(&c.Name, &c.Type, &c.NotNull, &def, &c.Binary); err != nil {
+		var def, coll sql.NullString
+		var kind string
+		if err := rows.Scan(&c.Name, &c.Type, &c.NotNull, &def, &c.Binary, &kind, &coll); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		c.HasDef, c.Default = def.Valid, def.String
+		c.Collation = coll.String
+		switch kind {
+		case "s":
+			c.GeneratedKind, c.Generated = "STORED", def.String
+		case "v":
+			c.GeneratedKind, c.Generated = "VIRTUAL", def.String
+		default:
+			c.HasDef, c.Default = def.Valid, def.String
+		}
 		cols = append(cols, c)
 	}
 	_ = rows.Close()
@@ -539,26 +603,31 @@ func (d *pgDumper) dumpIndexes(ctx context.Context, schema, table string) error 
 	return nil
 }
 
-// collectForeignKeys 登记外键(表全部建完后统一输出,保证任意建表顺序可回放)。
+// collectForeignKeys 登记外键与 CHECK 约束(表数据灌完后统一输出,保证任意建表顺序
+// 可回放)。外键以外的约束(PK/UNIQUE)是索引承载的,随 pg_get_indexdef 走;CHECK 约束
+// 只在本表内,不随索引走——不单独输出,复制件就会接受源库拒绝的数据。
 // 部分表复制时跳过引用未选表的外键(目标库无该表,回放必失败)。
 func (d *pgDumper) collectForeignKeys(ctx context.Context, schema, table, qn string) error {
 	rows, err := d.q.Query(ctx,
-		`SELECT con.conname, pg_get_constraintdef(con.oid), rn.nspname, rc.relname FROM pg_constraint con
+		`SELECT con.conname, pg_get_constraintdef(con.oid), rn.nspname, rc.relname, con.contype::text
+		 FROM pg_constraint con
 		 JOIN pg_class c ON c.oid = con.conrelid
 		 JOIN pg_namespace n ON n.oid = c.relnamespace
-		 JOIN pg_class rc ON rc.oid = con.confrelid
-		 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-		 WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2 ORDER BY con.conname`, schema, table)
+		 LEFT JOIN pg_class rc ON rc.oid = con.confrelid
+		 LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+		 WHERE con.contype IN ('f', 'c') AND n.nspname = $1 AND c.relname = $2 ORDER BY con.contype, con.conname`,
+		schema, table)
 	if err != nil {
-		return fmt.Errorf("枚举外键失败(%s): %w", table, err)
+		return fmt.Errorf("枚举约束失败(%s): %w", table, err)
 	}
 	for rows.Next() {
-		var name, def, refSchema, refName string
-		if err := rows.Scan(&name, &def, &refSchema, &refName); err != nil {
+		var name, def, kind string
+		var refSchema, refName sql.NullString
+		if err := rows.Scan(&name, &def, &refSchema, &refName, &kind); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		if d.only != nil && !d.only[refSchema+"."+refName] {
+		if kind == "f" && d.only != nil && !d.only[refSchema.String+"."+refName.String] {
 			continue
 		}
 		d.fks = append(d.fks, pgFK{Table: qn, Name: name, Def: def})
@@ -567,7 +636,8 @@ func (d *pgDumper) collectForeignKeys(ctx context.Context, schema, table, qn str
 	return rows.Err()
 }
 
-// dumpViews 视图(基表与外键之后):CREATE OR REPLACE VIEW(pg_get_viewdef)。
+// dumpViews 视图(基表与外键之后):按依赖序 CREATE OR REPLACE VIEW(pg_get_viewdef)——
+// 字典序输出时 a_v 引用 z_v 会因对象尚不存在而失败(42P01)。
 // 部分表复制跳过视图(视图体可能引用未选表)。
 func (d *pgDumper) dumpViews(ctx context.Context) error {
 	if d.only != nil {
@@ -595,7 +665,18 @@ func (d *pgDumper) dumpViews(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	deps, err := d.viewDeps(ctx)
+	if err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(views))
+	byKey := make(map[string]view, len(views))
 	for _, v := range views {
+		key := pgTableKey(v.schema + "." + v.name)
+		keys, byKey[key] = append(keys, key), v
+	}
+	for _, key := range backup.DependencyOrder(keys, deps) {
+		v := byKey[key]
 		if err := d.printf("-- PWSTMT-ATOM-START\nCREATE OR REPLACE VIEW %s.%s AS %s;\n-- PWSTMT-ATOM-END\n\n",
 			pgQuoteIdent(v.schema), pgQuoteIdent(v.name), strings.TrimSpace(v.def)); err != nil {
 			return err
@@ -604,8 +685,49 @@ func (d *pgDumper) dumpViews(ctx context.Context) error {
 	return nil
 }
 
+// viewDeps 取视图之间的引用边(键 schema.name):视图的 rewrite 规则在它引用的每个关系
+// 上各有一条 deptype = n 的 pg_depend 记录;只留视图→视图的边(基表此时已全部建好)。
+// 每个视图另有一条指向自身的 deptype = i 内部依赖,不是依赖边,必须排除——否则排序会
+// 把它判成环而退回字典序(真实服务器上可复现,桩数据里没有这条边)。
+func (d *pgDumper) viewDeps(ctx context.Context) (map[string][]string, error) {
+	rows, err := d.q.Query(ctx,
+		`SELECT DISTINCT dn.nspname, dv.relname, sn.nspname, sv.relname
+		 FROM pg_depend dep
+		 JOIN pg_rewrite rw ON rw.oid = dep.objid
+		 JOIN pg_class dv ON dv.oid = rw.ev_class
+		 JOIN pg_namespace dn ON dn.oid = dv.relnamespace
+		 JOIN pg_class sv ON sv.oid = dep.refobjid
+		 JOIN pg_namespace sn ON sn.oid = sv.relnamespace
+		 WHERE dep.deptype = 'n' AND dv.relkind = 'v' AND sv.relkind = 'v'`)
+	if err != nil {
+		return nil, fmt.Errorf("枚举视图依赖失败: %w", err)
+	}
+	deps := map[string][]string{}
+	for rows.Next() {
+		var ds, dn, ss, sn string
+		if err := rows.Scan(&ds, &dn, &ss, &sn); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		deps[pgTableKey(ds+"."+dn)] = append(deps[pgTableKey(ds+"."+dn)], pgTableKey(ss+"."+sn))
+	}
+	_ = rows.Close()
+	return deps, rows.Err()
+}
+
 // dumpTableData 分批 INSERT(列序 = attnum)。
 func (d *pgDumper) dumpTableData(ctx context.Context, qn string, cols []pgColumn) error {
+	// 生成列由表达式派生,INSERT 不得显式赋值(55000):列清单与取值一并跳过。
+	insertable := make([]pgColumn, 0, len(cols))
+	for _, c := range cols {
+		if c.GeneratedKind == "" {
+			insertable = append(insertable, c)
+		}
+	}
+	if len(insertable) == 0 {
+		return nil
+	}
+	cols = insertable
 	colList := make([]string, len(cols))
 	selList := make([]string, len(cols))
 	override := ""
@@ -634,6 +756,7 @@ func (d *pgDumper) dumpTableData(ctx context.Context, qn string, cols []pgColumn
 		ptrs[i] = &vals[i]
 	}
 	var batch []string
+	batchBytes := 0
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -642,6 +765,7 @@ func (d *pgDumper) dumpTableData(ctx context.Context, qn string, cols []pgColumn
 			return err
 		}
 		batch = batch[:0]
+		batchBytes = 0
 		return nil
 	}
 	for rows.Next() {
@@ -653,8 +777,10 @@ func (d *pgDumper) dumpTableData(ctx context.Context, qn string, cols []pgColumn
 		for i := range vals {
 			parts[i] = renderPGValue(vals[i])
 		}
-		batch = append(batch, "("+strings.Join(parts, ",")+")")
-		if len(batch) >= 200 {
+		row := "(" + strings.Join(parts, ",") + ")"
+		batch = append(batch, row)
+		batchBytes += len(row)
+		if len(batch) >= 200 || batchBytes >= backup.InsertBatchMaxBytes {
 			if err := flush(); err != nil {
 				_ = rows.Close()
 				return err
@@ -673,6 +799,9 @@ func (d *pgDumper) dumpTableData(ctx context.Context, qn string, cols []pgColumn
 // 取代列默认值;SEQUENCE NAME 保原序列名,后续 setval 才能按名命中。
 func renderPGColumn(c pgColumn) string {
 	def := pgQuoteIdent(c.Name) + " " + c.Type
+	if c.Collation != "" {
+		def += " COLLATE " + c.Collation
+	}
 	switch c.Identity {
 	case "a", "d":
 		mode := "ALWAYS"
@@ -684,7 +813,10 @@ func renderPGColumn(c pgColumn) string {
 			def += " (SEQUENCE NAME " + c.IdentitySeq + ")"
 		}
 	default:
-		if c.HasDef && c.Default != "" {
+		switch {
+		case c.GeneratedKind != "":
+			def += " GENERATED ALWAYS AS (" + c.Generated + ") " + c.GeneratedKind
+		case c.HasDef && c.Default != "":
 			def += " DEFAULT " + c.Default
 		}
 	}

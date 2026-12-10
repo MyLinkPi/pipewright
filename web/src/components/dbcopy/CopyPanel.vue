@@ -76,16 +76,30 @@ async function submitCopy(): Promise<void> {
     error.value = t('dbCopy.errNoTables')
     return
   }
+  const input = {
+    sourceInstanceId: props.instanceId,
+    sourceDatabase: props.currentDb,
+    targetInstanceId: targetInstanceId.value,
+    targetDatabase: targetDatabase.value.trim(),
+    tables: scope.value === 'all' ? [] : checked.value,
+  }
   creating.value = true
   error.value = ''
   try {
-    await createDBCopy({
-      sourceInstanceId: props.instanceId,
-      sourceDatabase: props.currentDb,
-      targetInstanceId: targetInstanceId.value,
-      targetDatabase: targetDatabase.value.trim(),
-      tables: scope.value === 'all' ? [] : checked.value,
-    })
+    try {
+      await createDBCopy(input)
+    } catch (err) {
+      // 目标库已存在:后端要求显式覆盖确认,确认后带 overwrite 重试。
+      if (!(err instanceof HttpError) || err.apiError?.code !== 'dbcopy_target_exists') throw err
+      const ok = await confirm.open({
+        title: t('dbCopy.overwriteTitle', { db: input.targetDatabase }),
+        body: t('dbCopy.overwriteBody', { db: input.targetDatabase }),
+        confirmLabel: t('dbCopy.overwriteGo'),
+        variant: 'danger',
+      })
+      if (!ok) return
+      await createDBCopy({ ...input, overwrite: true })
+    }
     await refreshJobs()
   } catch (err) {
     error.value = err instanceof HttpError ? err.message : t('dbCopy.errCreate')

@@ -99,15 +99,16 @@ func stubAssign(dest, v any) error {
 
 // pgStub 按查询特征分派预制行,并记录取数 SELECT(供断言列形态)。
 type pgStub struct {
-	seqErr  error              // 非空 = 序举序列查询返回该错误
-	schemas [][]any            // dumpSchemas 行
-	tables  [][]any            // dumpTables 行
-	seqs    [][]any            // loadSequences 行
-	cols    map[string][][]any // schema.table → tableColumns 行(带 $1/$2 参数)
-	fks     map[string][][]any // schema.table → collectForeignKeys 行(带参数)
-	views   [][]any            // dumpViews 行
-	data    map[string][][]any // 表限定名 → 数据行
-	selects []string           // 取数 SELECT(断言 ::text 列形态)
+	seqErr   error              // 非空 = 序举序列查询返回该错误
+	schemas  [][]any            // dumpSchemas 行
+	tables   [][]any            // dumpTables 行
+	seqs     [][]any            // loadSequences 行
+	cols     map[string][][]any // schema.table → tableColumns 行(带 $1/$2 参数)
+	fks      map[string][][]any // schema.table → collectForeignKeys 行(带参数)
+	views    [][]any            // dumpViews 行
+	viewDeps [][]any            // viewDeps 行(视图 → 视图 引用边)
+	data     map[string][][]any // 表限定名 → 数据行
+	selects  []string           // 取数 SELECT(断言 ::text 列形态)
 }
 
 func (s *pgStub) Query(_ context.Context, q string, args ...any) (pgRows, error) {
@@ -126,6 +127,8 @@ func (s *pgStub) Query(_ context.Context, q string, args ...any) (pgRows, error)
 		return &stubRows{}, nil
 	case strings.Contains(q, "FROM pg_constraint con"):
 		return &stubRows{rows: s.fks[tableOf()]}, nil
+	case strings.Contains(q, "JOIN pg_rewrite rw"):
+		return &stubRows{rows: s.viewDeps}, nil
 	case strings.Contains(q, "relkind = 'v'"):
 		return &stubRows{rows: s.views}, nil
 	case strings.Contains(q, "c.relkind IN ('r','p') AND n.nspname NOT IN"):
@@ -147,7 +150,9 @@ func ns(s string) sql.NullString { return sql.NullString{String: s, Valid: true}
 func ni(v int64) sql.NullInt64   { return sql.NullInt64{Int64: v, Valid: true} }
 
 // newPGStub 是一份固定目录的库:schema s1;public.t_a(serial + bytea + text)、
-// public.t_b(GENERATED ALWAYS identity,外键指向 t_a)、s1.t_c;独立序列 free_seq;视图 v_a。
+// public.t_b(GENERATED ALWAYS identity,外键指向 t_a)、s1.t_c(含 STORED 生成列);独立
+// 序列 free_seq;视图 v_a 与「a_top 依赖 z_base」。列行的末位是 attgenerated 标记
+// (空 = 普通列)。
 func newPGStub() *pgStub {
 	null := sql.NullString{}
 	return &pgStub{
@@ -160,24 +165,37 @@ func newPGStub() *pgStub {
 		tables:  [][]any{{"public", "t_a"}, {"public", "t_b"}, {"s1", "t_c"}},
 		cols: map[string][][]any{
 			"public.t_a": {
-				{"id", "integer", true, ns("nextval('t_a_id_seq'::regclass)"), false},
-				{"body", "bytea", false, null, true},
-				{"note", "text", false, null, false},
+				{"id", "integer", true, ns("nextval('t_a_id_seq'::regclass)"), false, "", null},
+				{"body", "bytea", false, null, true, "", null},
+				{"note", "text", false, null, false, "", null},
 			},
 			"public.t_b": {
-				{"id", "integer", true, null, false},
-				{"pid", "integer", false, null, false},
-				{"name", "character varying(64)", false, null, false},
+				{"id", "integer", true, null, false, "", null},
+				{"pid", "integer", false, null, false, "", null},
+				// 列级排序规则与类型默认不同 → 建表输出 COLLATE。
+				{"name", "character varying(64)", false, null, false, "", ns(`"en-x-icu"`)},
 			},
 			"s1.t_c": {
-				{"id", "bigint", true, null, false},
-				{"v", "text", false, null, false},
+				{"id", "bigint", true, null, false, "", null},
+				{"v", "text", false, null, false, "", null},
+				// 生成列:表达式存放在默认值槽位,带 attgenerated = s 标记。
+				{"twice", "text", false, ns("v || v"), false, "s", null},
 			},
 		},
+		// 约束行:name | def | 引用表 schema | 引用表 | 类型(f = 外键,c = CHECK)。
 		fks: map[string][][]any{
-			"public.t_b": {{"t_b_pid_fkey", "FOREIGN KEY (pid) REFERENCES public.t_a(id)", "public", "t_a"}},
+			"public.t_b": {
+				{"t_b_pid_fkey", "FOREIGN KEY (pid) REFERENCES public.t_a(id)", ns("public"), ns("t_a"), "f"},
+				{"t_b_name_check", "CHECK ((length((name)::text) > 0))", null, null, "c"},
+			},
 		},
-		views: [][]any{{"public", "v_a", "SELECT id, name\n FROM public.t_a;"}},
+		views: [][]any{
+			{"public", "a_top", "SELECT * FROM public.z_base;"},
+			{"public", "v_a", "SELECT id, name\n FROM public.t_a;"},
+			{"public", "z_base", "SELECT * FROM public.t_a;"},
+		},
+		// a_top 依赖字典序靠后的 z_base。
+		viewDeps: [][]any{{"public", "a_top", "public", "z_base"}},
 		data: map[string][][]any{
 			`"public"."t_a"`: {{int64(1), []byte{0xde, 0xad}, "x"}},
 			`"public"."t_b"`: {{int64(1), int64(1), "n"}},
@@ -259,7 +277,10 @@ func TestPGDumpWholeDatabaseStructure(t *testing.T) {
 		`ALTER SEQUENCE "public"."t_a_id_seq" OWNED BY "public"."t_a"."id";`,
 		`SELECT setval('"public"."t_a_id_seq"', 5, true);`,
 		`SELECT setval('"public"."t_b_id_seq"', 3, true);`,
+		// 视图按依赖序:z_base 先于依赖它的 a_top(字典序恰好相反)。
 		`CREATE OR REPLACE VIEW "public"."v_a"`,
+		`CREATE OR REPLACE VIEW "public"."z_base"`,
+		`CREATE OR REPLACE VIEW "public"."a_top"`,
 	)
 	// identity 序列随建表自动创建,不得显式 CREATE SEQUENCE。
 	if strings.Contains(dump, `CREATE SEQUENCE IF NOT EXISTS "public"."t_b_id_seq"`) {
@@ -270,6 +291,13 @@ func TestPGDumpWholeDatabaseStructure(t *testing.T) {
 	}
 	if !strings.Contains(dump, `"id" integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME "public"."t_b_id_seq") NOT NULL`) {
 		t.Error("identity 列未按 identity 子句渲染")
+	}
+	// 生成列渲染成 GENERATED ALWAYS AS (…) STORED,不是 DEFAULT(默认表达式不能引用其他列)。
+	if !strings.Contains(dump, `"twice" text GENERATED ALWAYS AS (v || v) STORED`) {
+		t.Error("生成列未按 GENERATED ALWAYS AS … STORED 渲染")
+	}
+	if strings.Contains(dump, "DEFAULT (v || v)") {
+		t.Error("生成列被当成 DEFAULT 渲染")
 	}
 	// 取值:除 bytea 外一律 ::text;bytea 取原始字节。
 	wantSelects := []string{
@@ -293,6 +321,13 @@ func TestPGDumpWholeDatabaseStructure(t *testing.T) {
 	if !strings.Contains(dump, "ALTER TABLE \"public\".\"t_b\" ADD CONSTRAINT \"t_b_pid_fkey\" FOREIGN KEY (pid) REFERENCES public.t_a(id);") {
 		t.Error("外键段缺失")
 	}
+	// CHECK 约束不随索引走,须单独输出;列级排序规则随建表语句输出。
+	if !strings.Contains(dump, `ALTER TABLE "public"."t_b" ADD CONSTRAINT "t_b_name_check" CHECK ((length((name)::text) > 0));`) {
+		t.Error("CHECK 约束段缺失")
+	}
+	if !strings.Contains(dump, `"name" character varying(64) COLLATE "en-x-icu"`) {
+		t.Error("列级排序规则未输出 COLLATE 子句")
+	}
 }
 
 func TestPGDumpSubset(t *testing.T) {
@@ -306,8 +341,12 @@ func TestPGDumpSubset(t *testing.T) {
 	if strings.Contains(dump, "CREATE SCHEMA") {
 		t.Error("没有选中表的 schema 不应创建")
 	}
-	if strings.Contains(dump, "ADD CONSTRAINT") {
+	if strings.Contains(dump, `"t_b_pid_fkey"`) {
 		t.Error("指向未选表的外键应跳过")
+	}
+	// 选中表自己的 CHECK 约束照常带走(只在本表内,不依赖未选表)。
+	if !strings.Contains(dump, `ADD CONSTRAINT "t_b_name_check" CHECK`) {
+		t.Error("部分表复制丢了选中表的 CHECK 约束")
 	}
 	// 属表未选的序列不输出;选中表的 identity 序列仍 setval;选中 schema 的独立序列保留。
 	if strings.Contains(dump, "t_a_id_seq") {

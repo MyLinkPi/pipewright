@@ -64,6 +64,11 @@ func (s *stubDBA) CreateDatabase(_ context.Context, id, name string) error {
 	return nil
 }
 
+// CreateDatabaseLike 与 CreateDatabase 同款记账(库级属性继承由 dbadmin 自测)。
+func (s *stubDBA) CreateDatabaseLike(_ context.Context, _, _, id, name string) error {
+	return s.CreateDatabase(context.Background(), id, name)
+}
+
 func (s *stubDBA) ConnectBackup(_ context.Context, _, _ string) (*sql.DB, error) {
 	return sql.Open("sqlite", ":memory:")
 }
@@ -89,10 +94,16 @@ func okSeams(cleared *bool) Options {
 	}
 }
 
-// waitJob 轮询等待任务终态(异步 goroutine 完成)。
+// waitJob 轮询等待任务终态(异步 goroutine 完成;桩执行很快,5 秒足够)。
 func waitJob(t *testing.T, s *Service, id string) *Job {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	return waitJobTimeout(t, s, id, 5*time.Second)
+}
+
+// waitJobTimeout 同 waitJob,时限由调用方定(真实库的集成测试用:dump/回放走真网络)。
+func waitJobTimeout(t *testing.T, s *Service, id string, limit time.Duration) *Job {
+	t.Helper()
+	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
 		j, err := s.Get(context.Background(), id)
 		if err != nil {
@@ -171,7 +182,8 @@ func TestCreateValidation(t *testing.T) {
 		{"引擎不一致", func(s *stubDBA, _ *CreateInput) { s.instances["tgt"].Engine = dbadmin.EnginePostgres }, ErrEngineMismatch},
 		{"目标只读", func(s *stubDBA, _ *CreateInput) { s.instances["tgt"].ReadOnly = true }, ErrReadonly},
 		{"源库不存在", func(_ *stubDBA, in *CreateInput) { in.SourceDatabase = "ghost" }, ErrInvalidInput},
-		{"目标库已存在", func(s *stubDBA, _ *CreateInput) { s.databases["tgt"] = []string{"app_copy"} }, ErrInvalidInput},
+		{"目标库已存在", func(s *stubDBA, _ *CreateInput) { s.databases["tgt"] = []string{"app_copy"} }, ErrTargetExists},
+		{"同实例同库自毁", func(_ *stubDBA, in *CreateInput) { in.TargetInstanceID = "src"; in.TargetDatabase = "app" }, ErrInvalidInput},
 		{"勾选表不存在", func(_ *stubDBA, in *CreateInput) { in.Tables = []string{"ghost"} }, ErrInvalidInput},
 	}
 	for _, c := range cases {
@@ -214,6 +226,30 @@ func TestCreateCompletes(t *testing.T) {
 	}
 	if len(done.Tables) != 1 || done.Tables[0] != "users" {
 		t.Fatalf("表清单 = %v, want [users]", done.Tables)
+	}
+}
+
+// TestCreateOverwrite 目标库已存在 + overwrite:清空重建(不建库),终态 completed。
+func TestCreateOverwrite(t *testing.T) {
+	db := storetest.OpenDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	stub := newStubDBA()
+	stub.databases["tgt"] = []string{"app_copy"}
+	cleared := false
+	s := New(db, stub, okSeams(&cleared))
+	job, err := s.Create(context.Background(), CreateInput{
+		SourceInstanceID: "src", SourceDatabase: "app",
+		TargetInstanceID: "tgt", TargetDatabase: "app_copy", Overwrite: true,
+	})
+	if err != nil {
+		t.Fatalf("Create(overwrite): %v", err)
+	}
+	done := waitJob(t, s, job.ID)
+	if done.Status != "completed" || !cleared {
+		t.Fatalf("终态 = %+v(cleared=%v), want completed 且已清库", done, cleared)
+	}
+	if len(stub.created) != 0 {
+		t.Fatalf("覆盖复制不应建库:%v", stub.created)
 	}
 }
 

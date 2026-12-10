@@ -28,6 +28,8 @@ export interface DBCopyInput {
   targetInstanceId: string
   targetDatabase: string
   tables?: string[]
+  /** 目标库已存在时清空重建(前端危险确认后置 true;未确认由后端返回 dbcopy_target_exists)。 */
+  overwrite?: boolean
 }
 
 export async function createDBCopy(input: DBCopyInput): Promise<DBCopyJob> {

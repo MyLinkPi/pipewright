@@ -178,6 +178,9 @@ type Service interface {
 	ServerInfo(ctx context.Context, id string) (*ServerInfo, error)
 	ListDatabases(ctx context.Context, id string) ([]DatabaseInfo, error)
 	CreateDatabase(ctx context.Context, id, name string) error
+	// CreateDatabaseLike 按源库的库级属性建目标库(数据库复制用;属性取不到或目标实例
+	// 不支持时回落到 CreateDatabase 的默认口径)。
+	CreateDatabaseLike(ctx context.Context, srcInstanceID, srcDatabase, tgtInstanceID, targetDatabase string) error
 	DropDatabase(ctx context.Context, id, name string) error
 	ListTables(ctx context.Context, id, db string) ([]TableInfo, error)
 	TableStructure(ctx context.Context, id, db, table string) (*TableStructure, error)

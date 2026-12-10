@@ -34,6 +34,8 @@ func writeDBCopyError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "dbcopy_invalid_input", err.Error())
 	case errors.Is(err, dbcopy.ErrEngineMismatch):
 		writeError(w, http.StatusBadRequest, "dbcopy_engine_mismatch", "源与目标实例引擎不同,无法复制")
+	case errors.Is(err, dbcopy.ErrTargetExists):
+		writeError(w, http.StatusConflict, "dbcopy_target_exists", "目标库已存在(可确认后覆盖)")
 	case errors.Is(err, dbcopy.ErrNotFound):
 		writeError(w, http.StatusNotFound, "dbcopy_not_found", "复制记录或实例不存在")
 	case errors.Is(err, dbcopy.ErrBusy):
@@ -90,6 +92,8 @@ func makeDBCopyCreateHandler(svc *dbcopy.Service, aud audit.Recorder) http.Handl
 		TargetInstanceID string   `json:"targetInstanceId"`
 		TargetDatabase   string   `json:"targetDatabase"`
 		Tables           []string `json:"tables"`
+		// Overwrite 目标库已存在时清空重建(前端危险确认后置 true)。
+		Overwrite bool `json:"overwrite"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -105,7 +109,7 @@ func makeDBCopyCreateHandler(svc *dbcopy.Service, aud audit.Recorder) http.Handl
 		job, err := svc.Create(r.Context(), dbcopy.CreateInput{
 			SourceInstanceID: req.SourceInstanceID, SourceDatabase: req.SourceDatabase,
 			TargetInstanceID: req.TargetInstanceID, TargetDatabase: req.TargetDatabase,
-			Tables: req.Tables,
+			Tables: req.Tables, Overwrite: req.Overwrite,
 		})
 		if err != nil {
 			writeDBCopyError(w, err)
@@ -116,7 +120,7 @@ func makeDBCopyCreateHandler(svc *dbcopy.Service, aud audit.Recorder) http.Handl
 			Detail: map[string]any{
 				"sourceInstanceId": job.SourceInstanceID, "sourceDatabase": job.SourceDatabase,
 				"targetInstanceId": job.TargetInstanceID, "targetDatabase": job.TargetDatabase,
-				"tables": len(job.Tables),
+				"tables": len(job.Tables), "overwrite": req.Overwrite,
 			},
 			IP: clientIP(r),
 		})

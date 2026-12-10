@@ -28,6 +28,9 @@ type connOpts struct {
 	multiStatements bool // MySQL multiStatements / PG simple_protocol(导入)
 	readTimeout     time.Duration
 	connectTimeout  time.Duration
+	// backupSession = 备份/恢复/复制会话:PG 取值文本形态与会话默认值无关,且不继承
+	// 实例的交互式语句超时(见 pgDSN)。
+	backupSession bool
 }
 
 // pgx 驱动名(stdlib 适配)。
@@ -107,6 +110,17 @@ func pgDSN(host string, port int, username, password, database, tlsMode string, 
 	if opts.multiStatements {
 		// 简单协议允许一次 Exec 携带分号分隔的多条语句(导入语义)。
 		q.Set("default_query_exec_mode", "simple_protocol")
+	}
+	if opts.backupSession {
+		// dump 取值走服务端文本输出(::text),形态随会话设置而变:固定成 ISO 日期、
+		// postgres 区间、全精度浮点,回放端无论默认设置如何都能原样解析(源实例配了
+		// German / iso_8601 这类非默认风格时,否则会把日期月日、区间读错)。作为启动
+		// 参数下发,池内每条连接建连即生效。备份/复制是长操作,不继承实例的交互式
+		// 语句超时(大表的 dump/回放会被取消)。
+		q.Set("datestyle", "ISO,MDY") // 值里不能带空格:启动参数原样下发,URL 编码的 "+" 服务器不认
+		q.Set("intervalstyle", "postgres")
+		q.Set("extra_float_digits", "3")
+		q.Set("statement_timeout", "0")
 	}
 	u := url.URL{
 		Scheme:   "postgres",

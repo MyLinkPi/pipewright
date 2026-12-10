@@ -3,6 +3,7 @@ package backup
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestStripMySQLForeignKeys 部分表复制剔除建表 DDL 外键子句(含尾逗号修复)。
@@ -97,5 +98,30 @@ func TestStripMySQLDefiner(t *testing.T) {
 		if got := stripMySQLDefiner(c.ddl); got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.name, got, c.want)
 		}
+	}
+}
+
+// TestFormatMySQLValueTime 时间列必须渲染为带引号字面量(连接 ParseTime=true,
+// DATETIME/TIMESTAMP 扫出 time.Time;未处理会产出未加引号文本 → 回放 1064)。
+func TestFormatMySQLValueTime(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want string
+	}{
+		{"datetime", time.Date(2026, 12, 9, 21, 24, 6, 0, time.UTC), "'2026-12-09 21:24:06'"},
+		{"fractional", time.Date(2026, 12, 9, 21, 24, 6, 123456000, time.UTC), "'2026-12-09 21:24:06.123456'"},
+		{"date", time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC), "'2026-12-09 00:00:00'"},
+		{"int64", int64(42), "42"},
+		{"float", 1.5, "1.5"},
+		{"nil", nil, "NULL"},
+	}
+	for _, c := range cases {
+		if got := formatMySQLValue(c.in, false); got != c.want {
+			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
+		}
+	}
+	if got := formatMySQLValue([]byte{0x01, 0xff}, true); got != "X'01ff'" {
+		t.Errorf("binary: got %s", got)
 	}
 }

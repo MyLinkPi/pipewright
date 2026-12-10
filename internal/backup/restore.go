@@ -322,13 +322,11 @@ func safetyBackupMySQL(opt RestoreOptions, tmpDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	d := &mysqlDumper{db: db, w: f}
-	schema, serr := d.currentSchema(context.Background())
-	if serr != nil {
-		_ = f.Close()
-		return "", serr
-	}
-	err = d.dumpWhole(context.Background(), schema)
+	// 与定时备份走同一个 dump 会话(钉住连接、时区/sql_mode/字符集规范化、一致性快照)。
+	// 直接拿裸连接 dump 的产物按 DSN/服务器的会话默认值渲染:TIMESTAMP 是默认时区的
+	// 文本,而回放头部按 UTC 解释,服务器时区非 UTC 时恢复回来整体偏移;ANSI_QUOTES 下
+	// 还是双引号标识符,回放直接报错。
+	err = dumpPlatformDatabase(context.Background(), db, f)
 	_ = f.Close()
 	if err != nil {
 		return "", fmt.Errorf("backup: safety dump: %w", err)

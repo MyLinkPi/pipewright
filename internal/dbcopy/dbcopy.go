@@ -37,6 +37,9 @@ var (
 	ErrBusy           = errors.New("dbcopy: the source or target database is in use by another copy/sync")
 	ErrReadonly       = errors.New("dbcopy: target instance is read-only, unlock before copy/sync")
 	ErrEngineMismatch = errors.New("dbcopy: source and target engines differ")
+	// ErrTargetExists 目标库已存在且未确认覆盖:前端据此弹危险确认,确认后带
+	// overwrite 重试(清空重建,语义同首次同步)。
+	ErrTargetExists = errors.New("dbcopy: target database already exists")
 )
 
 // Job 是一个复制对的运行记录(同步重跑同一行)。
@@ -61,6 +64,9 @@ type CreateInput struct {
 	TargetInstanceID string
 	TargetDatabase   string
 	Tables           []string // 空 = 整库
+	// Overwrite 目标库已存在时清空重建(等价于对该目标做首次同步;UI 强确认后
+	// 才置 true)。false 时目标已存在 → ErrTargetExists。
+	Overwrite bool
 }
 
 // DumpRequest 是单库 dump 的执行参数(seam 入参)。
@@ -239,6 +245,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Job, error) {
 	if !validDBName(in.TargetDatabase) {
 		return nil, fmt.Errorf("%w: 目标库名仅允许字母/数字/_/-,不超过 63 字符", ErrInvalidInput)
 	}
+	// 自毁防护:同实例同名 = 覆盖/清空源库自身(overwrite 也绝不放过)。
+	if in.SourceInstanceID == in.TargetInstanceID && in.SourceDatabase == in.TargetDatabase {
+		return nil, fmt.Errorf("%w: 源与目标为同一个库", ErrInvalidInput)
+	}
 	src, err := s.dba.Get(ctx, in.SourceInstanceID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: 源实例不存在", ErrNotFound)
@@ -264,8 +274,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	if exists {
-		return nil, fmt.Errorf("%w: 目标库 %s 已存在(复制只建新库;刷新请用同步)", ErrInvalidInput, in.TargetDatabase)
+	if exists && !in.Overwrite {
+		return nil, fmt.Errorf("%w: 目标库 %s 已存在", ErrTargetExists, in.TargetDatabase)
 	}
 	tables := normalizeTables(src.Engine, in.Tables)
 	if err := s.validateTables(ctx, in.SourceInstanceID, in.SourceDatabase, tables); err != nil {
@@ -276,11 +286,15 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Job, error) {
 	if !ok {
 		return nil, ErrBusy
 	}
+	phase := "preparing"
+	if in.Overwrite {
+		phase = "clearing"
+	}
 	job := &Job{
 		ID:               "dbc-" + uuid.NewString(),
 		SourceInstanceID: in.SourceInstanceID, SourceDatabase: in.SourceDatabase,
 		TargetInstanceID: in.TargetInstanceID, TargetDatabase: in.TargetDatabase,
-		Tables: tables, Status: "running", Phase: "preparing",
+		Tables: tables, Status: "running", Phase: phase,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := s.insert(job); err != nil {
@@ -288,7 +302,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Job, error) {
 		return nil, err
 	}
 	// 与请求生命周期解耦:页面关闭不中断复制。
-	go s.run(job, src.Engine, false, release)
+	go s.run(job, src.Engine, in.Overwrite, release)
 	return job, nil
 }
 

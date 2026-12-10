@@ -27,6 +27,7 @@ func TestWriteDBCopyError(t *testing.T) {
 	}{
 		{fmt.Errorf("%w: 目标库名非法", dbcopy.ErrInvalidInput), http.StatusBadRequest, "dbcopy_invalid_input"},
 		{dbcopy.ErrEngineMismatch, http.StatusBadRequest, "dbcopy_engine_mismatch"},
+		{fmt.Errorf("%w: 目标库 app 已存在", dbcopy.ErrTargetExists), http.StatusConflict, "dbcopy_target_exists"},
 		{dbcopy.ErrNotFound, http.StatusNotFound, "dbcopy_not_found"},
 		{dbcopy.ErrBusy, http.StatusConflict, "dbcopy_busy"},
 		{dbcopy.ErrReadonly, http.StatusForbidden, "dbcopy_readonly"},
@@ -82,6 +83,10 @@ func (s *routeStubDBA) CreateDatabase(_ context.Context, _, name string) error {
 	s.dbs = append(s.dbs, name)
 	s.created = append(s.created, name)
 	return nil
+}
+
+func (s *routeStubDBA) CreateDatabaseLike(ctx context.Context, _, _, id, name string) error {
+	return s.CreateDatabase(ctx, id, name)
 }
 
 func (s *routeStubDBA) ConnectBackup(_ context.Context, _, _ string) (*sql.DB, error) {

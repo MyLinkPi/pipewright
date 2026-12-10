@@ -391,17 +391,23 @@ func (s *service) execTableDDL(ctx context.Context, id, db, verb, table string) 
 	return nil
 }
 
-// CreateDatabase 建库(严格标识符白名单;MySQL 服务器级执行,PG 在维护库执行)。
+// CreateDatabase 建库(平台默认口径:严格标识符白名单;MySQL utf8mb4_unicode_ci,PG 实例
+// 默认设置。MySQL 服务器级执行,PG 在维护库执行)。
 func (s *service) CreateDatabase(ctx context.Context, id, name string) error {
-	return s.execDatabaseDDL(ctx, id, name, false)
+	inst, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.createDatabase(ctx, inst, name, "")
 }
 
 // DropDatabase 删库(不可逆;审计与确认在 httpapi/前端层)。
 func (s *service) DropDatabase(ctx context.Context, id, name string) error {
-	return s.execDatabaseDDL(ctx, id, name, true)
+	return s.dropDatabase(ctx, id, name)
 }
 
-func (s *service) execDatabaseDDL(ctx context.Context, id, name string, drop bool) error {
+// dropDatabase 严格标识符白名单;MySQL 服务器级执行,PG 在维护库执行。
+func (s *service) dropDatabase(ctx context.Context, id, name string) error {
 	inst, err := s.Get(ctx, id)
 	if err != nil {
 		return err
@@ -424,16 +430,145 @@ func (s *service) execDatabaseDDL(ctx context.Context, id, name string, drop boo
 		return err
 	}
 	defer conn.Close()
-	var stmt string
-	if drop {
-		stmt = "DROP DATABASE " + mustQuote(inst.Engine, name)
-	} else if inst.Engine == EngineMySQL {
-		stmt = "CREATE DATABASE " + mustQuote(inst.Engine, name) + " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-	} else {
-		stmt = "CREATE DATABASE " + mustQuote(inst.Engine, name)
-	}
-	if _, err := conn.ExecContext(qctx, stmt); err != nil {
+	if _, err := conn.ExecContext(qctx, "DROP DATABASE "+mustQuote(inst.Engine, name)); err != nil {
 		return humanQueryError(err)
 	}
 	return nil
+}
+
+// CreateDatabaseLike 按源库的库级属性建目标库(数据库复制用):MySQL 带上源库的默认
+// 字符集/排序规则,PG 带上编码与区域设置(libc / ICU / builtin 提供方)。表级属性随
+// dump 的建表语句原样带走,库级属性只决定「日后在库里新建对象」的默认值与文本排序
+// 规则——所以源库属性取不到、或目标实例不支持这套属性(跨版本的排序规则、跨平台的
+// 区域设置)时,逐级回落到更朴素的写法,最后回落到 CreateDatabase 的默认口径,不让
+// 复制失败。
+func (s *service) CreateDatabaseLike(ctx context.Context, srcInstanceID, srcDatabase, tgtInstanceID, targetDatabase string) error {
+	tgt, err := s.Get(ctx, tgtInstanceID)
+	if err != nil {
+		return err
+	}
+	candidates := s.databaseOptionsLike(ctx, tgt.Engine, srcInstanceID, srcDatabase)
+	for _, opts := range candidates {
+		if err := s.createDatabase(ctx, tgt, targetDatabase, opts); err == nil {
+			return nil
+		}
+	}
+	// 最后一级:平台默认口径。它也失败就返回它的错误(多半是「库已存在」这类与属性
+	// 无关的原因,比属性不兼容的报错更贴近真相)。
+	return s.CreateDatabase(ctx, tgtInstanceID, targetDatabase)
+}
+
+// createDatabase 建库;opts 是拼在库名后的建库选项(空 = 平台默认口径)。
+func (s *service) createDatabase(ctx context.Context, inst *Instance, name, opts string) error {
+	if err := ensureWritable(inst); err != nil {
+		return err
+	}
+	if err := validateDatabaseName(name); err != nil {
+		return err
+	}
+	if opts == "" {
+		if inst.Engine == EngineMySQL {
+			opts = " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+		}
+	}
+	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	var conn *sql.DB
+	var err error
+	if inst.Engine == EngineMySQL {
+		conn, err = s.connectAnyDB(qctx, inst, connOpts{})
+	} else {
+		conn, err = s.connect(qctx, inst, "postgres", connOpts{})
+	}
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(qctx, "CREATE DATABASE "+mustQuote(inst.Engine, name)+opts); err != nil {
+		return humanQueryError(err)
+	}
+	return nil
+}
+
+// databaseOptionsLike 读取源库的库级属性,渲染成建库选项的候选序列(由「最像源库」到
+// 「最朴素」依次尝试);空 = 按默认口径建。属性名一律经字面量转义/白名单校验后才拼进 DDL。
+func (s *service) databaseOptionsLike(ctx context.Context, engine, srcInstanceID, srcDatabase string) []string {
+	src, err := s.Get(ctx, srcInstanceID)
+	if err != nil || src.Engine != engine {
+		return nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	if engine == EngineMySQL {
+		conn, err := s.connect(qctx, src, "", connOpts{})
+		if err != nil {
+			return nil
+		}
+		defer conn.Close()
+		var cs, coll string
+		if err := conn.QueryRowContext(qctx,
+			`SELECT default_character_set_name, default_collation_name FROM information_schema.schemata WHERE schema_name = ?`,
+			srcDatabase).Scan(&cs, &coll); err != nil || !plainIdent(cs) || !plainIdent(coll) {
+			return nil
+		}
+		return []string{" CHARACTER SET " + cs + " COLLATE " + coll}
+	}
+
+	conn, err := s.connect(qctx, src, "postgres", connOpts{})
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	var enc, coll, ctype, provider, locale string
+	// 提供方与区域设置经 to_jsonb 读取,新旧版本通吃:PG 15 之前没有 datlocprovider 列
+	// (那时只有 libc 一种);ICU/builtin 区域设置 PG 15–16 在 daticulocale、PG 17 起
+	// 在 datlocale(没有的键取出来是 NULL)。
+	if err := conn.QueryRowContext(qctx,
+		`SELECT pg_encoding_to_char(d.encoding), d.datcollate, d.datctype,
+			coalesce(to_jsonb(d) ->> 'datlocprovider', 'c'),
+			coalesce(to_jsonb(d) ->> 'daticulocale', to_jsonb(d) ->> 'datlocale', '')
+		 FROM pg_database d WHERE d.datname = $1`, srcDatabase).Scan(&enc, &coll, &ctype, &provider, &locale); err != nil {
+		return nil
+	}
+	if enc == "" || coll == "" || ctype == "" {
+		return nil
+	}
+	libc := " TEMPLATE template0 ENCODING " + pgStringLit(enc) + " LC_COLLATE " + pgStringLit(coll) + " LC_CTYPE " + pgStringLit(ctype)
+	switch provider {
+	case "i":
+		if locale == "" {
+			return []string{libc}
+		}
+		// 目标实例不支持 ICU 提供方(PG 15 之前)时退到同一套 libc 区域设置。
+		return []string{" TEMPLATE template0 ENCODING " + pgStringLit(enc) +
+			" LOCALE_PROVIDER icu ICU_LOCALE " + pgStringLit(locale) +
+			" LC_COLLATE " + pgStringLit(coll) + " LC_CTYPE " + pgStringLit(ctype), libc}
+	case "b":
+		if locale == "" {
+			return []string{libc}
+		}
+		// builtin 提供方是 PG 17 起才有;更早的目标实例退到 libc(两者的 'C' 排序等价)。
+		return []string{" TEMPLATE template0 ENCODING " + pgStringLit(enc) +
+			" LOCALE_PROVIDER builtin BUILTIN_LOCALE " + pgStringLit(locale) +
+			" LC_COLLATE " + pgStringLit(coll) + " LC_CTYPE " + pgStringLit(ctype), libc}
+	}
+	return []string{libc}
+}
+
+// plainIdent 报告 s 是否只含字母/数字/下划线(非空)。
+func plainIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// pgStringLit 渲染 PG 单引号字符串字面量(内部单引号双写)。
+func pgStringLit(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

@@ -18,7 +18,7 @@ func (s *service) ConnectBackup(ctx context.Context, id, database string) (*sql.
 	if err != nil {
 		return nil, err
 	}
-	return s.connect(ctx, inst, database, connOpts{multiStatements: true})
+	return s.connect(ctx, inst, database, connOpts{multiStatements: true, backupSession: true})
 }
 
 // RevealPassword 解密返回实例连接密码,仅供服务端备份链路构造 SSH 执行环境

@@ -47,13 +47,13 @@ func defaultClear(ctx context.Context, engine string, db *sql.DB) error {
 // defaultReplay 分块回放(PWSTMT-ATOM 标记感知;连接须 multiStatements/simple_protocol)。
 func defaultReplay(db *sql.DB, r io.Reader) error { return backup.ReplayChunkedSQL(db, r) }
 
-// run 执行任务并写回终态。sync=true 先清库,false 先建库。
-func (s *Service) run(job *Job, engine string, sync bool, release func()) {
+// run 执行任务并写回终态。clearFirst=true 先清库(同步/覆盖复制),false 先建库(新建复制)。
+func (s *Service) run(job *Job, engine string, clearFirst bool, release func()) {
 	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
 
-	err := s.execute(ctx, job, engine, sync)
+	err := s.execute(ctx, job, engine, clearFirst)
 	job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	job.Phase = ""
 	if err != nil {
@@ -78,8 +78,8 @@ func (s *Service) setPhase(id, phase string) {
 }
 
 // execute 执行主体。连接均为短连接,用完即关。
-func (s *Service) execute(ctx context.Context, job *Job, engine string, sync bool) error {
-	if sync {
+func (s *Service) execute(ctx context.Context, job *Job, engine string, clearFirst bool) error {
+	if clearFirst {
 		s.setPhase(job.ID, "clearing")
 		conn, err := s.dba.ConnectBackup(ctx, job.TargetInstanceID, job.TargetDatabase)
 		if err != nil {
@@ -92,7 +92,11 @@ func (s *Service) execute(ctx context.Context, job *Job, engine string, sync boo
 		}
 	} else {
 		s.setPhase(job.ID, "preparing")
-		if err := s.dba.CreateDatabase(ctx, job.TargetInstanceID, job.TargetDatabase); err != nil {
+		// 新建的目标库按源库的库级属性建(字符集/排序规则/编码/区域设置):表级属性随
+		// DDL 原样带走,但日后在复制件里新建的对象以库级属性为默认值。同步/覆盖不动
+		// 既有目标库。
+		if err := s.dba.CreateDatabaseLike(ctx,
+			job.SourceInstanceID, job.SourceDatabase, job.TargetInstanceID, job.TargetDatabase); err != nil {
 			return fmt.Errorf("创建目标库失败: %w", err)
 		}
 	}
