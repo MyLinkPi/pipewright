@@ -186,6 +186,10 @@ onBeforeUnmount(() => {
             <span class="faint">通告网段</span>
             <span>{{ routeCount }}</span>
           </div>
+          <div class="metric">
+            <span class="faint">身份组</span>
+            <span>{{ snap?.join.groups.length ? snap.join.groups.join('、') : '—' }}</span>
+          </div>
         </div>
       </div>
     </section>

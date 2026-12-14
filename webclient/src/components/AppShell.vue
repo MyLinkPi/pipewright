@@ -21,6 +21,7 @@ const nav = [
   { to: '/peers', label: '对端' },
   { to: '/routes', label: '网段路由' },
   { to: '/proxy', label: '本地代理' },
+  { to: '/groups', label: '身份组' },
   { to: '/config', label: '配置总览' },
   { to: '/config/connection', label: '连接参数' },
   { to: '/aliyun', label: '阿里云安全组' },

@@ -171,9 +171,22 @@ type joinView struct {
 	VirtualIP     string   `json:"virtualIp"`
 	Hostname      string   `json:"hostname"`
 	RelayOnly     bool     `json:"relayOnly"` // 中转模式:仅连配置对端,其余经中继
+	// Groups 是所属身份组(仅组名);GroupSecrets 回显已知组及密钥存在性(密钥只写不读)。
+	Groups       []string          `json:"groups"`
+	GroupSecrets []groupSecretView `json:"groupSecrets"`
+}
+
+// groupSecretView 是一个已知身份组的回显(密钥只报存在性)。
+type groupSecretView struct {
+	Name      string `json:"name"`
+	HasSecret bool   `json:"hasSecret"`
 }
 
 func toConfigView(cfg Config) configView {
+	groupSecrets := make([]groupSecretView, 0, len(cfg.Join.GroupSecrets))
+	for _, g := range cfg.Join.GroupSecrets {
+		groupSecrets = append(groupSecrets, groupSecretView{Name: g.Name, HasSecret: g.Secret != ""})
+	}
 	proxies := cfg.Proxies
 	if proxies == nil {
 		proxies = []ProxyConfig{}
@@ -198,6 +211,8 @@ func toConfigView(cfg Config) configView {
 			VirtualIP:     cfg.Join.VirtualIP,
 			Hostname:      cfg.Join.Hostname,
 			RelayOnly:     cfg.Join.RelayOnly,
+			Groups:        nonNil(cfg.Join.Groups),
+			GroupSecrets:  groupSecrets,
 		},
 		Routes: nonNil(cfg.Routes),
 		Socks5: Socks5Config{
@@ -235,8 +250,8 @@ func (s *ipcServer) handleConfigGet(w http.ResponseWriter, _ *http.Request) {
 	writeIPCJSON(w, http.StatusOK, toConfigView(cfg))
 }
 
-// ConfigSetRequest 是配置更新请求:全部字段可选,仅提交的字段覆盖;networkSecret 与
-// credential 只写不读(空串 = 保持已存值)。
+// ConfigSetRequest 是配置更新请求:全部字段可选,仅提交的字段覆盖;networkSecret、
+// credential 与组密钥只写不读(空串 = 保持已存值)。
 type ConfigSetRequest struct {
 	Enabled       *bool   `json:"enabled"`
 	NetworkName   *string `json:"networkName"`
@@ -248,6 +263,8 @@ type ConfigSetRequest struct {
 	VirtualIP         *string        `json:"virtualIp"`
 	Hostname          *string        `json:"hostname"`
 	RelayOnly         *bool          `json:"relayOnly"`
+	Groups            *[]string      `json:"groups"`       // 所属身份组(整体替换)
+	GroupSecrets      *[]GroupSecret `json:"groupSecrets"` // 已知组及密钥(整体替换);空密钥 = 保持同名组的已存密钥
 	Routes            *[]string      `json:"routes"`
 	Socks5Enabled     *bool          `json:"socks5Enabled"`
 	Socks5Port        *int           `json:"socks5Port"`
@@ -295,6 +312,23 @@ func (s *ipcServer) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.RelayOnly != nil {
 		cfg.Join.RelayOnly = *body.RelayOnly
+	}
+	if body.Groups != nil {
+		cfg.Join.Groups = *body.Groups
+	}
+	if body.GroupSecrets != nil {
+		kept := make(map[string]string, len(cfg.Join.GroupSecrets))
+		for _, g := range cfg.Join.GroupSecrets {
+			kept[g.Name] = g.Secret
+		}
+		rows := make([]GroupSecret, 0, len(*body.GroupSecrets))
+		for _, g := range *body.GroupSecrets {
+			if strings.TrimSpace(g.Secret) == "" {
+				g.Secret = kept[strings.TrimSpace(g.Name)]
+			}
+			rows = append(rows, g)
+		}
+		cfg.Join.GroupSecrets = rows
 	}
 	if body.Routes != nil {
 		cfg.Routes = *body.Routes
@@ -424,11 +458,18 @@ func (rt *Runtime) ImportJoin(raw []byte, replaceRoutes bool) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	local := cfg
 	join, routes, _, err := ImportExport(raw)
 	if err != nil {
 		return cfg, err
 	}
+	// 导出文件未携带身份组时保留本机已配的组:手工录入的组密钥不应被一次重新导入
+	// 清空;文件带了组则以文件为准(组随 join 段整体替换)。
+	keepGroups := len(join.Groups) == 0 && len(join.GroupSecrets) == 0
 	cfg.Join = join
+	if keepGroups {
+		cfg.Join.Groups, cfg.Join.GroupSecrets = local.Join.Groups, local.Join.GroupSecrets
+	}
 	if replaceRoutes {
 		cfg.Routes = routes
 	} else {

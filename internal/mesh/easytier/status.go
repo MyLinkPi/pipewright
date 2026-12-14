@@ -19,6 +19,7 @@
 package easytier
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,13 +124,14 @@ var rpcListenProbe func(addr string) error = RPCAddrReachable
 // execCLIRunner 返回基于 os/exec 的实现:每次调用的完整命令行与 stdout/stderr 都进
 // 日志(pwclient log / 平台日志,前缀 easytier-cli);stderr 摘要必进错误文本
 // (clap/连接错误的原因都写在 stderr,不透出则无从排查)。
-// CLI 命令行本身不含密钥类参数(敏感值只在 core 侧,落日志前经 maskArgs 打码)。
+// CLI 命令行本身不含密钥类参数(敏感值只在 core 侧,落日志前经 maskArgs 打码);
+// 输出里的 node info 配置快照与 credential generate 结果经 logSafeOutput 省略(含密钥)。
 func execCLIRunner(cliPath string) cliRunner {
 	return func(ctx context.Context, args []string) ([]byte, error) {
 		log.Printf("easytier-cli: 执行 %s", strings.Join(append([]string{cliPath}, args...), " "))
 		out, err := exec.CommandContext(ctx, cliPath, args...).Output()
 		if err == nil {
-			log.Printf("easytier-cli: 输出(%s): %s", describeArgs(args), abbrevOutput(string(out)))
+			log.Printf("easytier-cli: 输出(%s): %s", describeArgs(args), abbrevOutput(logSafeOutput(args, out)))
 			return out, nil
 		}
 		desc := describeArgs(args)
@@ -188,6 +190,85 @@ func abbrevOutput(s string) string {
 		return "…(前文省略)" + s[len(s)-cap:]
 	}
 	return s
+}
+
+// logSafeOutput 生成可落日志的 easytier-cli 输出(返回给解析的仍是原始输出):
+//   - node info 的 config 字段是 core 的整份配置 TOML 快照 —— EasyTier 不脱敏,含
+//     network_secret 与身份组 group_secret,而状态解析并不读它:替换为占位符;解析
+//     不了却仍疑似配置快照(输出被污染 / 截断)时整段省略;
+//   - credential generate 的输出含 credential_secret(临时设备的入网私钥,按纪律只在
+//     签发响应里出现一次):整段省略;
+//   - 其余查询原样返回。
+func logSafeOutput(args []string, out []byte) string {
+	verb := describeArgs(args)
+	if strings.HasPrefix(verb, "credential generate") {
+		return credentialOutputOmitted
+	}
+	if !strings.HasPrefix(verb, "node") {
+		return string(out)
+	}
+	if safe, ok := replaceJSONField(out, "config", nodeConfigOmitted); ok {
+		return safe
+	}
+	// 解析不了(输出被额外日志污染 / 半截)却仍疑似配置快照:宁可整段省略,也不把可能
+	// 含密钥的明文落盘 —— 日志少一行,好过泄一份密钥。
+	if bytes.Contains(out, []byte(`"config":`)) {
+		return nodeInfoOmitted
+	}
+	return string(out)
+}
+
+// nodeInfoOmitted 是无法安全解析的 node info 输出的整段替身。
+const nodeInfoOmitted = "<输出未能安全解析,已整体省略(疑似含配置快照)>"
+
+// credentialOutputOmitted 是 credential generate 输出的整段替身:输出格式无文档承诺
+// (文本形态下私钥出现在 credential_secret 行与示例命令两处),故不解析、整体省略。
+const credentialOutputOmitted = "<已整体省略:含凭据私钥>"
+
+// nodeConfigOmitted 是落日志时替换 node info 里 config 字段的占位值。
+const nodeConfigOmitted = `"<已省略:含密钥>"`
+
+// replaceJSONField 返回把顶层对象的 field 成员替换为 value 后的 JSON(其余成员保持
+// 原顺序与原样,仅去掉成员间的空白)。不是 JSON 对象或形状不符时返回 ok=false。
+func replaceJSONField(out []byte, field, value string) (string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(out))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return "", false
+	}
+	var b bytes.Buffer
+	b.WriteByte('{')
+	first := true
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return "", false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", false
+		}
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		encoded, _ := json.Marshal(key)
+		b.Write(encoded)
+		b.WriteByte(':')
+		if key == field {
+			b.WriteString(value)
+			continue
+		}
+		b.Write(val)
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return "", false
+	}
+	b.WriteByte('}')
+	return b.String(), true
 }
 
 // describeArgs 取人读的动词部分(剥掉旗子与其值):如 "-o json node info" → "node info"。

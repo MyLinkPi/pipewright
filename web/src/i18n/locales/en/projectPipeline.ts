@@ -16,6 +16,7 @@ export default {
   pacOnHint: 'Runs read .pipewright.yml from the run branch in the repo (falling back to this config if the file is missing or invalid).',
   pacOffHint: 'When on, each run reads .pipewright.yml from the repo root on the run branch (falling back to this config if missing or invalid).',
   pacToggleFailed: 'Failed to toggle. Please try again.',
+  saveAndRunPacNote: '"Pipeline as code" is on: this run reads {file} from the repository on the run branch. The configuration saved here is only used when that file is missing or invalid.',
 
   // ─── PR status checks (commit status writeback · Story 8-9 / FR-8-9) ─
   prStatusTitle: 'PR status checks',
@@ -59,6 +60,7 @@ export default {
   badgeErrors: '{n} errors',
   saving: 'Saving…',
   saveDraft: 'Save',
+  saveAndRun: 'Save and run',
 
   // ─── banners / status ───────────────────────────────────────────
   dismiss: 'Dismiss',

@@ -13,6 +13,8 @@ export interface JoinStatus {
   peers: string[]
   virtualIp: string
   hostname: string
+  /** 配置声明的所属身份组(仅组名;EasyTier 不提供运行时回读)。 */
+  groups: string[]
 }
 
 export interface Socks5Status {
@@ -138,6 +140,21 @@ export interface JoinView {
   hostname: string
   /** 中转模式:仅连接配置的对端,其余节点经中继(受限网络防 P2P 直连被断网)。 */
   relayOnly: boolean
+  /** 所属身份组(EasyTier ACL 身份组,仅组名)。 */
+  groups: string[]
+  /** 已知的身份组;组密钥只报存在性(内容只写不读)。 */
+  groupSecrets: GroupSecretView[]
+}
+
+export interface GroupSecretView {
+  name: string
+  hasSecret: boolean
+}
+
+/** 身份组密钥的写入载荷:secret 留空 = 保持同名组的已存密钥。 */
+export interface GroupSecretInput {
+  name: string
+  secret: string
 }
 
 export interface Socks5Config {
@@ -182,6 +199,8 @@ export interface ConfigSetRequest {
   virtualIp?: string
   hostname?: string
   relayOnly?: boolean
+  groups?: string[]
+  groupSecrets?: GroupSecretInput[]
   routes?: string[]
   socks5Enabled?: boolean
   socks5Port?: number

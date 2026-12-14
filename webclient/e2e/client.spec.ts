@@ -109,6 +109,50 @@ test('安全组:空行保存给出三段校验提示', async ({ page }) => {
   await expect(page.getByText('安全组每行须填', { exact: false })).toBeVisible()
 })
 
+test('身份组:缺密钥被拦,保存后总览回显且不出现密钥明文', async ({ page }) => {
+  await openApp(page)
+  await page.getByRole('link', { name: '身份组' }).click()
+
+  // 只填组名不填密钥:前端校验拦下。
+  await page.getByRole('button', { name: '添加组' }).click()
+  await page.getByPlaceholder('如 admin').fill('e2e-dev')
+  await page.getByRole('button', { name: '保存并应用' }).click()
+  await expect(page.getByText('组「e2e-dev」缺少组密钥', { exact: false })).toBeVisible()
+
+  // 补上密钥保存:「本机加入」未打开 → 只登记已知组,只提交身份组两个键。
+  await page.getByPlaceholder('组密钥（至少 4 个字符）').fill('e2e-acl-secret')
+  const [first] = await Promise.all([
+    page.waitForRequest(
+      (req) => req.url().endsWith('/api/config') && req.method() === 'PUT',
+    ),
+    page.getByRole('button', { name: '保存并应用' }).click(),
+  ])
+  const payload = JSON.parse(first.postData() ?? '{}')
+  expect(Object.keys(payload).sort()).toEqual(['groupSecrets', 'groups'])
+  expect(payload.groups).toEqual([])
+  expect(payload.groupSecrets).toEqual([{ name: 'e2e-dev', secret: 'e2e-acl-secret' }])
+
+  // 保存后密钥只报存在性;页面任何位置都不出现明文。
+  await expect(page.getByPlaceholder('已配置，留空保持不变')).toBeVisible()
+  await expect(page.locator('body')).not.toContainText('e2e-acl-secret')
+
+  // 打开「本机加入」再保存:提交所属组;密钥留空由后端保持。
+  await page.getByRole('switch').first().click()
+  const [second] = await Promise.all([
+    page.waitForRequest(
+      (req) => req.url().endsWith('/api/config') && req.method() === 'PUT',
+    ),
+    page.getByRole('button', { name: '保存并应用' }).click(),
+  ])
+  const joined = JSON.parse(second.postData() ?? '{}')
+  expect(joined.groups).toEqual(['e2e-dev'])
+  expect(joined.groupSecrets).toEqual([{ name: 'e2e-dev', secret: '' }])
+
+  await page.getByRole('link', { name: '配置总览' }).click()
+  await expect(page.getByText('e2e-dev').first()).toBeVisible()
+  await expect(page.locator('body')).not.toContainText('e2e-acl-secret')
+})
+
 test('日志:可进入并显示日志容器', async ({ page }) => {
   await openApp(page)
   await page.getByRole('link', { name: '日志' }).click()

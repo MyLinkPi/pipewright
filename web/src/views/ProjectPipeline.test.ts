@@ -2,6 +2,7 @@
  * ProjectPipeline 视图级回归:
  *  ① settings 加载失败时,vars/envs tab 点保存不再「假成功」(错误横幅 + 不发请求)。
  *  ② 脏检查键序无关:画布回写内容等价但键序不同的 stages 不报脏(改回原值不判脏)。
+ *  ③ 保存并运行:先全 scope 落库再弹触发弹窗;保存失败不弹;创建运行后跳转运行详情。
  * 重型子面板全部 stub;API 层 vi.mock。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -11,11 +12,14 @@ import { nextTick } from 'vue'
 import type { PipelineDTO, PipelineStage } from '../api/pipeline'
 import type { SettingsDTO } from '../api/pipelineSettings'
 import { saveSettings } from '../api/pipelineSettings'
+import type { Project } from '../api/projects'
 
 // ─── API mocks ───────────────────────────────────────────────────────────────
 
 const getPipelineMock = vi.fn()
 const getSettingsMock = vi.fn()
+const listProjectsMock = vi.fn()
+const routerPushMock = vi.fn()
 
 vi.mock('../api/pipeline', () => ({
   getPipeline: (...args: unknown[]) => getPipelineMock(...args),
@@ -27,7 +31,7 @@ vi.mock('../api/pipelineSettings', () => ({
 }))
 vi.mock('../api/credentials', () => ({ listCredentials: vi.fn().mockResolvedValue([]) }))
 vi.mock('../api/projects', () => ({
-  listProjects: vi.fn().mockResolvedValue([]),
+  listProjects: (...args: unknown[]) => listProjectsMock(...args),
   updateProject: vi.fn(),
 }))
 vi.mock('../api/servers', () => ({ listServers: vi.fn().mockResolvedValue([]) }))
@@ -38,7 +42,11 @@ vi.mock('../api/pipelineValidation', () => ({ getValidation: vi.fn().mockResolve
 let routeQuery: Record<string, string> = { tab: 'vars' }
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: 'p1' }, query: routeQuery }),
-  useRouter: () => ({ replace: vi.fn(), beforeEach: vi.fn(() => vi.fn()) }),
+  useRouter: () => ({
+    replace: vi.fn(),
+    push: (...args: unknown[]) => routerPushMock(...args),
+    beforeEach: vi.fn(() => vi.fn()),
+  }),
 }))
 
 import ProjectPipeline from './ProjectPipeline.vue'
@@ -63,6 +71,25 @@ function settingsDTO(): SettingsDTO {
   }
 }
 
+function projectDTO(over: Partial<Project> = {}): Project {
+  return {
+    id: 'p1',
+    name: 'acme-web',
+    repoUrl: 'https://example.com/acme/web.git',
+    defaultBranch: 'main',
+    credentialId: 'c-1',
+    credentialName: 'cred',
+    pacEnabled: false,
+    prStatusEnabled: false,
+    lastRunStatus: null,
+    lastRunAt: null,
+    serviceRegs: [],
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    ...over,
+  }
+}
+
 /** 供脏检查用例:stub 画布组件,捕获实例以便手动 emit update。 */
 const PipelineCanvasStub = {
   name: 'PipelineCanvas',
@@ -70,11 +97,20 @@ const PipelineCanvasStub = {
   emits: ['update'],
 }
 
+/** 供保存并运行用例:stub 触发弹窗,断言 props / 手动 emit close、triggered。 */
+const ManualTriggerModalStub = {
+  name: 'ManualTriggerModal',
+  template: '<div class="trigger-stub" />',
+  props: ['project', 'note'],
+  emits: ['close', 'triggered'],
+}
+
 function mountView() {
   return mount(ProjectPipeline, {
     global: {
       stubs: {
         PipelineCanvas: PipelineCanvasStub,
+        ManualTriggerModal: ManualTriggerModalStub,
         VarsCacheTab: true,
         TriggersPanel: true,
         RunnerPanel: true,
@@ -95,6 +131,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   routeQuery = { tab: 'vars' }
   getPipelineMock.mockResolvedValue(pipelineDTO([]))
+  // 默认项目列表为空 → project 未加载(「保存并运行」按钮禁用);相关用例自行覆盖。
+  listProjectsMock.mockResolvedValue([])
 })
 
 describe('ProjectPipeline — settings 加载失败时保存不假成功', () => {
@@ -148,6 +186,7 @@ function mountViewEx(extra: Record<string, unknown> = {}) {
       stubs: {
         PipelineCanvas: PipelineCanvasStub,
         VarsCacheTab: VarsCacheTabStub,
+        ManualTriggerModal: ManualTriggerModalStub,
         TriggersPanel: true,
         RunnerPanel: true,
         ValidationPanel: true,
@@ -314,5 +353,146 @@ describe('ProjectPipeline — 脏检查键序无关(改回原值不判脏)', () 
     // 位置回归:未保存提示应与状态标签同处标题区,而非混进右上操作按钮组
     expect(w.find('.pipeline-title .unsaved-chip').exists()).toBe(true)
     expect(w.find('.pipeline-top-actions .unsaved-chip').exists()).toBe(false)
+  })
+})
+
+describe('ProjectPipeline — 保存并运行', () => {
+  const serverStage: PipelineStage = { id: 'p_s1', name: 's1', jobs: [] } as unknown as PipelineStage
+  const renamedStages = (): PipelineStage[] => [{ ...serverStage, name: 'renamed' } as unknown as PipelineStage]
+
+  /** 项目已加载、流水线与 settings 就绪的干净编辑器。 */
+  async function mountReady(project: Project = projectDTO()) {
+    listProjectsMock.mockResolvedValue([project])
+    getSettingsMock.mockResolvedValue(settingsDTO())
+    getPipelineMock.mockResolvedValue(pipelineDTO([serverStage]))
+    const { savePipeline } = await import('../api/pipeline')
+    vi.mocked(savePipeline).mockResolvedValue(pipelineDTO([serverStage]))
+    const w = mountViewEx()
+    await flushPromises()
+    return w
+  }
+
+  /** 点「保存并运行」并等保存流程走完,返回触发弹窗 stub。 */
+  async function clickSaveAndRun(w: Awaited<ReturnType<typeof mountReady>>) {
+    await w.find('.top-btn--run').trigger('click')
+    await flushPromises()
+    return w.findComponent(ManualTriggerModalStub)
+  }
+
+  it('位置回归:紧邻「保存」左侧,原主按钮仍在最右', async () => {
+    const w = await mountReady()
+    const actions = w.findAll('.pipeline-top-actions .top-btn')
+
+    expect(actions[actions.length - 1].classes()).toContain('top-btn--save')
+    expect(actions[actions.length - 2].classes()).toContain('top-btn--run')
+    expect(actions[actions.length - 2].text()).toBe('保存并运行')
+  })
+
+  it('没有未保存的修改 → 不发包,直接弹触发弹窗(带项目信息,不带说明)', async () => {
+    const { savePipeline } = await import('../api/pipeline')
+    const w = await mountReady()
+    const stub = await clickSaveAndRun(w)
+
+    expect(savePipeline).not.toHaveBeenCalled()
+    expect(saveSettings).not.toHaveBeenCalled()
+    expect(stub.exists()).toBe(true)
+    expect(stub.props('project')).toMatchObject({ id: 'p1', defaultBranch: 'main' })
+    expect(stub.props('note')).toBe('')
+    expect(routerPushMock).not.toHaveBeenCalled()
+  })
+
+  it('画布脏 → 先落库,全部成功后才弹触发弹窗', async () => {
+    const { savePipeline } = await import('../api/pipeline')
+    const w = await mountReady()
+    w.findComponent(PipelineCanvasStub).vm.$emit('update', renamedStages())
+    await nextTick()
+    expect(w.findComponent(ManualTriggerModalStub).exists()).toBe(false)
+
+    const stub = await clickSaveAndRun(w)
+
+    expect(savePipeline).toHaveBeenCalledTimes(1)
+    expect(stub.exists()).toBe(true)
+    // 落库后画布不再脏
+    expect(w.find('.unsaved-chip').exists()).toBe(false)
+  })
+
+  it('保存失败 → 停在错误横幅,不弹触发弹窗(不拿未落库的配置去跑)', async () => {
+    const { savePipeline } = await import('../api/pipeline')
+    const w = await mountReady()
+    vi.mocked(savePipeline).mockRejectedValue(new Error('boom'))
+    w.findComponent(PipelineCanvasStub).vm.$emit('update', renamedStages())
+    await nextTick()
+
+    const stub = await clickSaveAndRun(w)
+
+    expect(savePipeline).toHaveBeenCalledTimes(1)
+    expect(w.find('.pipeline-banner--error').exists()).toBe(true)
+    expect(stub.exists()).toBe(false)
+  })
+
+  it('保存进行中:只有被点的按钮转圈,「保存」仅禁用', async () => {
+    const { savePipeline } = await import('../api/pipeline')
+    const w = await mountReady()
+    let release!: (dto: PipelineDTO) => void
+    vi.mocked(savePipeline).mockReturnValue(new Promise<PipelineDTO>((resolve) => { release = resolve }))
+    w.findComponent(PipelineCanvasStub).vm.$emit('update', renamedStages())
+    await nextTick()
+
+    await w.find('.top-btn--run').trigger('click')
+    await nextTick()
+
+    const runBtn = w.find('.top-btn--run')
+    const saveBtn = w.find('.top-btn--save')
+    expect(runBtn.text()).toContain('保存中')
+    expect(runBtn.attributes('aria-busy')).toBe('true')
+    expect(saveBtn.text()).toBe('保存')
+    expect(saveBtn.attributes('disabled')).toBeDefined()
+    expect(w.findComponent(ManualTriggerModalStub).exists()).toBe(false)
+
+    release(pipelineDTO([serverStage]))
+    await flushPromises()
+
+    expect(w.findComponent(ManualTriggerModalStub).exists()).toBe(true)
+    expect(w.find('.top-btn--save').attributes('disabled')).toBeUndefined()
+  })
+
+  it('弹窗创建运行 → 收起弹窗并跳转运行详情', async () => {
+    const w = await mountReady()
+    await clickSaveAndRun(w)
+
+    w.findComponent(ManualTriggerModalStub).vm.$emit('triggered', { id: 'run_9' })
+    await nextTick()
+
+    expect(routerPushMock).toHaveBeenCalledWith('/runs/run_9')
+    expect(w.findComponent(ManualTriggerModalStub).exists()).toBe(false)
+  })
+
+  it('弹窗关闭 → 留在编辑器,不创建运行', async () => {
+    const w = await mountReady()
+    await clickSaveAndRun(w)
+
+    w.findComponent(ManualTriggerModalStub).vm.$emit('close')
+    await nextTick()
+
+    expect(w.findComponent(ManualTriggerModalStub).exists()).toBe(false)
+    expect(routerPushMock).not.toHaveBeenCalled()
+  })
+
+  it('流水线即代码开启 → 弹窗说明本次运行读仓库文件(含项目指定的文件名)', async () => {
+    const w = await mountReady(projectDTO({ pacEnabled: true, pacFile: 'ci/pw.yml' }))
+    const stub = await clickSaveAndRun(w)
+
+    expect(stub.props('note')).toContain('流水线即代码')
+    expect(stub.props('note')).toContain('ci/pw.yml')
+  })
+
+  it('项目信息未加载 → 按钮禁用(弹窗无从取默认分支),「保存」不受影响', async () => {
+    getSettingsMock.mockResolvedValue(settingsDTO())
+    getPipelineMock.mockResolvedValue(pipelineDTO([serverStage]))
+    const w = mountViewEx()
+    await flushPromises()
+
+    expect(w.find('.top-btn--run').attributes('disabled')).toBeDefined()
+    expect(w.find('.top-btn--save').attributes('disabled')).toBeUndefined()
   })
 })

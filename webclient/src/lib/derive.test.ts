@@ -14,6 +14,7 @@ function snapshot(patch: Partial<StatusSnapshot> = {}): StatusSnapshot {
       peers: ['tcp://1.2.3.4:11010'],
       virtualIp: '',
       hostname: 'host-a',
+      groups: [],
     },
     routes: ['10.0.0.0/8'],
     socks5: { enabled: false, port: 1080, exitNodes: [] },

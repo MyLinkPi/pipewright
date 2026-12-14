@@ -367,6 +367,7 @@ const svcForm = ref({
   upstreamKind: 'container' as UpstreamKind,
   upstream: '',
   upstreamPort: 8080,
+  upstreamPath: '',
   tcpListenPort: 13306,
   stripPathPrefix: false,
   peerNodeId: '',
@@ -534,6 +535,10 @@ async function addService(): Promise<void> {
       upstreamKind: svcForm.value.upstreamKind,
       upstream: isStatic || isForward ? '' : svcForm.value.upstream.trim(),
       upstreamPort: isStatic || isForward ? 0 : Number(svcForm.value.upstreamPort),
+      upstreamPath:
+        isStatic || isForward || svcForm.value.protocol !== 'http'
+          ? ''
+          : svcForm.value.upstreamPath.trim(),
       tcpListenPort: svcForm.value.protocol === 'tcp' ? Number(svcForm.value.tcpListenPort) : undefined,
       peerNodeId: isForward ? svcForm.value.peerNodeId : undefined,
       peerServiceId: isForward ? svcForm.value.peerServiceId : undefined,
@@ -698,6 +703,7 @@ const svcEditForm = ref({
   upstreamKind: 'container' as UpstreamKind,
   upstream: '',
   upstreamPort: 8080,
+  upstreamPath: '',
   tcpListenPort: 13306,
   stripPathPrefix: false,
   peerNodeId: '',
@@ -717,6 +723,7 @@ function startSvcEdit(s: RegisteredService): void {
     upstreamKind: s.upstreamKind,
     upstream: s.upstream,
     upstreamPort: s.upstreamPort || 8080,
+    upstreamPath: s.upstreamPath || '',
     tcpListenPort: s.tcpListenPort || 13306,
     stripPathPrefix: s.stripPathPrefix,
     peerNodeId: s.peerNodeId,
@@ -756,6 +763,7 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
       upstreamKind: f.upstreamKind,
       upstream: isStatic || isForward ? '' : f.upstream.trim(),
       upstreamPort: isStatic || isForward ? 0 : Number(f.upstreamPort),
+      upstreamPath: isStatic || isForward || f.protocol !== 'http' ? '' : f.upstreamPath.trim(),
       tcpListenPort: f.protocol === 'tcp' ? Number(f.tcpListenPort) : undefined,
       peerNodeId: isForward ? f.peerNodeId : undefined,
       peerServiceId: isForward ? f.peerServiceId : undefined,
@@ -1126,6 +1134,18 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
               <span class="field__lbl">{{ t('serviceReg.services.upstreamPort') }}</span>
               <input v-model.number="svcForm.upstreamPort" class="field__in" type="number" min="1" max="65535" required />
             </label>
+            <label
+              v-if="svcForm.upstreamKind !== 'static' && svcForm.upstreamKind !== 'forward' && svcForm.protocol === 'http'"
+              class="field"
+            >
+              <span class="field__lbl">{{ t('serviceReg.services.upstreamPath') }}</span>
+              <input
+                v-model="svcForm.upstreamPath"
+                class="field__in"
+                type="text"
+                :placeholder="t('serviceReg.services.upstreamPathPlaceholder')"
+              />
+            </label>
             <label v-if="svcForm.protocol === 'tcp'" class="field">
               <span class="field__lbl">{{ t('serviceReg.services.listenPort') }}</span>
               <input v-model.number="svcForm.tcpListenPort" class="field__in" type="number" min="1" max="65535" required />
@@ -1180,7 +1200,7 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                 <span class="sreg__kv-v">
                   <template v-if="s.upstreamKind === 'static'">→ {{ t('serviceReg.services.staticTag') }}</template>
                   <template v-else-if="s.upstreamKind === 'forward'">→ {{ forwardTargetLabel(s) }}</template>
-                  <template v-else>→ {{ s.upstream }}:{{ s.upstreamPort }}</template>
+                  <template v-else>→ {{ s.upstream }}:{{ s.upstreamPort }}{{ s.upstreamPath }}</template>
                   <span class="sreg__tag">{{ s.protocol === 'http' ? edgeScheme(s).toUpperCase() : s.protocol.toUpperCase() }}</span>
                   <span v-if="s.aliases && s.aliases.length" class="sreg__tag">
                     {{ s.aliases.map((a) => `${a}.${s.baseDomain}`).join(' ') }}
@@ -1354,6 +1374,18 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                 <label v-if="svcEditForm.upstreamKind !== 'static' && svcEditForm.upstreamKind !== 'forward'" class="field">
                   <span class="field__lbl">{{ t('serviceReg.services.upstreamPort') }}</span>
                   <input v-model.number="svcEditForm.upstreamPort" class="field__in" type="number" min="1" max="65535" required />
+                </label>
+                <label
+                  v-if="svcEditForm.upstreamKind !== 'static' && svcEditForm.upstreamKind !== 'forward' && svcEditForm.protocol === 'http'"
+                  class="field"
+                >
+                  <span class="field__lbl">{{ t('serviceReg.services.upstreamPath') }}</span>
+                  <input
+                    v-model="svcEditForm.upstreamPath"
+                    class="field__in"
+                    type="text"
+                    :placeholder="t('serviceReg.services.upstreamPathPlaceholder')"
+                  />
                 </label>
               </div>
               <div class="sreg__grid2">

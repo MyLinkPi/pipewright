@@ -22,6 +22,7 @@ const target: Record<string, string> = {
   virtualIp: '/config/connection',
   hostname: '/config/connection',
   peers: '/config/connection',
+  groups: '/groups',
   easytier: '/config/connection',
   routes: '/routes',
   socks5: '/proxy',

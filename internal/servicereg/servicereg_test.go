@@ -5,15 +5,20 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -772,35 +777,39 @@ func TestValidUpstreamHost(t *testing.T) {
 }
 
 // TestNormalizeUpstreamAddress address 上游的可选 http(s):// 前缀:归一小写存储、仅 http
-// 服务可用、host 复用 validUpstreamHost;其它 scheme / 空 host / 带端口 / tcp 带前缀拒绝。
+// 服务可用、host 复用 validUpstreamHost;端口/基础路径拆到独立字段(见 parseUpstreamAddress)。
 func TestNormalizeUpstreamAddress(t *testing.T) {
 	// 裸地址:原样通过(网关默认 http 连上游)。
 	for _, ok := range []string{"host.docker.internal", "10.0.0.5", "db.internal"} {
-		if v, ok2 := normalizeUpstreamAddress(ProtocolHTTP, ok); !ok2 || v != ok {
+		if v, _, _, ok2 := parseUpstreamAddress(ProtocolHTTP, ok); !ok2 || v != ok {
 			t.Fatalf("%q 应原样通过,得 %q ok=%v", ok, v, ok2)
 		}
 	}
 	// 显式 scheme(http 服务):scheme 归一小写(host 大小写不敏感,原样保留)。
-	if v, ok := normalizeUpstreamAddress(ProtocolHTTP, "https://master.test.example.com"); !ok || v != "https://master.test.example.com" {
+	if v, _, _, ok := parseUpstreamAddress(ProtocolHTTP, "https://master.test.example.com"); !ok || v != "https://master.test.example.com" {
 		t.Fatalf("https 前缀应原样存储,得 %q ok=%v", v, ok)
 	}
-	if v, ok := normalizeUpstreamAddress(ProtocolHTTP, "HTTPS://master.test.example.com"); !ok || v != "https://master.test.example.com" {
+	if v, _, _, ok := parseUpstreamAddress(ProtocolHTTP, "HTTPS://master.test.example.com"); !ok || v != "https://master.test.example.com" {
 		t.Fatalf("scheme 应归一小写,得 %q ok=%v", v, ok)
 	}
-	if v, ok := normalizeUpstreamAddress(ProtocolHTTP, "HTTP://10.0.0.5"); !ok || v != "http://10.0.0.5" {
+	if v, _, _, ok := parseUpstreamAddress(ProtocolHTTP, "HTTP://10.0.0.5"); !ok || v != "http://10.0.0.5" {
 		t.Fatalf("http 前缀应归一存储,得 %q ok=%v", v, ok)
 	}
-	if _, ok := normalizeUpstreamAddress(ProtocolHTTP, "https://host.docker.internal"); !ok {
+	if _, _, _, ok := parseUpstreamAddress(ProtocolHTTP, "https://host.docker.internal"); !ok {
 		t.Fatalf("https://host.docker.internal 应合法")
 	}
+	// 前缀带端口:合法,端口拆出(不再要求走独立字段)。
+	if v, port, _, ok := parseUpstreamAddress(ProtocolHTTP, "https://host.example.com:8443"); !ok || v != "https://host.example.com" || port != 8443 {
+		t.Fatalf("https://host.example.com:8443 应拆出端口,得 %q %d ok=%v", v, port, ok)
+	}
 	// 非法形态。
-	for _, bad := range []string{"ftp://x", "https://", "https://host:8443", "https://a b", "https://-bad"} {
-		if _, ok := normalizeUpstreamAddress(ProtocolHTTP, bad); ok {
+	for _, bad := range []string{"ftp://x", "https://", "https://a b", "https://-bad", "https://host:8443x"} {
+		if _, _, _, ok := parseUpstreamAddress(ProtocolHTTP, bad); ok {
 			t.Fatalf("%q 应非法", bad)
 		}
 	}
 	// tcp 上游不接受 scheme 前缀(stream 透传无 TLS 反代语义)。
-	if _, ok := normalizeUpstreamAddress(ProtocolTCP, "https://db.internal"); ok {
+	if _, _, _, ok := parseUpstreamAddress(ProtocolTCP, "https://db.internal"); ok {
 		t.Fatalf("tcp 上游不应接受 scheme 前缀")
 	}
 }
@@ -851,7 +860,10 @@ func (fakeSealer) OpenSecret(s []byte) ([]byte, error) {
 }
 
 // fakeTarget 是捕获 Exec/Upload 的假 target.Service(照抄 proxy 包测试桩)。
+// 记录受 mu 保护(并发 apply 测试从多个 goroutine 调用);resultFor 在锁外调用,可在里面
+// 卡住模拟慢命令。并发场景读记录须经 cmdSnapshot。
 type fakeTarget struct {
+	mu              sync.Mutex
 	execCalls       [][]string
 	execServers     []string // 与 execCalls 一一对应:该次命令发往的 serverID
 	uploads         []string
@@ -876,8 +888,10 @@ func (f *fakeTarget) DialDirect(context.Context, string, int, string, string) (t
 func (f *fakeTarget) SetPlacement(context.Context, string, string, string) error { return nil }
 func (f *fakeTarget) ListPools(context.Context) ([]*target.ServerPool, error)    { return nil, nil }
 func (f *fakeTarget) Exec(_ context.Context, serverID string, cmd []string) (*target.ExecResult, error) {
+	f.mu.Lock()
 	f.execCalls = append(f.execCalls, cmd)
 	f.execServers = append(f.execServers, serverID)
+	f.mu.Unlock()
 	if f.resultForServer != nil {
 		if r := f.resultForServer(serverID, cmd); r != nil {
 			return r, nil
@@ -888,7 +902,18 @@ func (f *fakeTarget) Exec(_ context.Context, serverID string, cmd []string) (*ta
 			return r, nil
 		}
 	}
+	// mktemp -d(证书私有临时目录):默认回一个格式合法的固定路径;生产侧校验格式后才使用。
+	if len(cmd) == 3 && cmd[0] == "mktemp" && cmd[1] == "-d" {
+		return &target.ExecResult{ExitCode: 0, Stdout: fakeCertTmpDir}, nil
+	}
 	return &target.ExecResult{ExitCode: 0}, nil
+}
+
+// cmdSnapshot 返回已记录命令的拷贝(持锁读取;并发断言必须经它读)。
+func (f *fakeTarget) cmdSnapshot() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.execCalls...)
 }
 
 // ExecWithStdin 满足 target.Service 接口(sudo -S 追加);servicereg 不用 stdin,转发 Exec 语义。
@@ -898,9 +923,12 @@ func (f *fakeTarget) ExecWithStdin(ctx context.Context, id string, cmd []string,
 }
 
 func (f *fakeTarget) Upload(_ context.Context, serverID string, content io.Reader, remotePath string) error {
+	// 先在锁外读尽内容(读可能阻塞),再持锁记账。
+	b, _ := io.ReadAll(content)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.uploads = append(f.uploads, remotePath)
 	f.uploadServers = append(f.uploadServers, serverID)
-	b, _ := io.ReadAll(content)
 	if f.uploadBytes == nil {
 		f.uploadBytes = map[string]string{}
 	}
@@ -936,6 +964,41 @@ func hasCmd(f *fakeTarget, prefix ...string) bool {
 		}
 	}
 	return false
+}
+
+// nthCmdIndex 返回第 n 条(从 1 数)匹配前缀的命令序号(不足 n 条则 -1;顺序断言用)。
+func nthCmdIndex(cmds [][]string, n int, prefix ...string) int {
+	joined := strings.Join(prefix, " ")
+	for i, c := range cmds {
+		if strings.HasPrefix(strings.Join(c, " "), joined) {
+			n--
+			if n == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// countCmdExact 统计与 want 逐参数完全相等的命令条数(「恰一次」断言用)。
+func countCmdExact(cmds [][]string, want ...string) int {
+	joined := strings.Join(want, " ")
+	n := 0
+	for _, c := range cmds {
+		if strings.Join(c, " ") == joined {
+			n++
+		}
+	}
+	return n
+}
+
+// joinCmds 把命令清单拼成每行一条(断言失败时展示)。
+func joinCmds(cmds [][]string) string {
+	var b strings.Builder
+	for _, c := range cmds {
+		b.WriteString(strings.Join(c, " ") + "\n")
+	}
+	return b.String()
 }
 
 // hasCmdOn 报告是否向指定主机发过匹配前缀的命令(多机 apply 断言用)。
@@ -1241,9 +1304,12 @@ func TestUploadCertRoundtripAndApply(t *testing.T) {
 				t.Fatalf("缺命令 %v,实际:\n%s", prefix, joinAllCmds(ft))
 			}
 		}
-		// 证书密文经 docker cp 下发(Upload 出现在证书与配置临时路径)。
-		if !uploadTo(ft, "/tmp/pipewright-sr-cert-efg.com-privkey.pem") {
+		// 私钥只经宿主私有临时目录中转后 docker cp(不落 /tmp 顶层),目录随后删除。
+		if !uploadTo(ft, fakeCertTmpDir+"/privkey.pem") {
 			t.Fatalf("应下发私钥文件:%v", ft.uploads)
+		}
+		if !hasCmd(ft, "rm", "-rf", fakeCertTmpDir) {
+			t.Fatalf("下发后应删除证书私有临时目录:\n%s", joinAllCmds(ft))
 		}
 
 		// 错配的证书/私钥 → ErrInvalidCert。
@@ -1283,6 +1349,619 @@ func TestApplyNginxTestFailureKeepsConfig(t *testing.T) {
 		if len(list) != 0 {
 			t.Fatalf("编排失败的服务应回滚:%v", list)
 		}
+	})
+}
+
+// TestApplyCopiesConfDirAsWhole conf.d 的下发是整目录一次 docker cp(拷入中转 + 落正式目录),
+// 命令数不随服务数增长;次序仍是「拷入中转 → nginx -t → 换正式 conf.d → reload」。
+func TestApplyCopiesConfDirAsWhole(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestService(t, st.DB)
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "efg.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 网关未配置时建服务是纯配置态(不发命令);建完再配网关,命令全出自最后这一次 Apply。
+		names := []string{"a", "b", "c"}
+		for _, name := range names {
+			if _, err := svc.CreateService(ctx, CreateServiceInput{DomainID: dom.ID, Name: name, Upstream: "web", UpstreamPort: 80}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := svc.UpdateSettings(ctx, SettingsUpdate{ServerID: strPtr("srv1")}); err != nil {
+			t.Fatal(err)
+		}
+		ft.execCalls = nil
+		if err := svc.Apply(ctx); err != nil {
+			t.Fatalf("apply:%v", err)
+		}
+		// 宿主中转仍逐文件落盘(整目录拷贝的来源)。
+		for _, name := range names {
+			if !uploadTo(ft, nginxStageDir+"/conf.d/"+name+".efg.com.conf") {
+				t.Fatalf("服务配置应先落到宿主中转目录:%s\n%v", name, ft.uploads)
+			}
+		}
+		stageCp := []string{"docker", "cp", nginxStageDir + "/conf.d/.", "pipewright-nginx:" + nginxStageDir + "/conf.d"}
+		liveCp := []string{"docker", "cp", nginxStageDir + "/conf.d/.", "pipewright-nginx:" + nginxConfDir}
+		cmds := ft.cmdSnapshot()
+		for _, want := range [][]string{stageCp, liveCp} {
+			if n := countCmdExact(cmds, want...); n != 1 {
+				t.Fatalf("整目录拷贝应恰执行 1 次,得 %d:%v\n%s", n, want, joinCmds(cmds))
+			}
+		}
+		// docker cp 总数固定:两份主配置拷入中转 + conf.d 拷入中转 + conf.d 落正式 + 主配置落正式。
+		total := 0
+		for _, c := range cmds {
+			if len(c) > 1 && c[0] == "docker" && c[1] == "cp" {
+				total++
+			}
+		}
+		if total != 5 {
+			t.Fatalf("docker cp 应恰 5 次(与服务数无关),得 %d:\n%s", total, joinCmds(cmds))
+		}
+		// 先测后换的次序不变。
+		iStage, iTest := nthCmdIndex(cmds, 1, stageCp...), nthCmdIndex(cmds, 1, "docker", "exec", "pipewright-nginx", "nginx", "-t")
+		iLive, iReload := nthCmdIndex(cmds, 1, liveCp...), nthCmdIndex(cmds, 1, "docker", "exec", "pipewright-nginx", "nginx", "-s", "reload")
+		if iStage < 0 || iTest < 0 || iLive < 0 || iReload < 0 || !(iStage < iTest && iTest < iLive && iLive < iReload) {
+			t.Fatalf("应按「拷入中转 → nginx -t → 换正式 conf.d → reload」执行:%d %d %d %d\n%s", iStage, iTest, iLive, iReload, joinCmds(cmds))
+		}
+	})
+}
+
+// TestApplyWithoutServicesSkipsConfDirCopy 没有任何服务文件时不做 conf.d 的整目录拷贝
+// (空目录无内容可拷);正式 conf.d 仍清空重建并 reload。
+func TestApplyWithoutServicesSkipsConfDirCopy(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestService(t, st.DB)
+		ctx := context.Background()
+		if _, err := svc.UpdateSettings(ctx, SettingsUpdate{ServerID: strPtr("srv1")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Apply(ctx); err != nil {
+			t.Fatalf("apply:%v", err)
+		}
+		for _, c := range ft.execCalls {
+			if len(c) == 4 && c[0] == "docker" && c[1] == "cp" && strings.HasPrefix(c[2], nginxStageDir+"/conf.d") {
+				t.Fatalf("无服务文件不应拷 conf.d:%v\n%s", c, joinAllCmds(ft))
+			}
+		}
+		for _, prefix := range [][]string{
+			{"docker", "exec", "pipewright-nginx", "rm", "-rf", nginxConfDir},
+			{"docker", "exec", "pipewright-nginx", "nginx", "-t"},
+			{"docker", "exec", "pipewright-nginx", "nginx", "-s", "reload"},
+		} {
+			if !hasCmd(ft, prefix...) {
+				t.Fatalf("缺命令 %v:\n%s", prefix, joinAllCmds(ft))
+			}
+		}
+	})
+}
+
+// fakeCertTmpDir 是测试桩对 mktemp -d 的固定应答(格式须过生产侧校验);certTmpDirPrefix
+// 是证书私有临时目录在宿主上的路径前缀(模板去掉随机段)。
+const (
+	fakeCertTmpDir   = "/tmp/pipewright-sr-cert.abc123"
+	certTmpDirPrefix = "/tmp/pipewright-sr-cert."
+)
+
+// newCertVolumeFake 让 fake 如实模拟「网关容器卷里的证书文件」:sha256sum 按卷内现状应答
+// (文件缺失 → 非零退出且不出该行),证书经 docker cp 落位时记下上传内容的哈希。返回卷映射
+// (容器内路径 → sha256)与「哈希命令可用」开关。
+func newCertVolumeFake(ft *fakeTarget) (vol map[string]string, hashOK *bool) {
+	vol = map[string]string{}
+	hashOK = new(bool)
+	*hashOK = true
+	base := gwContainerUp(nginxBootstrapVer)
+	ft.resultFor = func(cmd []string) *target.ExecResult {
+		switch {
+		case len(cmd) >= 5 && cmd[0] == "docker" && cmd[1] == "exec" && cmd[3] == "sha256sum":
+			if !*hashOK {
+				return &target.ExecResult{ExitCode: 127, Stderr: "sha256sum: not found"}
+			}
+			var b strings.Builder
+			exit := 0
+			for _, p := range cmd[4:] {
+				if h, ok := vol[p]; ok {
+					b.WriteString(h + "  " + p + "\n")
+				} else {
+					exit = 1
+				}
+			}
+			return &target.ExecResult{ExitCode: exit, Stdout: b.String()}
+		case len(cmd) == 4 && cmd[0] == "docker" && cmd[1] == "cp" && strings.HasPrefix(cmd[2], certTmpDirPrefix):
+			_, dest, _ := strings.Cut(cmd[3], ":")
+			sum := sha256.Sum256([]byte(ft.uploadBytes[cmd[2]]))
+			vol[dest] = hex.EncodeToString(sum[:])
+			return &target.ExecResult{ExitCode: 0}
+		}
+		return base(cmd)
+	}
+	return vol, hashOK
+}
+
+func TestParseSha256Sum(t *testing.T) {
+	a := strings.Repeat("0a", 32)
+	b := strings.ToUpper(strings.Repeat("bc", 32))
+	got := parseSha256Sum(a + "  /etc/pipewright/certs/efg.com/fullchain.pem\r\n" +
+		b + "  /etc/pipewright/certs/efg.com/privkey.pem\n" +
+		"\n" +
+		"sha256sum: /etc/pipewright/certs/hij.com/fullchain.pem: No such file or directory\n" +
+		" " + a + " */binary/mode\n" +
+		"garbage\n")
+	want := map[string]string{
+		"/etc/pipewright/certs/efg.com/fullchain.pem": a,
+		"/etc/pipewright/certs/efg.com/privkey.pem":   strings.ToLower(b),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("应只认出 %d 行,得 %d:%v", len(want), len(got), got)
+	}
+	for p, h := range want {
+		if got[p] != h {
+			t.Fatalf("%s 应为 %s,得 %q", p, h, got[p])
+		}
+	}
+}
+
+// TestDeployCertsSkipsUnchangedCerts 证书下发按内容哈希增量:容器内已是同一份证书的基域不再
+// 下发(不落宿主临时文件、不 docker cp);有变的才下发,哈希读不出时退回全量下发。
+func TestDeployCertsSkipsUnchangedCerts(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+		vol, hashOK := newCertVolumeFake(ft)
+		ctx := context.Background()
+		efg, err := svc.CreateDomain(ctx, "efg.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hij, err := svc.CreateDomain(ctx, "hij.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		efgPEM, efgKey := selfSignedCertPEM(t, []string{"*.efg.com"})
+		hijPEM, hijKey := selfSignedCertPEM(t, []string{"*.hij.com"})
+		for _, c := range []struct{ id, certPEM, keyPEM string }{
+			{efg.ID, efgPEM, efgKey}, {hij.ID, hijPEM, hijKey},
+		} {
+			if _, err := svc.UploadCert(ctx, c.id, c.certPEM, c.keyPEM); err != nil {
+				t.Fatalf("上传证书:%v", err)
+			}
+		}
+		// 某基域的下发命令数(mkdir + 证书/私钥两次 docker cp + chmod):未变为 0,有变为 4。
+		certCmds := func(domain string) int {
+			n := 0
+			for _, c := range ft.execCalls {
+				if len(c) >= 5 && c[0] == "docker" && c[3] == "sha256sum" {
+					continue // 哈希探测不是下发。
+				}
+				if strings.Contains(strings.Join(c, " "), nginxCertsDir+"/"+domain) {
+					n++
+				}
+			}
+			return n
+		}
+		reset := func() {
+			ft.execCalls = nil
+			ft.uploads = nil
+		}
+
+		// 首轮下发后容器卷里已有两份证书。
+		if len(vol) != 4 {
+			t.Fatalf("容器卷应有 4 个证书文件,得 %d:%v", len(vol), vol)
+		}
+
+		// 证书未变:只剩一条哈希探测,不再下发。
+		reset()
+		if err := svc.Apply(ctx); err != nil {
+			t.Fatalf("apply:%v", err)
+		}
+		if certCmds("efg.com") != 0 || certCmds("hij.com") != 0 {
+			t.Fatalf("证书未变不应下发:\n%s", joinAllCmds(ft))
+		}
+		probes := 0
+		for _, c := range ft.execCalls {
+			if len(c) >= 5 && c[0] == "docker" && c[3] == "sha256sum" {
+				probes++
+				for _, p := range []string{
+					nginxCertsDir + "/efg.com/fullchain.pem", nginxCertsDir + "/efg.com/privkey.pem",
+					nginxCertsDir + "/hij.com/fullchain.pem", nginxCertsDir + "/hij.com/privkey.pem",
+				} {
+					if !slices.Contains(c, p) {
+						t.Fatalf("哈希探测应覆盖 %s:%v", p, c)
+					}
+				}
+			}
+		}
+		if probes != 1 {
+			t.Fatalf("哈希探测应恰 1 条,得 %d:\n%s", probes, joinAllCmds(ft))
+		}
+		for _, u := range ft.uploads {
+			if strings.HasPrefix(u, certTmpDirPrefix) {
+				t.Fatalf("证书未变不应落宿主临时文件:%v", ft.uploads)
+			}
+		}
+		if hasCmd(ft, "mktemp") {
+			t.Fatalf("证书未变不应建私有临时目录:\n%s", joinAllCmds(ft))
+		}
+		if !hasCmd(ft, "docker", "exec", "pipewright-nginx", "nginx", "-s", "reload") {
+			t.Fatalf("跳过证书后配置仍应下发并 reload:\n%s", joinAllCmds(ft))
+		}
+
+		// 续期 efg.com:只有它重新下发,hij.com 仍跳过。
+		efg2PEM, efg2Key := selfSignedCertPEM(t, []string{"*.efg.com"})
+		reset()
+		if _, err := svc.UploadCert(ctx, efg.ID, efg2PEM, efg2Key); err != nil {
+			t.Fatalf("续期证书:%v", err)
+		}
+		if certCmds("efg.com") != 4 || certCmds("hij.com") != 0 {
+			t.Fatalf("续期应只下发 efg.com(4 条),得 efg=%d hij=%d:\n%s", certCmds("efg.com"), certCmds("hij.com"), joinAllCmds(ft))
+		}
+
+		// 哈希命令不可用(如镜像无 sha256sum)→ 退回全量下发。
+		*hashOK = false
+		reset()
+		if err := svc.Apply(ctx); err != nil {
+			t.Fatalf("apply:%v", err)
+		}
+		if certCmds("efg.com") != 4 || certCmds("hij.com") != 4 {
+			t.Fatalf("哈希读不出应全量下发,得 efg=%d hij=%d:\n%s", certCmds("efg.com"), certCmds("hij.com"), joinAllCmds(ft))
+		}
+	})
+}
+
+// TestDeployCertsUsesPrivateTmpDir 有下发时,证书/私钥只上传到 mktemp -d 建的私有目录里,
+// 目录在最后一次 docker cp 之后删除;下发半途失败同样删除。
+func TestDeployCertsUsesPrivateTmpDir(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "efg.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPEM, keyPEM := selfSignedCertPEM(t, []string{"*.efg.com"})
+		if _, err := svc.UploadCert(ctx, dom.ID, certPEM, keyPEM); err != nil {
+			t.Fatalf("上传证书:%v", err)
+		}
+		cmds := ft.cmdSnapshot()
+		if n := countCmdExact(cmds, "mktemp", "-d", certTmpDirTmpl); n != 1 {
+			t.Fatalf("私有临时目录应恰建 1 次,得 %d:\n%s", n, joinCmds(cmds))
+		}
+		for _, p := range []string{fakeCertTmpDir + "/fullchain.pem", fakeCertTmpDir + "/privkey.pem"} {
+			if !uploadTo(ft, p) {
+				t.Fatalf("证书应上传到私有临时目录:%v", ft.uploads)
+			}
+		}
+		for _, u := range ft.uploads {
+			if strings.HasSuffix(u, ".pem") && !strings.HasPrefix(u, fakeCertTmpDir+"/") {
+				t.Fatalf("证书/私钥不得落在私有目录之外:%v", ft.uploads)
+			}
+		}
+		iMk := nthCmdIndex(cmds, 1, "mktemp", "-d")
+		iCp := nthCmdIndex(cmds, 1, "docker", "cp", fakeCertTmpDir+"/privkey.pem")
+		iRm := nthCmdIndex(cmds, 1, "rm", "-rf", fakeCertTmpDir)
+		if iMk < 0 || iCp < 0 || iRm < 0 || !(iMk < iCp && iCp < iRm) {
+			t.Fatalf("应按「建私有目录 → docker cp 私钥 → 删私有目录」执行:%d %d %d\n%s", iMk, iCp, iRm, joinCmds(cmds))
+		}
+		if n := countCmdExact(cmds, "rm", "-rf", fakeCertTmpDir); n != 1 {
+			t.Fatalf("私有临时目录应恰删 1 次,得 %d:\n%s", n, joinCmds(cmds))
+		}
+
+		// 下发半途失败(docker cp 私钥失败):报错,且同样删目录。
+		ft.execCalls, ft.uploads = nil, nil
+		ft.resultFor = func(cmd []string) *target.ExecResult {
+			if len(cmd) == 4 && cmd[0] == "docker" && cmd[1] == "cp" && strings.HasSuffix(cmd[2], "/privkey.pem") {
+				return &target.ExecResult{ExitCode: 1, Stderr: "docker cp: write failed"}
+			}
+			return nil
+		}
+		cert2PEM, key2PEM := selfSignedCertPEM(t, []string{"*.efg.com"})
+		if _, err := svc.UploadCert(ctx, dom.ID, cert2PEM, key2PEM); !errors.Is(err, ErrApply) {
+			t.Fatalf("下发失败应报 ErrApply,得 %v", err)
+		}
+		if !hasCmd(ft, "rm", "-rf", fakeCertTmpDir) {
+			t.Fatalf("下发失败也应删除私有临时目录:\n%s", joinAllCmds(ft))
+		}
+	})
+}
+
+// TestDeployCertsRejectsBadTmpDir mktemp 回显不是预期的私有目录(空 / 别的路径 / 带多余字符)
+// → 报错且不上传任何证书:绝不把私钥写到来历不明的路径。
+func TestDeployCertsRejectsBadTmpDir(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "efg.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out string
+		ft.resultFor = func(cmd []string) *target.ExecResult {
+			if len(cmd) == 3 && cmd[0] == "mktemp" {
+				return &target.ExecResult{ExitCode: 0, Stdout: out}
+			}
+			return nil
+		}
+		certPEM, keyPEM := selfSignedCertPEM(t, []string{"*.efg.com"})
+		for _, bad := range []string{
+			"", "/etc\n", "/tmp/pipewright-sr-cert.abc123/../x\n", "/tmp/other.abc123\n",
+			"/tmp/pipewright-sr-cert.abc123; rm -rf /\n", "/tmp/pipewright-sr-cert.a b\n",
+		} {
+			out = bad
+			ft.execCalls, ft.uploads = nil, nil
+			if _, uerr := svc.UploadCert(ctx, dom.ID, certPEM, keyPEM); !errors.Is(uerr, ErrApply) {
+				t.Fatalf("mktemp 回显 %q 应拒绝(ErrApply),得 %v", bad, uerr)
+			}
+			for _, u := range ft.uploads {
+				if strings.HasSuffix(u, ".pem") {
+					t.Fatalf("mktemp 回显 %q 被拒后不得上传证书,却上传了 %s", bad, u)
+				}
+			}
+		}
+	})
+}
+
+// TestDeployCertsCleansLegacyTmpArtifacts 每轮 apply(证书未变也一样)都先清 /tmp 下的证书临时
+// 产物(旧版明文文件 + 异常退出残留的私有目录),且清理先于本轮私有目录的创建。
+func TestDeployCertsCleansLegacyTmpArtifacts(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+		newCertVolumeFake(ft) // 模拟容器卷:下一轮 apply 证书未变。
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "efg.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPEM, keyPEM := selfSignedCertPEM(t, []string{"*.efg.com"})
+		if _, err := svc.UploadCert(ctx, dom.ID, certPEM, keyPEM); err != nil {
+			t.Fatalf("上传证书:%v", err)
+		}
+		legacyClean := []string{"find", "-H", "/tmp", "-maxdepth", "1", "-name", certTmpLegacyGlob, "-exec", "rm", "-rf", "{}", "+"}
+		cmds := ft.cmdSnapshot()
+		iClean, iMk := nthCmdIndex(cmds, 1, legacyClean...), nthCmdIndex(cmds, 1, "mktemp", "-d")
+		if iClean < 0 || iMk < 0 || iClean > iMk {
+			t.Fatalf("应先清理历史临时产物再建私有目录:清理 %d / mktemp %d\n%s", iClean, iMk, joinCmds(cmds))
+		}
+		// 证书未变的一轮:不建私有目录,但清理照做。
+		ft.execCalls = nil
+		if err := svc.Apply(ctx); err != nil {
+			t.Fatalf("apply:%v", err)
+		}
+		cmds = ft.cmdSnapshot()
+		if n := countCmdExact(cmds, legacyClean...); n != 1 {
+			t.Fatalf("证书未变时也应清理历史临时产物 1 次,得 %d:\n%s", n, joinCmds(cmds))
+		}
+		if hasCmd(ft, "mktemp") {
+			t.Fatalf("证书未变不应建私有临时目录:\n%s", joinCmds(cmds))
+		}
+	})
+}
+
+// ctxAwareTarget 包装 fakeTarget:ctx 已结束的命令不记账、直接返回 ctx.Err()(模拟 SSH 通道
+// 随 ctx 关闭);用于验证「私钥临时目录的清理不随 apply 的 ctx 结束而跳过」。
+type ctxAwareTarget struct{ *fakeTarget }
+
+func (c *ctxAwareTarget) Exec(ctx context.Context, serverID string, cmd []string) (*target.ExecResult, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return c.fakeTarget.Exec(ctx, serverID, cmd)
+}
+
+// TestDeployCertsCleansTmpDirAfterContextCancel apply 的 ctx 在私有目录建好后结束(部署超时/
+// 取消):apply 报错,但清理必须用独立的有效 ctx 执行,不能把私钥留在宿主上。
+func TestDeployCertsCleansTmpDirAfterContextCancel(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ft := &fakeTarget{}
+		svc := New(st.DB, &ctxAwareTarget{ft}, fakeSealer{})
+		svc.SetServerHostResolver(func(context.Context, string) (string, error) { return "10.9.9.9", nil })
+		svc.SetServerAddrResolver(func(context.Context, string) (string, error) { return "10.9.9.9", nil })
+		serverIDs := []string{"srv1"}
+		if _, err := svc.UpdateSettings(ctx, SettingsUpdate{ServerIDs: &serverIDs}); err != nil {
+			t.Fatal(err)
+		}
+		dom, err := svc.CreateDomain(ctx, "efg.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ft.resultFor = func(cmd []string) *target.ExecResult {
+			if len(cmd) == 3 && cmd[0] == "mktemp" {
+				cancel() // 私有目录刚建好,apply 的 ctx 就结束了。
+			}
+			return nil
+		}
+		certPEM, keyPEM := selfSignedCertPEM(t, []string{"*.efg.com"})
+		if _, err := svc.UploadCert(ctx, dom.ID, certPEM, keyPEM); err == nil {
+			t.Fatal("ctx 结束后 apply 应报错")
+		}
+		if !hasCmd(ft, "rm", "-rf", fakeCertTmpDir) {
+			t.Fatalf("apply 的 ctx 已结束也应删除证书私有临时目录:\n%s", joinAllCmds(ft))
+		}
+	})
+}
+
+// waitErr 等后台操作结束并断言成功(带超时:锁不释放时给出明确失败而不是挂死整套测试)。
+func waitErr(t *testing.T, done chan error, who string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%s:%v", who, err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("%s 未结束(apply 锁没有释放?)", who)
+	}
+}
+
+// TestApplySerializesConcurrentApplies 两个 apply 并发时整段串行:先到的卡在 nginx -t 期间,
+// 后到的不得动网关(否则会清掉前者中转目录里的文件、把半成品当校验结果)。
+func TestApplySerializesConcurrentApplies(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+		base := gwContainerUp(nginxBootstrapVer)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var probes int32
+		ft.resultFor = func(cmd []string) *target.ExecResult {
+			// 只卡住第一次 nginx -t(先到的 apply);后到的 apply 不卡。
+			if len(cmd) >= 5 && cmd[3] == "nginx" && cmd[4] == "-t" && atomic.AddInt32(&probes, 1) == 1 {
+				close(entered)
+				<-release
+			}
+			return base(cmd)
+		}
+		ctx := context.Background()
+		doneA := make(chan error, 1)
+		go func() { doneA <- svc.Apply(ctx) }()
+		select {
+		case <-entered:
+		case <-time.After(15 * time.Second):
+			t.Fatal("先到的 apply 未到达 nginx -t")
+		}
+		blocked := len(ft.cmdSnapshot())
+		doneB := make(chan error, 1)
+		go func() { doneB <- svc.Apply(ctx) }()
+		// 给后到的 apply 机会:没被锁挡住的话它会立刻开始发命令。
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for len(ft.cmdSnapshot()) == blocked && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		interleaved := len(ft.cmdSnapshot()) > blocked
+		close(release)
+		waitErr(t, doneA, "先到的 apply")
+		waitErr(t, doneB, "后到的 apply")
+		if interleaved {
+			t.Fatalf("后到的 apply 在先到的仍持锁时动了网关:\n%s", joinAllCmds(ft))
+		}
+		// 两个 apply 各走完整一轮:每轮开头重建宿主中转目录、结尾清理,共 4 次。
+		if n := countCmdExact(ft.cmdSnapshot(), "rm", "-rf", nginxStageDir); n != 4 {
+			t.Fatalf("两个 apply 的宿主中转目录重建/清理应共 4 次,得 %d:\n%s", n, joinAllCmds(ft))
+		}
+	})
+}
+
+// TestApplyLockWaitRespectsContextCancel 四个持锁入口(显式 apply / 证书下发即 applyBestEffort /
+// 移除网关 / 镜像升级)持锁期间,另一个下发(走 applyBestEffort —— 部署切流量、证书下发、
+// 服务增删改的日常入口)必须在锁上等待:不发任何命令;等锁期间 ctx 结束 → 及时返回 ctx 错误。
+func TestApplyLockWaitRespectsContextCancel(t *testing.T) {
+	cases := []struct {
+		name  string
+		block string // 持锁方卡住的命令前缀
+		hold  func(svc Service, domID, certPEM, keyPEM string) error
+	}{
+		{"显式 apply", "docker exec pipewright-nginx nginx -t", func(svc Service, _, _, _ string) error {
+			return svc.Apply(context.Background())
+		}},
+		{"证书下发", "docker exec pipewright-nginx nginx -t", func(svc Service, domID, certPEM, keyPEM string) error {
+			_, err := svc.UploadCert(context.Background(), domID, certPEM, keyPEM)
+			return err
+		}},
+		{"移除网关", "docker stop pipewright-nginx", func(svc Service, _, _, _ string) error {
+			return svc.RemoveGateway(context.Background())
+		}},
+		{"镜像升级", "docker pull", func(svc Service, _, _, _ string) error {
+			_, err := svc.UpgradeGatewayImage(context.Background())
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+			svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+			// 基域与证书先备好(建域会触发一次 apply;卡点须在其之后才装)。
+			dom, err := svc.CreateDomain(context.Background(), "efg.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			certPEM, keyPEM := selfSignedCertPEM(t, []string{"*.efg.com"})
+			base := gwContainerUp(nginxBootstrapVer)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var hits int32
+			ft.resultFor = func(cmd []string) *target.ExecResult {
+				joined := strings.Join(cmd, " ")
+				if strings.HasPrefix(joined, tc.block) && atomic.AddInt32(&hits, 1) == 1 {
+					close(entered)
+					<-release
+				}
+				if strings.HasPrefix(joined, "docker inspect -f {{.Image}}") {
+					return &target.ExecResult{ExitCode: 0, Stdout: "sha256:old1"}
+				}
+				return base(cmd)
+			}
+			done := make(chan error, 1)
+			go func() { done <- tc.hold(svc, dom.ID, certPEM, keyPEM) }()
+			select {
+			case <-entered:
+			case <-time.After(15 * time.Second):
+				t.Fatalf("%s:持锁方未到达卡点 %q", tc.name, tc.block)
+			}
+			held := len(ft.cmdSnapshot())
+			// 等待方用**有效**的 ctx 发起:锁若没被持锁方占住,它会立刻开始发命令。(不能拿已取消
+			// 的 ctx 试:那样即使取到了锁,第一步读库也会因 ctx 结束返回同样的错误,分不清。)
+			waitCtx, cancelWait := context.WithCancel(context.Background())
+			defer cancelWait()
+			waiter := make(chan error, 1)
+			go func() {
+				_, werr := svc.UploadCert(waitCtx, dom.ID, certPEM, keyPEM)
+				waiter <- werr
+			}()
+			deadline := time.Now().Add(150 * time.Millisecond)
+			for len(ft.cmdSnapshot()) == held && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			grew := len(ft.cmdSnapshot()) > held
+			// 等锁期间 ctx 结束 → 等待方应及时返回 ctx 错误。
+			cancelWait()
+			var werr error
+			waiterReturned := false
+			select {
+			case werr = <-waiter:
+				waiterReturned = true
+			case <-time.After(15 * time.Second):
+			}
+			n := len(ft.cmdSnapshot())
+			close(release)
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatalf("%s:持锁方未结束", tc.name)
+			}
+			// 断言放在放行持锁方之后:任何失败路径都不留卡死的 goroutine。
+			switch {
+			case !waiterReturned:
+				t.Fatalf("%s:等待方在 ctx 结束后没有返回(不是在等锁?)", tc.name)
+			case grew:
+				t.Fatalf("%s:等待方没取到锁却动了网关:\n%s", tc.name, joinAllCmds(ft))
+			case !errors.Is(werr, context.Canceled):
+				t.Fatalf("%s:等锁期间 ctx 结束应返回 context.Canceled,得 %v", tc.name, werr)
+			case n != held:
+				t.Fatalf("%s:没取到锁却发了命令(%d → %d):\n%s", tc.name, held, n, joinAllCmds(ft))
+			}
+		})
+	}
+}
+
+// TestApplyLockReleasedOnFailure 持锁的 apply 失败后锁必须释放:紧接着的 apply 能立即执行。
+func TestApplyLockReleasedOnFailure(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, ft := newTestServiceMulti(t, st.DB, "srv1")
+		ctx := context.Background()
+		base := gwContainerUp(nginxBootstrapVer)
+		fail := true
+		ft.resultFor = func(cmd []string) *target.ExecResult {
+			if fail && len(cmd) >= 5 && cmd[4] == "-t" {
+				return &target.ExecResult{ExitCode: 1, Stderr: "nginx: [emerg] bad directive"}
+			}
+			return base(cmd)
+		}
+		if err := svc.Apply(ctx); !errors.Is(err, ErrApply) {
+			t.Fatalf("校验失败应报 ErrApply,得 %v", err)
+		}
+		fail = false
+		done := make(chan error, 1)
+		go func() { done <- svc.Apply(ctx) }()
+		waitErr(t, done, "失败后的 apply")
 	})
 }
 
@@ -2460,11 +3139,183 @@ func uploadTo(ft *fakeTarget, path string) bool {
 }
 
 func joinAllCmds(ft *fakeTarget) string {
-	var b strings.Builder
-	for _, c := range ft.execCalls {
-		b.WriteString(strings.Join(c, " ") + "\n")
+	return joinCmds(ft.cmdSnapshot())
+}
+
+// --- 上游完整 URL(端口/基础路径内联) ----------------------------------------
+
+func TestParseUpstreamAddress(t *testing.T) {
+	cases := []struct {
+		name     string
+		protocol string
+		in       string
+		wantNorm string
+		wantPort int
+		wantPath string
+		wantOK   bool
+	}{
+		{"完整 URL", ProtocolHTTP, "http://10.101.16.33:3100/test/", "http://10.101.16.33", 3100, "/test", true},
+		{"https 前缀+路径", ProtocolHTTP, "https://api.example.com/v1", "https://api.example.com", 0, "/v1", true},
+		{"裸主机+端口", ProtocolHTTP, "10.0.0.5:8080", "10.0.0.5", 8080, "", true},
+		{"host.docker.internal", ProtocolHTTP, "host.docker.internal:3100/test", "host.docker.internal", 3100, "/test", true},
+		{"裸 IP", ProtocolHTTP, "10.0.0.5", "10.0.0.5", 0, "", true},
+		{"根路径归空", ProtocolHTTP, "http://10.0.0.5/", "http://10.0.0.5", 0, "", true},
+		{"裸 IPv6", ProtocolHTTP, "::1", "::1", 0, "", true},
+		{"方括号 IPv6+端口", ProtocolHTTP, "[::1]:3100", "::1", 3100, "", true},
+		{"端口 0", ProtocolHTTP, "http://10.0.0.5:0", "", 0, "", false},
+		{"端口越界", ProtocolHTTP, "http://10.0.0.5:70000", "", 0, "", false},
+		{"端口非数字", ProtocolHTTP, "10.0.0.5:abc", "", 0, "", false},
+		{"非 http(s) scheme", ProtocolHTTP, "ftp://10.0.0.5", "", 0, "", false},
+		{"tcp 不接受 scheme", ProtocolTCP, "http://10.0.0.5", "", 0, "", false},
+		{"查询串非法", ProtocolHTTP, "10.0.0.5/test?x=1", "", 0, "", false},
+		{"双斜杠路径", ProtocolHTTP, "http://10.0.0.5//test", "", 0, "", false},
+		{"缺主机", ProtocolHTTP, "http://", "", 0, "", false},
 	}
-	return b.String()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			norm, port, path, ok := parseUpstreamAddress(c.protocol, c.in)
+			if ok != c.wantOK || norm != c.wantNorm || port != c.wantPort || path != c.wantPath {
+				t.Fatalf("parse(%q) = (%q, %d, %q, %v), want (%q, %d, %q, %v)",
+					c.in, norm, port, path, ok, c.wantNorm, c.wantPort, c.wantPath, c.wantOK)
+			}
+		})
+	}
+}
+
+// TestCreateServiceAcceptsFullUpstreamURL 完整上游 URL 粘贴即用:地址内联端口/路径拆到独立
+// 字段(地址端口优先),落库往返一致;tcp 服务不接受基础路径。
+func TestCreateServiceAcceptsFullUpstreamURL(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, _ := newTestService(t, st.DB)
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "zj.xufan.site")
+		if err != nil {
+			t.Fatalf("注册基域:%v", err)
+		}
+		rs, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "di-pro", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "http://10.101.16.33:3100/test/",
+			UpstreamPort: 8080, // 地址内显式端口应优先
+		})
+		if err != nil {
+			t.Fatalf("完整上游 URL 应被接受:%v", err)
+		}
+		if rs.Upstream != "http://10.101.16.33" || rs.UpstreamPort != 3100 || rs.UpstreamPath != "/test" {
+			t.Fatalf("归一化不符:%q %d %q", rs.Upstream, rs.UpstreamPort, rs.UpstreamPath)
+		}
+		list, err := svc.ListServices(ctx)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("列表:%v %v", list, err)
+		}
+		if got := list[0]; got.Upstream != "http://10.101.16.33" || got.UpstreamPort != 3100 || got.UpstreamPath != "/test" {
+			t.Fatalf("落库往返不符:%q %d %q", got.Upstream, got.UpstreamPort, got.UpstreamPath)
+		}
+		// 仅改基础路径字段:上游/端口保持不变。
+		p := "/v2"
+		upd, err := svc.UpdateService(ctx, rs.ID, UpdateServiceInput{UpstreamPath: &p})
+		if err != nil {
+			t.Fatalf("更新基础路径:%v", err)
+		}
+		if upd.UpstreamPath != "/v2" || upd.Upstream != "http://10.101.16.33" || upd.UpstreamPort != 3100 {
+			t.Fatalf("更新后不符:%q %q %d", upd.UpstreamPath, upd.Upstream, upd.UpstreamPort)
+		}
+		// tcp 无路径语义:显式基础路径 → ErrInvalidUpstream。
+		if _, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "db", Protocol: ProtocolTCP, UpstreamKind: UpstreamKindAddress,
+			Upstream: "10.0.0.5", UpstreamPort: 3306, TCPListenPort: 13306, UpstreamPath: "/x",
+		}); err != ErrInvalidUpstream {
+			t.Fatalf("tcp+基础路径应 ErrInvalidUpstream,得 %v", err)
+		}
+	})
+}
+
+// TestEnsureServiceKeepsUpstreamPath 回归:上游基础路径不参与 ensure 的「刷新上游默认」——
+// 两个 ensure 调用方(流水线服务绑定 / 应用商店一键注册)都不管理该字段,入参为空时必须保留
+// 人工在服务注册页配置的路径;显式传入才覆盖。
+func TestEnsureServiceKeepsUpstreamPath(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, _ := newTestService(t, st.DB)
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "zj.xufan.site")
+		if err != nil {
+			t.Fatalf("注册基域:%v", err)
+		}
+		rs, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "web", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+			UpstreamPath: "/test",
+		})
+		if err != nil {
+			t.Fatalf("建服务:%v", err)
+		}
+		// ensure(部署「一键生成」:不带基础路径)→ 现值保留。
+		ensured, err := svc.EnsureService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "web", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "", UpstreamPort: 8080,
+		})
+		if err != nil {
+			t.Fatalf("ensure:%v", err)
+		}
+		if ensured.ID != rs.ID || ensured.UpstreamPath != "/test" {
+			t.Fatalf("ensure 不应改写基础路径,得 id=%q path=%q", ensured.ID, ensured.UpstreamPath)
+		}
+		// ensure 显式带路径 → 覆盖。
+		ensured, err = svc.EnsureService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "web", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "", UpstreamPort: 8080,
+			UpstreamPath: "/v2",
+		})
+		if err != nil {
+			t.Fatalf("ensure 带路径:%v", err)
+		}
+		if ensured.UpstreamPath != "/v2" {
+			t.Fatalf("显式路径应覆盖,得 %q", ensured.UpstreamPath)
+		}
+	})
+}
+
+// TestRenderNginxConfUpstreamBasePath 上游基础路径:公开路径 → 基础路径(+ 原路径);
+// 剥离前缀时丢掉公开路径段;实例池同样走 rewrite 且 proxy_pass 不带尾斜杠。
+func TestRenderNginxConfUpstreamBasePath(t *testing.T) {
+	dom := Domain{ID: "d1", BaseDomain: "efg.com"}
+	addr := RegisteredService{ID: "s1", Name: "di-pro", DomainID: "d1", Path: "/api",
+		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress,
+		Upstream: "http://10.101.16.33", UpstreamPort: 3100, UpstreamPath: "/test", Enabled: true}
+
+	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{addr}, nil, nil, 0, nil, nil).Text()
+	for _, want := range []string{
+		"location /api {",
+		"rewrite ^(.*)$ /test$1 break;",
+		"set $up_di_pro_api 10.101.16.33:3100;",
+		"proxy_pass http://$up_di_pro_api;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("缺片段 %q:\n%s", want, out)
+		}
+	}
+
+	strip := addr
+	strip.StripPathPrefix = true
+	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{strip}, nil, nil, 0, nil, nil).Text()
+	if !strings.Contains(out, "rewrite ^/api(/.*)?$ /test$1 break;") {
+		t.Fatalf("剥离前缀应重写为 基础路径+去前缀路径:\n%s", out)
+	}
+	if strings.Contains(out, "rewrite ^/api(/.*)?$ /$1 break;") {
+		t.Fatalf("有基础路径时不应再剥到根:\n%s", out)
+	}
+
+	inst := Instance{ID: "i1", ServiceID: "s1", ServerID: "sv1", Container: "web", Port: 8080, HostPort: 20001, Attached: true}
+	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{addr}, []Instance{inst},
+		map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
+	if !strings.Contains(out, "rewrite ^(.*)$ /test$1 break;") {
+		t.Fatalf("实例池也应重写基础路径:\n%s", out)
+	}
+	if !strings.Contains(out, "proxy_pass http://pw_di_pro_api;") {
+		t.Fatalf("基础路径由 rewrite 承担,proxy_pass 不应带 URI:\n%s", out)
+	}
+	if strings.Contains(out, "proxy_pass http://pw_di_pro_api/;") {
+		t.Fatalf("实例池 proxy_pass 不应带尾斜杠(会把基础路径冲掉):\n%s", out)
+	}
 }
 
 // selfSignedCertPEM 生成一张自签名证书(含 SAN)与私钥的 PEM(测试专用)。

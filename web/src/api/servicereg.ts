@@ -73,6 +73,8 @@ export interface RegisteredService {
   upstreamKind: UpstreamKind
   upstream: string
   upstreamPort: number
+  /** 上游基础路径('' = 根;如 /test):网关按「基础路径 + 原路径」转发。 */
+  upstreamPath: string
   tcpListenPort: number
   /** forward 专用:对端 mesh 节点 id + 对端服务 id;其余类型恒空。 */
   peerNodeId: string
@@ -218,6 +220,8 @@ export interface ServiceCreateInput {
   upstream: string
   /** static/forward 形态可填 0(无本地端口)。 */
   upstreamPort: number
+  /** 上游基础路径('' / 缺省 = 根;仅 http 的容器/地址上游)。 */
+  upstreamPath?: string
   tcpListenPort?: number
   /** forward 专用:对端 mesh 节点 id + 对端服务 id。 */
   peerNodeId?: string
@@ -237,6 +241,7 @@ export interface ServiceUpdateInput {
   upstreamKind?: UpstreamKind
   upstream?: string
   upstreamPort?: number
+  upstreamPath?: string
   tcpListenPort?: number
   peerNodeId?: string
   peerServiceId?: string

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -310,11 +311,15 @@ func TestIPCConfigViewJSONContract(t *testing.T) {
 	proxies := []ProxyConfig{{Port: 1081, ExitNodes: []string{"10.126.14.2"}}}
 	secret, akSK := "top-secret", "sk-secret"
 	groups := []AliyunGroupConfig{{RegionID: "cn-hangzhou", SecurityGroupID: "sg-1", Description: "pw"}}
+	aclGroups := []string{"admin"}
+	aclSecrets := []GroupSecret{{Name: "admin", Secret: "acl-secret-value"}, {Name: "guest", Secret: "guest-acl-pw"}}
 	if _, err := cli.PutConfig(ctx, ConfigSetRequest{
 		Enabled:               &enabled,
 		NetworkName:           strPtr("net"),
 		NetworkSecret:         &secret,
 		RelayOnly:             &relayOnly,
+		Groups:                &aclGroups,
+		GroupSecrets:          &aclSecrets,
 		Socks5Enabled:         &enabled,
 		Socks5Port:            &port,
 		Socks5ExitNodes:       &exits,
@@ -337,15 +342,101 @@ func TestIPCConfigViewJSONContract(t *testing.T) {
 		`"binDir":`,
 		`"rpcAddr":`,
 		`"relayOnly":true`,
+		`"groups":["admin"]`,
+		`"groupSecrets":[{"name":"admin","hasSecret":true},{"name":"guest","hasSecret":true}]`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("配置回显缺键 %s: %s", want, raw)
 		}
 	}
-	for _, leak := range []string{`"Enabled"`, `"Port"`, `"ExitNodes"`, `"BinDir"`, `"RPCAddr"`, `"RegionID"`, "top-secret", "sk-secret"} {
+	for _, leak := range []string{`"Enabled"`, `"Port"`, `"ExitNodes"`, `"BinDir"`, `"RPCAddr"`, `"RegionID"`, `"HasSecret"`,
+		"top-secret", "sk-secret", "acl-secret-value", "guest-acl-pw"} {
 		if strings.Contains(raw, leak) {
 			t.Fatalf("配置回显出现不应有的键/密钥 %q: %s", leak, raw)
 		}
+	}
+}
+
+// TestIPCAclGroups 覆盖身份组的 IPC 行为:保存 → 回显(仅组名与密钥存在性)与状态;
+// 空密钥 = 保持同名已存密钥;所属组缺密钥被拦;清空;重新导入未携带组的导出文件时
+// 保留本机组、携带时以文件为准。
+func TestIPCAclGroups(t *testing.T) {
+	rt, dir := newTestRuntime(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := StartIPC(ctx, dir, rt); err != nil {
+		t.Fatalf("start ipc: %v", err)
+	}
+	cli, err := DialIPC(dir)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	secret := "acl-secret-value"
+	members := []string{"admin"}
+	secrets := []GroupSecret{{Name: "admin", Secret: secret}, {Name: "guest", Secret: "guest-acl-pw"}}
+	view, err := cli.PutConfig(ctx, ConfigSetRequest{Groups: &members, GroupSecrets: &secrets})
+	if err != nil {
+		t.Fatalf("put groups: %v", err)
+	}
+	wantView := []groupSecretView{{Name: "admin", HasSecret: true}, {Name: "guest", HasSecret: true}}
+	if len(view.Join.Groups) != 1 || view.Join.Groups[0] != "admin" || !reflect.DeepEqual(view.Join.GroupSecrets, wantView) {
+		t.Fatalf("回显不符: %+v", view.Join)
+	}
+	raw, _ := getRaw(cli, "/api/config")
+	if strings.Contains(raw, secret) || strings.Contains(raw, "guest-acl-pw") {
+		t.Fatalf("配置回显泄露组密钥: %s", raw)
+	}
+	snap, err := cli.Status(ctx)
+	if err != nil || len(snap.Join.Groups) != 1 || snap.Join.Groups[0] != "admin" {
+		t.Fatalf("状态快照身份组不符: %+v err=%v", snap.Join, err)
+	}
+
+	// 空密钥 = 保持同名已存密钥(改所属组不必重填密钥)。
+	members = []string{"admin", "guest"}
+	noSecrets := []GroupSecret{{Name: "admin"}, {Name: "guest"}}
+	if view, err = cli.PutConfig(ctx, ConfigSetRequest{Groups: &members, GroupSecrets: &noSecrets}); err != nil || len(view.Join.Groups) != 2 {
+		t.Fatalf("保持已存密钥: %+v err=%v", view.Join, err)
+	}
+	if cfg, _ := rt.LoadConfig(); !reflect.DeepEqual(cfg.Join.GroupSecrets, secrets) {
+		t.Fatalf("空密钥不应清除已存密钥: %+v", cfg.Join.GroupSecrets)
+	}
+
+	// 新增密钥行但没填密钥、且无同名已存密钥:被拦。
+	orphan, orphanRows := []string{"admin", "dev"}, []GroupSecret{{Name: "admin"}, {Name: "dev"}}
+	if _, err := cli.PutConfig(ctx, ConfigSetRequest{Groups: &orphan, GroupSecrets: &orphanRows}); err == nil ||
+		!strings.Contains(err.Error(), "组「dev」缺少组密钥") {
+		t.Fatalf("缺密钥的新组应报错: %v", err)
+	}
+	// 所属组不在已知组里(只提交 groups):同样被拦。
+	if _, err := cli.PutConfig(ctx, ConfigSetRequest{Groups: &orphan}); err == nil ||
+		!strings.Contains(err.Error(), "所属组「dev」缺少组密钥") {
+		t.Fatalf("所属组缺密钥应报错: %v", err)
+	}
+
+	// 清空。
+	empty, emptyRows := []string{}, []GroupSecret{}
+	if view, err = cli.PutConfig(ctx, ConfigSetRequest{Groups: &empty, GroupSecrets: &emptyRows}); err != nil ||
+		len(view.Join.Groups) != 0 || len(view.Join.GroupSecrets) != 0 {
+		t.Fatalf("清空身份组: %+v err=%v", view.Join, err)
+	}
+
+	// 重新导入:导出文件未携带组 → 保留本机组;携带 → 以文件为准。
+	members, secrets = []string{"admin"}, []GroupSecret{{Name: "admin", Secret: secret}}
+	if _, err := cli.PutConfig(ctx, ConfigSetRequest{Groups: &members, GroupSecrets: &secrets}); err != nil {
+		t.Fatalf("恢复身份组: %v", err)
+	}
+	if _, err := cli.Import(ctx, exportSample, true); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if cfg, _ := rt.LoadConfig(); !reflect.DeepEqual(cfg.Join.Groups, members) || !reflect.DeepEqual(cfg.Join.GroupSecrets, secrets) {
+		t.Fatalf("未携带组的导出文件不应清空本机组: %+v", cfg.Join)
+	}
+	withGroups := strings.Replace(exportSample, "routes:",
+		"  groups:\n    - dev\n  groupSecrets:\n    - name: dev\n      secret: dev-pw-1\nroutes:", 1)
+	view, err = cli.Import(ctx, withGroups, true)
+	if err != nil || len(view.Join.Groups) != 1 || view.Join.Groups[0] != "dev" || len(view.Join.GroupSecrets) != 1 {
+		t.Fatalf("携带组的导出文件应以文件为准: %+v err=%v", view.Join, err)
 	}
 }
 
@@ -405,7 +496,7 @@ var statusSnapshotKeys = []string{
 	"configured", "enabled", "join", "routes", "socks5", "proxies", "supervisor",
 	"easytier", "binaries", "service", "clientVersion", "clientPath", "securityGroup",
 	"join.networkName", "join.hasSecret", "join.hasCredential", "join.secureMode",
-	"join.peers", "join.virtualIp", "join.hostname",
+	"join.peers", "join.virtualIp", "join.hostname", "join.groups",
 	"socks5.exitNodes", "socks5.enabled", "socks5.port",
 	"supervisor.running", "supervisor.lastErr", "supervisor.restarts", "supervisor.startedAt", "supervisor.adopted",
 	"easytier.ok", "easytier.err", "easytier.selfIp", "easytier.hostname", "easytier.version",

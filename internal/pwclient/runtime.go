@@ -243,8 +243,9 @@ func (rt *Runtime) reconcile(ctx context.Context) {
 		return
 	}
 
-	key := fmt.Sprintf("%s|%s|%s|%s|%v|%v|%d|%v|%v", cfg.Join.NetworkName, authFingerprint(cfg),
-		cfg.Join.VirtualIP, rt.hostname(cfg), cfg.Join.Peers, cfg.Routes, socks5Port(cfg), cfg.Socks5.ExitNodes, cfg.Join.RelayOnly)
+	key := fmt.Sprintf("%s|%s|%s|%s|%v|%v|%d|%v|%v|%s", cfg.Join.NetworkName, authFingerprint(cfg),
+		cfg.Join.VirtualIP, rt.hostname(cfg), cfg.Join.Peers, cfg.Routes, socks5Port(cfg), cfg.Socks5.ExitNodes, cfg.Join.RelayOnly,
+		aclFingerprint(cfg))
 	rt.mu.Lock()
 	unchanged := rt.supervisor != nil && rt.supervisorKey == key
 	rt.mu.Unlock()
@@ -285,8 +286,9 @@ func (rt *Runtime) reconcile(ctx context.Context) {
 	rt.supervisor = sup
 	rt.supervisorKey = key
 	rt.mu.Unlock()
-	log.Printf("[pwclient] EasyTier 已启动(网络 %s,虚拟 IP %s,peers %d,限定网段 %d,socks5 %s,RPC %s,secureMode 开(--secure-mode))",
-		cfg.Join.NetworkName, orDHCP(cfg.Join.VirtualIP), len(cfg.Join.Peers), len(cfg.Routes), orOff(socks5Port(cfg)), cfg.EasyTier.RPCAddr)
+	log.Printf("[pwclient] EasyTier 已启动(网络 %s,虚拟 IP %s,peers %d,限定网段 %d,socks5 %s,RPC %s,secureMode 开(--secure-mode),身份组 %d)",
+		cfg.Join.NetworkName, orDHCP(cfg.Join.VirtualIP), len(cfg.Join.Peers), len(cfg.Routes), orOff(socks5Port(cfg)), cfg.EasyTier.RPCAddr,
+		len(cfg.Join.Groups))
 	// 确认 core 的 RPC portal 端口是否正常监听(pwclient 默认 15889,平台节点默认 15888;
 	// easytier-cli 连不上 core 的首要疑点),结果落日志供排查。
 	go rt.confirmRPCPort(ctx, cfg.EasyTier.RPCAddr)
@@ -342,10 +344,22 @@ func (rt *Runtime) mainEasyTierConfig(cfg Config, corePath string) easytier.Conf
 		ExitNodes:          cfg.Socks5.ExitNodes,
 		// 中转模式:仅连接配置的对端,其余节点经中继(受限网络防 P2P 直连被断网)。
 		RelayOnly: cfg.Join.RelayOnly,
-		DataDir:   rt.dataDir,
-		CorePath:  corePath,
-		CliPath:   rt.cliPath,
+		// 身份组:监督器写入配置文件并经 --config-file 传入(EasyTier 无对应命令行旗子)。
+		AclGroups:       cfg.Join.Groups,
+		AclGroupSecrets: aclGroupSecrets(cfg),
+		DataDir:         rt.dataDir,
+		CorePath:        corePath,
+		CliPath:         rt.cliPath,
 	}
+}
+
+// aclGroupSecrets 把客户端配置的组密钥映射成 easytier 的 declares(含本机未加入的已知组)。
+func aclGroupSecrets(cfg Config) []easytier.AclGroupSecret {
+	out := make([]easytier.AclGroupSecret, 0, len(cfg.Join.GroupSecrets))
+	for _, g := range cfg.Join.GroupSecrets {
+		out = append(out, easytier.AclGroupSecret{Name: g.Name, Secret: g.Secret})
+	}
+	return out
 }
 
 // reconcileProxies 对账多出口代理集合:每条配置(本地端口 + 出口列表)对应一个独立
@@ -360,8 +374,8 @@ func (rt *Runtime) reconcileProxies(ctx context.Context, cfg Config, corePath st
 	desired := map[int]want{}
 	if corePath != "" && cfg.Enabled && cfg.Configured() {
 		for i, p := range cfg.Proxies {
-			key := fmt.Sprintf("%s|%s|%s|%v|%d|%v|%v", cfg.Join.NetworkName, authFingerprint(cfg),
-				rt.hostname(cfg), cfg.Join.Peers, p.Port, p.ExitNodes, cfg.Join.RelayOnly)
+			key := fmt.Sprintf("%s|%s|%s|%v|%d|%v|%v|%s", cfg.Join.NetworkName, authFingerprint(cfg),
+				rt.hostname(cfg), cfg.Join.Peers, p.Port, p.ExitNodes, cfg.Join.RelayOnly, aclFingerprint(cfg))
 			desired[p.Port] = want{idx: i, key: key, port: p.Port}
 		}
 	}
@@ -415,10 +429,13 @@ func (rt *Runtime) reconcileProxies(ctx context.Context, cfg Config, corePath st
 			ExitNodes:     p.ExitNodes,
 			// 中转模式与主实例一致:代理实例也是完整成员,开启后同样不得打洞直连
 			// (否则受限网络下仍会向其他节点端口发起 P2P 出站)。
-			RelayOnly:  cfg.Join.RelayOnly,
-			NetworkDir: filepath.Join(rt.dataDir, "proxy", strconv.Itoa(p.Port)),
-			CorePath:   corePath,
-			CliPath:    rt.cliPath,
+			RelayOnly: cfg.Join.RelayOnly,
+			// 身份组与主实例一致:代理实例是独立身份的完整成员,组归属须与本机相同。
+			AclGroups:       cfg.Join.Groups,
+			AclGroupSecrets: aclGroupSecrets(cfg),
+			NetworkDir:      filepath.Join(rt.dataDir, "proxy", strconv.Itoa(p.Port)),
+			CorePath:        corePath,
+			CliPath:         rt.cliPath,
 		})
 		ps := &proxySup{port: p.Port, key: w.key, sup: sup}
 		if err := sup.Start(ctx); err != nil {
@@ -465,6 +482,19 @@ func authFingerprint(cfg Config) string {
 func secretFingerprint(secret string) string {
 	sum := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(sum[:4])
+}
+
+// aclFingerprint 是身份组的指纹(重启键用):所属组与全部组密钥任一变化(含密钥轮换)
+// 即触发重建 —— 组内容不体现在 easytier 命令行上(只有配置文件路径)。指纹绝不回显密钥。
+func aclFingerprint(cfg Config) string {
+	h := sha256.New()
+	for _, g := range cfg.Join.Groups {
+		fmt.Fprintf(h, "m:%s\x00", g)
+	}
+	for _, g := range cfg.Join.GroupSecrets {
+		fmt.Fprintf(h, "d:%s\x00%s\x00", g.Name, g.Secret)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:4])
 }
 
 // RestartNow 让下一个对账节拍强制重建监督器(配置保存后 IPC 立即触发,免等节拍)。
@@ -573,6 +603,8 @@ type JoinStatus struct {
 	Peers         []string `json:"peers"`
 	VirtualIP     string   `json:"virtualIp"`
 	Hostname      string   `json:"hostname"`
+	// Groups 是配置声明的所属身份组(仅组名;EasyTier 不提供运行时回读,非生效确认)。
+	Groups []string `json:"groups"`
 }
 
 // ServiceInfo 是服务进程自身信息(装配层注入服务名/启动时刻;CLI 直跑时为空)。
@@ -595,6 +627,7 @@ func (rt *Runtime) Snapshot(ctx context.Context) StatusSnapshot {
 			Peers:         cfg.Join.Peers,
 			VirtualIP:     cfg.Join.VirtualIP,
 			Hostname:      rt.hostname(cfg),
+			Groups:        nonNil(cfg.Join.Groups),
 		},
 		Routes: cfg.Routes,
 		Socks5: Socks5Status{

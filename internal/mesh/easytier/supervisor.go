@@ -114,6 +114,15 @@ type Config struct {
 	// 对端中转。适合受限网络 —— 向其他节点端口的出站直连会被防火墙识别并断网。代价是
 	// 放弃 p2p 直连的低延迟(流量绕行入口节点)。
 	RelayOnly bool
+	// AclGroups 是本节点声明所属的身份组名(EasyTier ACL group 的 members):集群的 ACL
+	// 规则按源/目的组放行或拦截流量。每个组须在 AclGroupSecrets 里有同名密钥,否则
+	// EasyTier 生成不了身份证明、静默忽略该组(调用方负责校验并反馈)。与入网认证方式
+	// 无关:长期密钥与临时凭据形态都可声明(凭据自带的组与之取并集)。
+	AclGroups []string
+	// AclGroupSecrets 是本节点已知的组及共享密钥(declares),Secret 为明文(落日志前
+	// 经 sensitive() 打码)。任一列表非空即启用配置文件机制(见 acl_config.go);两者
+	// 皆空 = 不传配置文件,行为与以前完全一致。
+	AclGroupSecrets []AclGroupSecret
 	// SecureMode 启用 EasyTier 安全模式(v2.6.0+):节点间 Noise XX 握手认证,并接受
 	// 管理节点签发的临时凭据入网(临时凭据签发/验证的前提)。network_secret 持有者
 	// 在该模式下照常接入(两套身份并存)。全集群经统一开关协议同时翻转,避免混跑分裂。
@@ -314,6 +323,12 @@ func buildArgs(c Config, flags helpFlags) []string {
 	if c.RelayOnly {
 		args = append(args, "--disable-p2p", "true")
 	}
+	// 身份组:EasyTier 无对应旗子,经配置文件声明(--config-file)。命令行参数会合并进
+	// 文件配置并覆盖,文件只放 ACL 段(见 acl_config.go);--disable-env-parsing 关闭
+	// EasyTier 对配置文件的 ${VAR} 展开,组密钥按字面值生效。
+	if c.hasAclGroups() {
+		args = append(args, "--config-file", c.aclConfigPath(), "--disable-env-parsing")
+	}
 	return args
 }
 
@@ -414,6 +429,10 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	if s.cfg.NetworkName == "" {
 		return fmt.Errorf("easytier: network name required")
 	}
+	// 身份组须经配置文件声明:没有目录可放就直接报错,不让子进程带残缺配置启动。
+	if s.cfg.hasAclGroups() && s.cfg.aclConfigDir() == "" {
+		return fmt.Errorf("easytier: 身份组需要 NetworkDir 或 DataDir 存放配置文件")
+	}
 	if len(s.cfg.ProxyNetworks) > 0 && !SupportsProxyNetwork(s.cfg.CorePath) {
 		return fmt.Errorf("easytier: %s 不支持子网代理参数 --proxy-networks(需 v2.1+),无法通告子网(跨环境转发/自定义网段不可用,请升级二进制)", CoreBinary())
 	}
@@ -451,6 +470,23 @@ func (s *Supervisor) supervise(ctx context.Context) {
 		if s.stopped {
 			s.mu.Unlock()
 			return
+		}
+		// 身份组配置须在子进程启动前就位(写失败按启动失败退避重试);组被清空时
+		// 一并删除旧文件,不把组密钥明文留在盘上。
+		if err := s.syncAclConfig(); err != nil {
+			s.lastErr = err.Error()
+			s.restarts++
+			s.mu.Unlock()
+			log.Printf("easytier: 同步身份组配置失败: %v", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			continue
 		}
 		cmd := exec.CommandContext(ctx, s.cfg.CorePath, s.args()...)
 		// 完整命令行与子进程输出都进平台日志;密钥/凭据由 maskArgs/sensitive 打码

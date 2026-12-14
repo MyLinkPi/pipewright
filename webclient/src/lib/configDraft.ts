@@ -3,11 +3,19 @@ import type {
   AliyunGroupConfig,
   ConfigSetRequest,
   ConfigView,
+  GroupSecretView,
   ProxyConfig,
   Socks5Config,
   StatusSnapshot,
 } from '../api/types'
 import { orDash } from './format'
+
+/** 身份组行草稿:secret 留空 = 保持已存密钥;member = 本机是否加入该组。 */
+export interface GroupDraft {
+  name: string
+  secret: string
+  member: boolean
+}
 
 export interface JoinDraft {
   networkName: string
@@ -17,6 +25,7 @@ export interface JoinDraft {
   networkSecret: string
   credential: string
   relayOnly: boolean
+  groups: GroupDraft[]
 }
 
 export interface EasytierDraft {
@@ -45,7 +54,18 @@ export function joinDraft(view: ConfigView['join']): JoinDraft {
     networkSecret: '',
     credential: '',
     relayOnly: view.relayOnly ?? false,
+    groups: groupRowsDraft(view.groups ?? [], view.groupSecrets ?? []),
   }
+}
+
+// groupRowsDraft 把回显的所属组与已知组拼成行草稿:已知组每行一条,所属组标记为加入。
+// 正常不会出现没有密钥行的所属组(后端归一化拦下);万一出现也补一行,便于修正。
+export function groupRowsDraft(groups: string[], secrets: GroupSecretView[]): GroupDraft[] {
+  const rows: GroupDraft[] = secrets.map((s) => ({ name: s.name, secret: '', member: groups.includes(s.name) }))
+  for (const name of groups) {
+    if (!rows.some((r) => r.name === name)) rows.push({ name, secret: '', member: true })
+  }
+  return rows
 }
 
 export function easytierDraft(view: ConfigView['easytier']): EasytierDraft {
@@ -99,7 +119,27 @@ export function buildJoinPatch(draft: JoinDraft, base: JoinDraft): ConfigSetRequ
   if (draft.networkSecret.trim() !== '') patch.networkSecret = draft.networkSecret.trim()
   if (draft.credential.trim() !== '') patch.credential = draft.credential.trim()
   if (draft.relayOnly !== base.relayOnly) patch.relayOnly = draft.relayOnly
+  const groups = groupPatch(draft.groups, base.groups)
+  if (groups) Object.assign(patch, groups)
   return patch
+}
+
+// groupPatch 生成身份组的提交内容:行集(组名 / 是否加入)变化或填写了任一密钥才提交,
+// 未变不提交。两个字段一起提交 —— 后端把「所属组」与「已知组密钥」作为整体校验
+// (所属组必须有密钥)。密钥留空的行原样提交空串,由后端保持同名组的已存密钥。
+function groupPatch(
+  draft: GroupDraft[],
+  base: GroupDraft[],
+): Pick<ConfigSetRequest, 'groups' | 'groupSecrets'> | null {
+  const rows = draft.map((g) => ({ name: g.name.trim(), secret: g.secret.trim(), member: g.member }))
+  const sameRows =
+    rows.length === base.length &&
+    rows.every((g, i) => g.name === base[i].name.trim() && g.member === base[i].member)
+  if (sameRows && !rows.some((g) => g.secret !== '')) return null
+  return {
+    groups: rows.filter((g) => g.member).map((g) => g.name),
+    groupSecrets: rows.map(({ name, secret }) => ({ name, secret })),
+  }
 }
 
 export function buildEasytierPatch(draft: EasytierDraft, base: EasytierDraft): ConfigSetRequest {
@@ -221,6 +261,18 @@ export function describeConfig(
       label: '对端地址',
       configured: view.join.peers.length > 0 ? view.join.peers.join(', ') : '未配置',
       actual: '—',
+    },
+    {
+      key: 'groups',
+      label: '身份组',
+      configured: view.join.groups.length > 0 ? view.join.groups.join(', ') : '未加入任何组',
+      // EasyTier 不提供运行时回读:只能如实说明配置是否随连接下发。
+      actual:
+        snap && snap.join.groups.length > 0
+          ? snap.enabled
+            ? '已随连接配置下发'
+            : '未连接（连接后生效）'
+          : '—',
     },
     {
       key: 'routes',

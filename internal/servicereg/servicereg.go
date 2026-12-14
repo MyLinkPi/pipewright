@@ -22,6 +22,9 @@
 //   - 实例地址静态可解析:渲染前由控制端把 serverID 解析为 IP 写入 upstream(reload 时重解析),
 //     解析失败的实例跳过渲染(注释标注),故障实例交给 max_fails 熔断;人工 address 单上游
 //     仍走 resolver(127.0.0.11,Docker 内嵌 DNS)运行期动态解析。
+//   - 动网关主机状态的操作(apply / 镜像升级 / 移除网关)进程内串行:下发链路共用固定路径
+//     (宿主与容器的中转目录、conf.d 先清后写),两个 apply 交错会互相清掉对方的中转文件、
+//     把半成品当校验结果。等锁期间 ctx 结束即放弃,未取到锁不动任何东西(见 lockApply)。
 //   - 证书 PEM 绝不明文入库/回 API/写日志:SealSecret 密文存 BLOB,仅在 apply 时于进程内解密下发。
 //   - 网关未配置主机(主机列表为空)时一切 CRUD 照常(配置态),编排静默跳过,DeployGateway 时收敛;
 //     多机 apply 逐台执行,单台失败不阻断其余台,聚合报错。
@@ -36,7 +39,9 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,7 +60,7 @@ const (
 	// 容器被接入共享网络,nginx 按 Docker 内嵌 DNS 以容器名解析。
 	UpstreamKindContainer = "container"
 	// UpstreamKindAddress 表示上游为任意地址(Upstream=HOST:IP/FQDN/host.docker.internal;
-	// http 服务可加 http:// / https:// 前缀,显式 scheme 时网关按该协议连上游)。
+	// 可写完整 URL [http(s)://]HOST[:PORT][/基础路径],端口/路径在入库时拆到独立字段)。
 	UpstreamKindAddress = "address"
 	// UpstreamKindStatic 表示网关 nginx 直接托管静态文件(纯前端 dist):Upstream 恒空、
 	// UpstreamPort 恒 0、无实例;内容由「网关静态发布」部署节点落到各网关主机的
@@ -213,13 +218,17 @@ type RegisteredService struct {
 	// Aliases 是同基域下的额外子域名 label(如 api-v2 → api-v2.efg.com):与主 FQDN
 	// 同一 server 块 server_name,任一域名都路由到本服务;全局(主名 + 别名)互斥。
 	// tcp 协议允许存但渲染忽略(stream 不按域名路由)。
-	Aliases       []string
-	Path          string // 子路径('' = 根路径 /);同 FQDN 下多服务靠不同 path 共存
-	Protocol      string // http | tcp
-	UpstreamKind  string // container | address | static | forward
-	Upstream      string // 容器名 或 HOST(IP/FQDN/host.docker.internal);static/forward 恒空
-	UpstreamPort  int    // static/forward 恒 0
-	TCPListenPort int    // tcp 协议:网关监听端口;http 协议恒 0
+	Aliases      []string
+	Path         string // 子路径('' = 根路径 /);同 FQDN 下多服务靠不同 path 共存
+	Protocol     string // http | tcp
+	UpstreamKind string // container | address | static | forward
+	Upstream     string // 容器名 或 HOST(IP/FQDN/host.docker.internal);static/forward 恒空
+	UpstreamPort int    // static/forward 恒 0
+	// UpstreamPath 是上游基础路径('' = 根路径;如 /test):网关把请求 URI 重写为
+	// UpstreamPath + 原路径(勾选剥离前缀时为 UpstreamPath + 去前缀路径)。仅 http 的
+	// container/address 形态有效,static/forward/tcp 恒空。
+	UpstreamPath  string
+	TCPListenPort int // tcp 协议:网关监听端口;http 协议恒 0
 	// PeerNodeID / PeerServiceID 是 forward 专用的对端引用(mesh 节点 id + 对端服务 id);
 	// 其余类型恒空。
 	PeerNodeID    string
@@ -286,14 +295,17 @@ type SettingsUpdate struct {
 
 // CreateServiceInput 是注册服务的入参。
 type CreateServiceInput struct {
-	DomainID      string
-	Name          string
-	Aliases       []string // 同基域额外子域名(normalizeServiceAliases 归一化)
-	Path          string
-	Protocol      string
-	UpstreamKind  string
-	Upstream      string
-	UpstreamPort  int
+	DomainID     string
+	Name         string
+	Aliases      []string // 同基域额外子域名(normalizeServiceAliases 归一化)
+	Path         string
+	Protocol     string
+	UpstreamKind string
+	Upstream     string
+	UpstreamPort int
+	// UpstreamPath 是上游基础路径('' = 根;仅 http 的 container/address 形态有效)。
+	// 上游地址里内联的路径优先于本字段(见 parseUpstreamAddress)。
+	UpstreamPath  string
 	TCPListenPort int
 	// PeerNodeID / PeerServiceID 是 forward 专用(对端 mesh 节点 id + 对端服务 id)。
 	PeerNodeID    string
@@ -314,6 +326,7 @@ type UpdateServiceInput struct {
 	UpstreamKind    *string
 	Upstream        *string
 	UpstreamPort    *int
+	UpstreamPath    *string
 	TCPListenPort   *int
 	PeerNodeID      *string
 	PeerServiceID   *string
@@ -438,6 +451,10 @@ type service struct {
 	// localHooks 聚合本机(控制节点)网关共存依赖(main 晚绑注入,specs 7.2/7.3;
 	// nil = 共存模式整体不可用,__local__ 主机按直连模式编排,与远端主机逐字节一致)。
 	localHooks *LocalGatewayHooks
+	// applyGate 序列化全部「动网关主机状态」的操作(见 lockApply):容量 1 的 channel 即互斥。
+	// 经 applyGateInit 惰性创建,结构体零值可用。
+	applyGateInit sync.Once
+	applyGate     chan struct{}
 }
 
 // New 构造 Service。tg 复用已装配的 target.Service(SSH + docker);vault 用于证书密文存储
@@ -693,8 +710,11 @@ func (s *service) CreateService(ctx context.Context, in CreateServiceInput) (*Re
 
 // EnsureService 幂等注册/刷新服务(部署节点「一键生成」):按(基域, 服务名, path)定位 ——
 // 存在 → 校验一致性后刷新上游默认与别名(kind/Upstream/UpstreamPort/StripPathPrefix/Aliases;
-// 节点侧改了别名再生成须生效);不存在 → 创建。不自动建实例(部署按目标机 EnsureInstance;
-// static 服务无实例)。重复点击/多流水线共用同一服务均安全。
+// 节点侧改了别名再生成须生效);不存在 → 创建。上游基础路径(UpstreamPath)不参与刷新:两个
+// ensure 调用方(流水线服务绑定 / 应用商店一键注册)都不管理该字段,空值不能把人工在服务
+// 注册页配置的路径冲掉;仅当 ensure 入参显式带上路径(如从完整上游 URL 解析得到)才覆盖。
+// 不自动建实例(部署按目标机 EnsureInstance;static 服务无实例)。重复点击/多流水线共用同一
+// 服务均安全。
 func (s *service) EnsureService(ctx context.Context, in CreateServiceInput) (*RegisteredService, error) {
 	in.Name = strings.ToLower(strings.TrimSpace(in.Name))
 	if in.Protocol == "" {
@@ -731,6 +751,10 @@ func (s *service) EnsureService(ctx context.Context, in CreateServiceInput) (*Re
 			StripPathPrefix: &in.StripPathPrefix,
 			Aliases:         &in.Aliases,
 		}
+		// 空值 = 调用方不管该字段 → 保留现值(见上注释;显式传入才覆盖)。
+		if in.UpstreamPath != "" {
+			upd.UpstreamPath = &in.UpstreamPath
+		}
 		return s.UpdateService(ctx, o.ID, upd)
 	}
 	return s.CreateService(ctx, in)
@@ -751,6 +775,7 @@ func (s *service) UpdateService(ctx context.Context, id string, in UpdateService
 		UpstreamKind:    cur.UpstreamKind,
 		Upstream:        cur.Upstream,
 		UpstreamPort:    cur.UpstreamPort,
+		UpstreamPath:    cur.UpstreamPath,
 		TCPListenPort:   cur.TCPListenPort,
 		PeerNodeID:      cur.PeerNodeID,
 		PeerServiceID:   cur.PeerServiceID,
@@ -777,6 +802,9 @@ func (s *service) UpdateService(ctx context.Context, id string, in UpdateService
 	}
 	if in.UpstreamPort != nil {
 		ci.UpstreamPort = *in.UpstreamPort
+	}
+	if in.UpstreamPath != nil {
+		ci.UpstreamPath = *in.UpstreamPath
 	}
 	if in.TCPListenPort != nil {
 		ci.TCPListenPort = *in.TCPListenPort
@@ -884,6 +912,7 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 		// (= 对端 forward ACL 已授权),对端服务须存在且协议与本端声明一致。
 		in.Upstream = ""
 		in.UpstreamPort = 0
+		in.UpstreamPath = ""
 		if in.PeerNodeID == "" || in.PeerServiceID == "" {
 			return nil, ErrInvalidForwardPeer
 		}
@@ -914,12 +943,13 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 		}
 		in.Upstream = ""
 		in.UpstreamPort = 0
+		in.UpstreamPath = ""
 		in.TCPListenPort = 0
 		in.StripPathPrefix = false
 	} else {
 		// 上游校验按形态分叉:仅 tcp 强制显式上游;http 的 Upstream 均可空(部署托管:
 		// container 由实例行携带容器名,address 由实例行携带主机地址,空时渲染维护态)。
-		// 非空时按形态校验:container=容器名,address=主机地址。
+		// 非空时按形态校验:container=容器名,address=完整 URL / 主机地址。
 		if in.Upstream == "" {
 			if in.Protocol == ProtocolTCP {
 				return nil, ErrInvalidUpstream
@@ -929,13 +959,33 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 				return nil, ErrInvalidUpstream
 			}
 		} else {
-			// address 上游:可选 http(s):// 前缀(仅 http 服务;显式 scheme = 网关按该协议
-			// 连上游),归一化后写回存储形态。
-			norm, ok := normalizeUpstreamAddress(in.Protocol, in.Upstream)
+			// address 上游:可写完整 URL [http(s)://]HOST[:PORT][/基础路径](仅 http 服务可加
+			// scheme;显式 scheme = 网关按该协议连上游)。地址内联的端口/路径回填到独立字段
+			// (地址显式端口优先于入参端口),存储形态只留 scheme://host。
+			norm, addrPort, addrPath, ok := parseUpstreamAddress(in.Protocol, in.Upstream)
 			if !ok {
 				return nil, ErrInvalidUpstream
 			}
 			in.Upstream = norm
+			if addrPort > 0 {
+				in.UpstreamPort = addrPort
+			}
+			if addrPath != "" {
+				in.UpstreamPath = addrPath
+			}
+		}
+		// 上游基础路径:地址内联(上面已回填)或独立字段均可;仅 http 的 container/address
+		// 形态有效(static/forward/tcp 无该语义)。归一化:前导 /、去尾 /、根路径归空。
+		if in.UpstreamPath != "" {
+			if in.Protocol != ProtocolHTTP || in.UpstreamKind == UpstreamKindStatic ||
+				in.UpstreamKind == UpstreamKindForward {
+				return nil, ErrInvalidUpstream
+			}
+			p, perr := normalizeServicePath(in.UpstreamPath)
+			if perr != nil {
+				return nil, ErrInvalidUpstream
+			}
+			in.UpstreamPath = p
 		}
 		if in.UpstreamPort < 1 || in.UpstreamPort > 65535 {
 			return nil, ErrInvalidPort
@@ -1031,6 +1081,7 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 		UpstreamKind:    in.UpstreamKind,
 		Upstream:        in.Upstream,
 		UpstreamPort:    in.UpstreamPort,
+		UpstreamPath:    in.UpstreamPath,
 		TCPListenPort:   in.TCPListenPort,
 		PeerNodeID:      in.PeerNodeID,
 		PeerServiceID:   in.PeerServiceID,
@@ -1133,6 +1184,12 @@ func (s *service) RemoveGateway(ctx context.Context) error {
 	if len(st.ServerIDs) == 0 {
 		return ErrNoGateway
 	}
+	// 与 apply / 镜像升级串行:移除容器期间不能有下发链路在动同一个容器。
+	release, lerr := s.lockApply(ctx)
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
 	// 逐台移除:单台失败不阻断其余台,聚合报错。
 	var errs []string
 	for _, sid := range st.ServerIDs {
@@ -1174,6 +1231,13 @@ func (s *service) UpgradeGatewayImage(ctx context.Context) (*GatewayImageUpgrade
 	if len(st.ServerIDs) == 0 {
 		return nil, ErrNoGateway
 	}
+	// 全程持 apply 锁:阶段二会 rm 容器、阶段三重收敛,期间不能有其它下发链路插进来
+	// (pull 也在锁内 —— 手工触发的低频操作,宁可让并发的 apply 等一会儿)。
+	release, lerr := s.lockApply(ctx)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer release()
 	image := nginxImageRef(st)
 	res := &GatewayImageUpgradeResult{Image: image}
 	// 阶段一:逐台 pull + 比对(不动容器)。
@@ -1264,9 +1328,28 @@ func (s *service) Apply(ctx context.Context) error {
 	return s.applyFull(ctx)
 }
 
+// lockApply 取 apply 锁并返回释放函数:全部「动网关主机状态」的顶层操作(applyBestEffort /
+// applyFull / UpgradeGatewayImage / RemoveGateway)整段持锁串行。等锁期间 ctx 结束即返回
+// ctx.Err(),此时未取到锁、未动任何东西。锁不可重入:持锁区间内不得再调上述入口(其下游
+// applyWith 等不取锁)。容量 1 的 channel 即互斥。
+func (s *service) lockApply(ctx context.Context) (func(), error) {
+	s.applyGateInit.Do(func() { s.applyGate = make(chan struct{}, 1) })
+	select {
+	case s.applyGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return func() { <-s.applyGate }, nil
+}
+
 // applyBestEffort:网关未配置(主机列表空)时静默跳过(配置态);否则逐台全量收敛并把结果
 // 记回 settings.last_apply_*(成功清错,失败记因)。返回 error 供调用方决定回滚策略。
 func (s *service) applyBestEffort(ctx context.Context) error {
+	release, lerr := s.lockApply(ctx)
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
 	st, err := s.store.getOrCreateSettings(ctx)
 	if err != nil {
 		return err
@@ -1288,6 +1371,11 @@ func (s *service) applyBestEffort(ctx context.Context) error {
 
 // applyFull 是显式编排入口(DeployGateway / Apply):未配置网关主机 → ErrNoGateway。
 func (s *service) applyFull(ctx context.Context) error {
+	release, lerr := s.lockApply(ctx)
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
 	st, err := s.store.getOrCreateSettings(ctx)
 	if err != nil {
 		return err
@@ -1327,7 +1415,8 @@ func (s *service) ReconcileLocalGateway(ctx context.Context) error {
 // applyWith 集群级收敛:静态配置读一次 → 解析全部实例归属服务器地址 → 渲染**一套**全量
 // 配置(主配置 + conf.d/ 每服务文件;全部网关主机一致,本机无实例同样代理远端)→ 逐台
 // (ensure 容器 + TCP 上游接网 + 下发证书 + 校验下发热加载)。单台失败记录并继续,返回
-// 逐台错误(serverID → 文案;nil = 全部成功)。
+// 逐台错误(serverID → 文案;nil = 全部成功)。不取锁:调用方(applyBestEffort / applyFull /
+// UpgradeGatewayImage)须已持有 apply 锁(见 lockApply)。
 func (s *service) applyWith(ctx context.Context, st *Settings) map[string]string {
 	domains, err := s.store.listDomains(ctx)
 	if err != nil {
@@ -1598,26 +1687,62 @@ func splitUpstreamScheme(h string) (scheme, host string) {
 	return strings.ToLower(h[:i]), h[i+3:]
 }
 
-// normalizeUpstreamAddress 校验并归一化 address 上游(存储形态):
-//   - 裸 HOST(IP/FQDN/host.docker.internal)→ 原样通过(网关默认按 http 连上游);
-//   - http:// / https:// 前缀(大小写不敏感,归一为小写)→ 仅 http 服务可用(显式 scheme
-//     表示网关按该协议连上游,Host 头/SNI 用上游主机名);host 部分同 validUpstreamHost,
-//     端口必须走独立的 UpstreamPort 字段(前缀形态带端口即非法);
-//   - 其余 scheme(ftp:// 等)→ 非法。
+// parseUpstreamAddress 解析并归一化 address 上游,支持完整 URL 形态:
+//   - [http(s)://]HOST[:PORT][/基础路径];裸 HOST 时网关默认按 http 连上游;
+//   - scheme 仅 http/https,大小写不敏感、归一为小写;非 http 服务不接受 scheme(显式
+//     scheme 表示网关按该协议连上游,Host 头/SNI 用上游主机名);
+//   - HOST 规则同 validUpstreamHost(IP/FQDN/host.docker.internal,IPv6 可裸写或带方括号);
+//   - PORT 1..65535,回填 UpstreamPort(地址显式端口优先于独立端口字段);
+//   - 基础路径按子路径规则归一化(前导 /、去尾 /、根路径归空),回填 UpstreamPath。
 //
-// 返回归一化后的存储值与是否合法。
-func normalizeUpstreamAddress(protocol, h string) (string, bool) {
-	scheme, host := splitUpstreamScheme(strings.TrimSpace(h))
-	if scheme == "" {
-		return host, validUpstreamHost(host)
+// 返回归一化后的存储值(scheme://host 或 host)、端口(0=未写)、基础路径与是否合法。
+func parseUpstreamAddress(protocol, h string) (norm string, port int, path string, ok bool) {
+	scheme, rest := splitUpstreamScheme(strings.TrimSpace(h))
+	if scheme != "" {
+		if scheme != "http" && scheme != "https" {
+			return "", 0, "", false
+		}
+		if protocol != ProtocolHTTP {
+			return "", 0, "", false
+		}
 	}
-	if scheme != "http" && scheme != "https" {
-		return "", false
+	hostPart := rest
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		hostPart, path = rest[:i], rest[i:]
 	}
-	if protocol != ProtocolHTTP || host == "" || !validUpstreamHost(host) {
-		return "", false
+	if path != "" {
+		p, perr := normalizeServicePath(path)
+		if perr != nil {
+			return "", 0, "", false
+		}
+		path = p
 	}
-	return scheme + "://" + host, true
+	host := hostPart
+	switch {
+	case strings.HasPrefix(hostPart, "[") && strings.HasSuffix(hostPart, "]"):
+		host = hostPart[1 : len(hostPart)-1] // 裸 [IPv6](无端口)
+	case strings.Contains(hostPart, ":"):
+		hp, pp, err := net.SplitHostPort(hostPart)
+		if err != nil {
+			// 裸 IPv6(::1)没有方括号/端口,ParseIP 可识别;其余 host:port 形态交给 SplitHostPort。
+			if net.ParseIP(hostPart) == nil {
+				return "", 0, "", false
+			}
+			break
+		}
+		n, cerr := strconv.Atoi(pp)
+		if cerr != nil || n < 1 || n > 65535 {
+			return "", 0, "", false
+		}
+		host, port = hp, n
+	}
+	if host == "" || !validUpstreamHost(host) {
+		return "", 0, "", false
+	}
+	if scheme != "" {
+		return scheme + "://" + host, port, path, true
+	}
+	return host, port, path, true
 }
 
 // normalizeServicePath 归一化子路径:去空白;无前导 / 自动补;去尾 /;根路径("/")与空串 → ""

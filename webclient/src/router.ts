@@ -9,6 +9,7 @@ const router = createRouter({
     { path: '/peers', component: () => import('./views/PeersView.vue') },
     { path: '/routes', component: () => import('./views/RoutesView.vue') },
     { path: '/proxy', component: () => import('./views/ProxyView.vue') },
+    { path: '/groups', component: () => import('./views/GroupsView.vue') },
     { path: '/config', component: () => import('./views/ConfigOverviewView.vue') },
     { path: '/config/connection', component: () => import('./views/ConnectionConfigView.vue') },
     { path: '/aliyun', component: () => import('./views/AliyunView.vue') },

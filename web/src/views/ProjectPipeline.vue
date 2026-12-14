@@ -25,6 +25,7 @@ import { listServers, type Server } from '../api/servers'
 import { listChannels, type NotificationChannel } from '../api/notifications'
 import { listObjectStores, type ObjectStore } from '../api/objectStores'
 import { getValidation, type ValidationDTO, type IssueScope } from '../api/pipelineValidation'
+import type { RunDetail } from '../api/runs'
 import { HttpError } from '../api/http'
 import { useConfirm } from '../composables/useConfirm'
 import { stableStringify } from '../lib/stableJson'
@@ -39,6 +40,7 @@ import RiskAnnotationModal from '../components/pipeline/RiskAnnotationModal.vue'
 import YamlImportModal from '../components/pipeline/YamlImportModal.vue'
 import TemplatePickerModal from '../components/pipeline/TemplatePickerModal.vue'
 import PacPreviewModal from '../components/pipeline/PacPreviewModal.vue'
+import ManualTriggerModal from '../components/projects/ManualTriggerModal.vue'
 import AppTooltip from '../components/ui/AppTooltip.vue'
 
 // ─── Route ────────────────────────────────────────────────────────────────────
@@ -221,7 +223,10 @@ function handleCanvasUpdate(stages: PipelineStage[]): void {
 
 // ─── Save pipeline ────────────────────────────────────────────────────────────
 
-const saveSubmitting = ref(false)
+/** 进行中的保存动作(哪个按钮在转圈);null = 空闲。 */
+const savingAction = ref<'save' | 'run' | null>(null)
+/** 保存进行中:操作栏其余按钮 / 变量表单据此禁用。 */
+const saveSubmitting = computed(() => savingAction.value !== null)
 const saveBanner     = ref('')
 const saveSuccess    = ref(false)
 const saveSuccessText = ref('')
@@ -284,10 +289,14 @@ function buildSettingsPayload(): SaveSettingsInput | null {
   return payload
 }
 
-async function handleSave(): Promise<void> {
-  saveSubmitting.value = true
-  saveBanner.value     = ''
-  saveSuccess.value    = false
+/**
+ * 全 scope 保存(变量 → settings;画布 → pipeline spec),「保存」与「保存并运行」共用。
+ * 返回是否全部落库:失败 / 中止时已给出错误横幅,调用方据此决定是否继续。
+ */
+async function saveAll(action: 'save' | 'run'): Promise<boolean> {
+  savingAction.value    = action
+  saveBanner.value      = ''
+  saveSuccess.value     = false
 
   /** 已成功落库的 scope 名单(多 scope 非事务;失败时如实告知哪些已存,#190)。 */
   const savedScopes: string[] = []
@@ -301,7 +310,7 @@ async function handleSave(): Promise<void> {
         // settings 未加载成功(loadSettings 失败 → editBuild 为 null):此前会跳过请求
         // 却照样报「已保存」。语义诚实地给错误横幅并中止,不假装成功。
         saveBanner.value = t('projectPipeline.errSettingsNotLoaded')
-        return
+        return false
       }
       const dto = await saveSettings(projectId.value, payload)
       applySettings(dto)
@@ -321,6 +330,7 @@ async function handleSave(): Promise<void> {
     }
     // Revalidate after a successful save (debounced, only when panel is open).
     scheduleValidation(400)
+    return true
   } catch (err) {
     let reason: string
     if (err instanceof HttpError) {
@@ -332,9 +342,34 @@ async function handleSave(): Promise<void> {
     saveBanner.value = savedScopes.length > 0
       ? t('projectPipeline.errSavePartial', { saved: savedScopes.join('、') }) + reason
       : reason
+    return false
   } finally {
-    saveSubmitting.value = false
+    savingAction.value = null
   }
+}
+
+async function handleSave(): Promise<void> {
+  await saveAll('save')
+}
+
+// ─── 保存并运行 ──────────────────────────────────────────────────────────────
+
+const triggerModalOpen = ref(false)
+
+/**
+ * 保存并运行:先走与「保存」相同的全 scope 保存,全部落库后才弹出触发弹窗
+ * (分支 / 参数在那里选)。保存失败或中止 → 停在错误横幅,绝不拿未落库的配置创建运行。
+ */
+async function handleSaveAndRun(): Promise<void> {
+  if (saveSubmitting.value) return
+  if (!(await saveAll('run'))) return
+  triggerModalOpen.value = true
+}
+
+/** 运行已创建 → 跳转运行详情(与项目卡片「运行」去向一致)。 */
+function handleTriggered(run: RunDetail): void {
+  triggerModalOpen.value = false
+  void router.push(`/runs/${run.id}`)
 }
 
 // ─── AI wizard (Story 2-5) ────────────────────────────────────────────────────
@@ -509,6 +544,11 @@ const pacHasRepo = computed(() => !!project.value?.repoUrl?.trim())
 const pacDefaultBranch = computed(() => project.value?.defaultBranch ?? '')
 const pacFileLabel = computed(() => project.value?.pacFile?.trim() || '.pipewright.yml')
 
+/** 保存并运行的弹窗提示:流水线即代码已开启时,本次运行读的是仓库文件,刚保存的库内配置只是回退。 */
+const saveAndRunNote = computed(() => pacEnabled.value
+  ? t('projectPipeline.saveAndRunPacNote', { file: pacFileLabel.value })
+  : '')
+
 async function togglePac(next: boolean): Promise<void> {
   if (!project.value || pacToggling.value) return
   pacToggling.value = true
@@ -653,14 +693,29 @@ async function togglePrStatus(next: boolean): Promise<void> {
           </span>
         </button>
 
+        <!-- 保存并运行:先全 scope 保存,全部落库后弹触发弹窗(分支 / 参数在那里选)。
+             放在「保存」左侧:原主按钮保持在最右,既有操作习惯不变。 -->
+        <button
+          class="top-btn top-btn--run"
+          :disabled="saveSubmitting || loadState !== 'idle' || !project"
+          :aria-busy="savingAction === 'run'"
+          @click="handleSaveAndRun"
+        >
+          <span v-if="savingAction === 'run'" class="spinner" aria-hidden="true"/>
+          <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="5 3 19 12 5 21 5 3"/>
+          </svg>
+          {{ savingAction === 'run' ? t('projectPipeline.saving') : t('projectPipeline.saveAndRun') }}
+        </button>
+
         <button
           class="top-btn top-btn--save"
           :disabled="saveSubmitting || loadState !== 'idle'"
-          :aria-busy="saveSubmitting"
+          :aria-busy="savingAction === 'save'"
           @click="handleSave"
         >
-          <span v-if="saveSubmitting" class="spinner" aria-hidden="true"/>
-          {{ saveSubmitting ? t('projectPipeline.saving') : t('projectPipeline.saveDraft') }}
+          <span v-if="savingAction === 'save'" class="spinner" aria-hidden="true"/>
+          {{ savingAction === 'save' ? t('projectPipeline.saving') : t('projectPipeline.saveDraft') }}
         </button>
       </div>
     </header>
@@ -947,6 +1002,15 @@ async function togglePrStatus(next: boolean): Promise<void> {
       @close="riskModalOpen = false"
     />
 
+    <!-- ─── 保存并运行 → 触发弹窗(分支 / 参数;创建运行后跳转运行详情)────────── -->
+    <ManualTriggerModal
+      v-if="triggerModalOpen && project"
+      :project="project"
+      :note="saveAndRunNote"
+      @close="triggerModalOpen = false"
+      @triggered="handleTriggered"
+    />
+
   </div>
 </template>
 
@@ -1105,6 +1169,24 @@ async function togglePrStatus(next: boolean): Promise<void> {
 .top-btn--save:disabled {
   box-shadow: none;
   transform: none;
+}
+
+/* 保存并运行:紧邻主按钮但不抢实底,主色描边 + 播放图标示意「会创建一次运行」 */
+.top-btn--run {
+  color: var(--color-primary);
+  border-color: var(--color-primary);
+}
+
+/* 基类 hover 把描边调成灰色(优先级更高):这里压回主色,与 --risk / --validate 同理 */
+.top-btn--run:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft);
+}
+
+/* 描边按钮底色浅,白色 spinner 不可见 → 换成主色 */
+.top-btn--run .spinner {
+  border-color: color-mix(in oklab, var(--color-primary) 30%, transparent);
+  border-top-color: var(--color-primary);
 }
 
 /* ─── Validate button (Story 2-6) ────────────────────────────────────────── */

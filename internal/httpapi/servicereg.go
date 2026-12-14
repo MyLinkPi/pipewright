@@ -104,14 +104,16 @@ type serviceRegServiceDTO struct {
 	Name       string `json:"name"`
 	FQDN       string `json:"fqdn"`
 	// Aliases 是同基域额外子域名 label;FQDNs 是全部域名(主 FQDN 在前,别名随后)直显。
-	Aliases       []string `json:"aliases"`
-	FQDNs         []string `json:"fqdns"`
-	Path          string   `json:"path"`
-	Protocol      string   `json:"protocol"`
-	UpstreamKind  string   `json:"upstreamKind"`
-	Upstream      string   `json:"upstream"`
-	UpstreamPort  int      `json:"upstreamPort"`
-	TCPListenPort int      `json:"tcpListenPort"`
+	Aliases      []string `json:"aliases"`
+	FQDNs        []string `json:"fqdns"`
+	Path         string   `json:"path"`
+	Protocol     string   `json:"protocol"`
+	UpstreamKind string   `json:"upstreamKind"`
+	Upstream     string   `json:"upstream"`
+	UpstreamPort int      `json:"upstreamPort"`
+	// UpstreamPath 是上游基础路径('' = 根;如 /test),网关按「基础路径 + 原路径」转发。
+	UpstreamPath  string `json:"upstreamPath"`
+	TCPListenPort int    `json:"tcpListenPort"`
 	// PeerNodeID / PeerServiceID 是 forward 专用的对端引用(其余类型恒空)。
 	PeerNodeID    string `json:"peerNodeId"`
 	PeerServiceID string `json:"peerServiceId"`
@@ -130,7 +132,7 @@ func toServiceRegServiceDTO(s servicereg.ServiceWithDomain) serviceRegServiceDTO
 		ID: s.ID, DomainID: s.DomainID, BaseDomain: s.BaseDomain, Name: s.Name,
 		FQDN: s.FQDN(s.BaseDomain), Aliases: aliasesOrEmpty(s.Aliases), FQDNs: s.FQDNs(s.BaseDomain),
 		Path: s.Path, Protocol: s.Protocol, UpstreamKind: s.UpstreamKind,
-		Upstream: s.Upstream, UpstreamPort: s.UpstreamPort, TCPListenPort: s.TCPListenPort,
+		Upstream: s.Upstream, UpstreamPort: s.UpstreamPort, UpstreamPath: s.UpstreamPath, TCPListenPort: s.TCPListenPort,
 		PeerNodeID: s.PeerNodeID, PeerServiceID: s.PeerServiceID,
 		StripPathPrefix: s.StripPathPrefix,
 		EdgeHTTPS:       s.EdgeHTTPS,
@@ -234,7 +236,7 @@ func writeServiceRegError(w http.ResponseWriter, err error) {
 	case errors.Is(err, servicereg.ErrInvalidProtocol):
 		writeError(w, http.StatusBadRequest, "invalid_service_reg", "协议只支持 http 或 tcp")
 	case errors.Is(err, servicereg.ErrInvalidUpstream):
-		writeError(w, http.StatusBadRequest, "invalid_service_reg", "上游非法:容器名仅字母数字与 . _ -,地址须为 IP / 域名 / host.docker.internal(HTTP 上游可加 http:// 或 https:// 前缀)")
+		writeError(w, http.StatusBadRequest, "invalid_service_reg", "上游非法:可填 [http(s)://]主机[:端口][/基础路径],主机须为 IP / 域名 / host.docker.internal,端口 1..65535,基础路径以 / 开头(仅 HTTP 的容器/地址上游)")
 	case errors.Is(err, servicereg.ErrEdgeHTTPSNoCert):
 		writeError(w, http.StatusBadRequest, "invalid_service_reg", "对外 HTTPS 需要 HTTP 服务且基域已配置证书:请先在证书管理为该基域签发/上传证书,或改选 HTTP")
 	case errors.Is(err, servicereg.ErrInvalidForwardPeer):
@@ -571,6 +573,7 @@ type serviceRegServiceRequest struct {
 	UpstreamKind    *string   `json:"upstreamKind"`
 	Upstream        *string   `json:"upstream"`
 	UpstreamPort    *int      `json:"upstreamPort"`
+	UpstreamPath    *string   `json:"upstreamPath"`
 	TCPListenPort   *int      `json:"tcpListenPort"`
 	PeerNodeID      *string   `json:"peerNodeId"`
 	PeerServiceID   *string   `json:"peerServiceId"`
@@ -612,6 +615,9 @@ func (req serviceRegServiceRequest) toCreateServiceInput() (servicereg.CreateSer
 	}
 	if req.Upstream != nil {
 		in.Upstream = *req.Upstream
+	}
+	if req.UpstreamPath != nil {
+		in.UpstreamPath = *req.UpstreamPath
 	}
 	if req.Protocol != nil {
 		in.Protocol = *req.Protocol
@@ -735,6 +741,9 @@ func makeUpdateServiceRegServiceHandler(svc servicereg.Service, aud audit.Record
 		}
 		if req.UpstreamPort != nil {
 			in.UpstreamPort = req.UpstreamPort
+		}
+		if req.UpstreamPath != nil {
+			in.UpstreamPath = req.UpstreamPath
 		}
 		if req.TCPListenPort != nil {
 			in.TCPListenPort = req.TCPListenPort

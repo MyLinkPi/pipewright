@@ -12,7 +12,8 @@ import (
 	"strings"
 )
 
-// maskArgFlags 是值需打码的敏感旗子(小写比较):组网密钥、临时凭据。
+// maskArgFlags 是值需打码的敏感旗子(小写比较):组网密钥、临时凭据。身份组的密钥不在
+// 命令行上(--config-file 的值只是路径),由 sensitive() 全文打码覆盖。
 var maskArgFlags = map[string]bool{
 	"--network-secret": true,
 	"--credential":     true,
@@ -33,13 +34,25 @@ func maskSecret(secret string) string {
 	return string(runes[:maskKeep]) + maskPlaceholder + string(runes[len(runes)-maskKeep:])
 }
 
-// sensitive 返回配置中不得明文落日志的敏感值(密钥/凭据)。
+// sensitive 返回配置中不得明文落日志的敏感值(密钥/凭据/组密钥)。
+// 值里的引号/反斜杠/换行进 core 打印的配置会变成转义形态(原文匹配不到),故同时纳入
+// TOML/JSON 同款的转义体;不含需转义字符时两者相同,只收一份。
 func (c Config) sensitive() []string {
 	var out []string
-	for _, s := range []string{c.NetworkSecret, c.Credential} {
-		if len(s) >= 4 { // 过短值参与全文替换易误伤普通输出
-			out = append(out, s)
+	add := func(s string) {
+		if len(s) < 4 { // 过短值参与全文替换易误伤普通输出
+			return
 		}
+		out = append(out, s)
+		if esc := tomlEscapeBody(s); esc != s {
+			out = append(out, esc)
+		}
+	}
+	add(c.NetworkSecret)
+	add(c.Credential)
+	// 组密钥会被 easytier-core 随启动时的整份配置打进 stdout,同样逐行打码。
+	for _, g := range c.AclGroupSecrets {
+		add(g.Secret)
 	}
 	return out
 }

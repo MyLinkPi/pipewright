@@ -99,6 +99,23 @@ func TestSameArgsDhcpAndEnableExitNode(t *testing.T) {
 	}
 }
 
+// TestSameArgsConfigFile 验证 --config-file 的路径参与比对(值旗子,不是裸旗子):
+// 路径不同判不一致;与不带该旗子的命令行互相区分。
+func TestSameArgsConfigFile(t *testing.T) {
+	head := []string{"--network-name", "net", "--rpc-portal", "127.0.0.1:15888", "--hostname", "h"}
+	a := append(append([]string(nil), head...), "--config-file", "/data/acl-groups.toml", "--disable-env-parsing")
+	b := append(append([]string(nil), head...), "--config-file", "/other/acl-groups.toml", "--disable-env-parsing")
+	if SameArgs(a, b) {
+		t.Fatal("--config-file 路径不同应判不一致")
+	}
+	if SameArgs(a, head) || SameArgs(head, a) {
+		t.Fatal("有无配置文件应互相区分")
+	}
+	if !SameArgs(a, append([]string(nil), a...)) {
+		t.Fatal("一致应判一致")
+	}
+}
+
 // TestSplitCmdline 验证 CIM/ps 命令行文本 → argv:引号内空格不分隔(含空格路径),
 // 引号剥离,多空白分隔。
 func TestSplitCmdline(t *testing.T) {

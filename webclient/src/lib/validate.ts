@@ -103,3 +103,27 @@ export function validateSecGroups(groups: AliyunGroupConfig[]): string | null {
   }
   return null
 }
+
+/** 身份组行的校验输入:hasSecret = 该组已有已存密钥(密钥可留空保持)。 */
+export interface GroupRowInput {
+  name: string
+  secret: string
+  hasSecret: boolean
+}
+
+// validateGroups 与后端归一化同款规则:组名必填且不含空白、不超长;组密钥必填(已有
+// 已存密钥的行可留空)且不少于 4 位。全空行跳过(保存时丢弃)。
+export function validateGroups(rows: GroupRowInput[]): string | null {
+  for (const row of rows) {
+    const name = row.name.trim()
+    const secret = row.secret.trim()
+    if (name === '' && secret === '') continue
+    if (name === '') return '身份组每行须填写组名'
+    if (/\s/.test(name) || [...name].length > 64) {
+      return `组名「${name}」不合法(不含空白,最多 64 个字符)`
+    }
+    if (secret === '' && !row.hasSecret) return `组「${name}」缺少组密钥`
+    if (secret !== '' && [...secret].length < 4) return `组「${name}」的密钥至少 4 个字符`
+  }
+  return null
+}

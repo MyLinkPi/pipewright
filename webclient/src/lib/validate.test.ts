@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isCIDR, isIP, isPeerAddress, validateProxies, validateRoutes, validateSecGroups, validateVirtualIP } from './validate'
+import { isCIDR, isIP, isPeerAddress, validateGroups, validateProxies, validateRoutes, validateSecGroups, validateVirtualIP } from './validate'
 
 describe('isIP', () => {
   it('接受合法 IPv4 与 IPv6', () => {
@@ -91,5 +91,23 @@ describe('validateSecGroups', () => {
     expect(
       validateSecGroups([{ regionId: 'cn-hangzhou', securityGroupId: '', description: 'pw' }]),
     ).toContain('三段')
+  })
+})
+
+describe('validateGroups', () => {
+  it('新组必须填密钥;已有已存密钥的组可留空', () => {
+    expect(validateGroups([{ name: 'admin', secret: 'admin-pw', hasSecret: false }])).toBeNull()
+    expect(validateGroups([{ name: 'admin', secret: '', hasSecret: true }])).toBeNull()
+    expect(validateGroups([{ name: 'dev', secret: '', hasSecret: false }])).toContain(
+      '组「dev」缺少组密钥',
+    )
+  })
+
+  it('空行跳过;缺组名、组名含空白或超长、密钥过短均报错', () => {
+    expect(validateGroups([{ name: '  ', secret: '', hasSecret: false }])).toBeNull()
+    expect(validateGroups([{ name: '', secret: 'admin-pw', hasSecret: false }])).toContain('组名')
+    expect(validateGroups([{ name: 'ad min', secret: 'admin-pw', hasSecret: false }])).toContain('不合法')
+    expect(validateGroups([{ name: 'a'.repeat(65), secret: 'admin-pw', hasSecret: false }])).toContain('不合法')
+    expect(validateGroups([{ name: 'admin', secret: 'abc', hasSecret: false }])).toContain('至少 4 个字符')
   })
 })

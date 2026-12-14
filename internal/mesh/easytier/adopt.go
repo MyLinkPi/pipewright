@@ -39,6 +39,9 @@ var valFlags = map[string]string{
 	"--exit-nodes":        "exit-nodes",
 	"--enable-exit-node":  "--enable-exit-node",
 	"--network-directory": "--network-directory",
+	// 身份组配置文件:路径入比对。内容变化不体现在命令行上,启用身份组的调用方须把
+	// 组内容纳入自己的重启指纹(pwclient 的对账键已纳入),否则会误收养旧参数进程。
+	"--config-file": "--config-file",
 }
 
 // sortedFlags 是集合语义旗子(与传参顺序无关,排序后比对):peers/proxy 择优无序,

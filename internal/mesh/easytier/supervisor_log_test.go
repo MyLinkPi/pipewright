@@ -104,3 +104,33 @@ func TestSensitiveSkipsShort(t *testing.T) {
 		t.Fatalf("短密钥不应进全文替换列表:%v", got)
 	}
 }
+
+// TestSensitiveIncludesGroupSecrets 验证组密钥进全文打码列表:easytier-core 启动时会把
+// 含 group_secret 的整份配置打进 stdout;过短值同样跳过。
+func TestSensitiveIncludesGroupSecrets(t *testing.T) {
+	cfg := Config{AclGroupSecrets: []AclGroupSecret{
+		{Name: "admin", Secret: "admin-group-pw"},
+		{Name: "dev", Secret: "abc"},
+	}}
+	got := cfg.sensitive()
+	if len(got) != 1 || got[0] != "admin-group-pw" {
+		t.Fatalf("sensitive = %v", got)
+	}
+	line := maskValue(`group_secret = "admin-group-pw"`, got)
+	if strings.Contains(line, "admin-group-pw") {
+		t.Fatalf("组密钥未打码:%s", line)
+	}
+}
+
+// TestSensitiveIncludesEscapedForm 验证含引号/反斜杠的密钥按打印形态也打码:core 打印的
+// 是解析后再序列化的配置(引号/反斜杠已转义),只收原文会漏打。
+func TestSensitiveIncludesEscapedForm(t *testing.T) {
+	cfg := Config{AclGroupSecrets: []AclGroupSecret{
+		{Name: "g", Secret: `ab"cd\ef`},
+	}}
+	got := cfg.sensitive()
+	line := maskValue(`group_secret = "ab\"cd\\ef"`, got)
+	if strings.Contains(line, `ab\"cd\\ef`) {
+		t.Fatalf("转义形态的组密钥未打码:%s", line)
+	}
+}

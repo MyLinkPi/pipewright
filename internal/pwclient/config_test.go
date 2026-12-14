@@ -2,9 +2,12 @@
 package pwclient
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -454,5 +457,122 @@ func TestStoreRoundtripRelayOnly(t *testing.T) {
 	}
 	if !got.Join.RelayOnly {
 		t.Fatalf("relayOnly 回环丢失: %+v", got.Join)
+	}
+}
+
+// TestNormalizeAclGroups 验证身份组归一化:去空白/去空项/去重保序;所属组缺密钥、
+// 行缺字段、同名密钥不一致、组名含空白或超长、密钥过短或含控制字符均带原值报错
+// (EasyTier 对缺密钥的组静默忽略,必须在保存时拦下)。
+func TestNormalizeAclGroups(t *testing.T) {
+	cfg, err := Normalize(Config{Join: JoinConfig{
+		Groups:       []string{" admin ", "dev", "admin", ""},
+		GroupSecrets: []GroupSecret{{Name: " admin ", Secret: " admin-pw "}, {Name: "dev", Secret: "dev-pw"}, {Name: "guest", Secret: "guest-pw"}, {}},
+	}})
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if got := cfg.Join.Groups; !reflect.DeepEqual(got, []string{"admin", "dev"}) {
+		t.Fatalf("groups = %v", got)
+	}
+	// declares 含全部已知组(含本机未加入的 guest),空行丢弃。
+	if len(cfg.Join.GroupSecrets) != 3 || cfg.Join.GroupSecrets[0] != (GroupSecret{Name: "admin", Secret: "admin-pw"}) {
+		t.Fatalf("groupSecrets = %+v", cfg.Join.GroupSecrets)
+	}
+
+	cases := []struct {
+		name string
+		join JoinConfig
+		want string
+	}{
+		{"所属组缺密钥", JoinConfig{Groups: []string{"admin"}}, "所属组「admin」缺少组密钥"},
+		{"密钥行缺组名", JoinConfig{GroupSecrets: []GroupSecret{{Secret: "admin-pw"}}}, "缺少组名"},
+		{"密钥行缺密钥", JoinConfig{GroupSecrets: []GroupSecret{{Name: "admin"}}}, "组「admin」缺少组密钥"},
+		{"同名密钥不一致", JoinConfig{GroupSecrets: []GroupSecret{{Name: "admin", Secret: "admin-pw"}, {Name: "admin", Secret: "other-pw"}}}, "密钥不一致"},
+		{"组名含空白", JoinConfig{GroupSecrets: []GroupSecret{{Name: "ad min", Secret: "admin-pw"}}}, "不能包含空白"},
+		{"组名超长", JoinConfig{GroupSecrets: []GroupSecret{{Name: strings.Repeat("a", 65), Secret: "admin-pw"}}}, "超长"},
+		{"密钥过短", JoinConfig{GroupSecrets: []GroupSecret{{Name: "admin", Secret: "abc"}}}, "至少 4 个字符"},
+		{"密钥含控制字符", JoinConfig{GroupSecrets: []GroupSecret{{Name: "admin", Secret: "admin\x01pw"}}}, "控制字符"},
+	}
+	for _, tc := range cases {
+		_, err := Normalize(Config{Join: tc.join})
+		if err == nil || !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s 应报错含 %q: %v", tc.name, tc.want, err)
+		}
+	}
+
+	// 未配置身份组:零值通过且归一为空列表。
+	zero, err := Normalize(Config{})
+	if err != nil || len(zero.Join.Groups) != 0 || len(zero.Join.GroupSecrets) != 0 {
+		t.Fatalf("零值配置应通过且无身份组: %+v err=%v", zero.Join, err)
+	}
+}
+
+// TestStoreRoundtripAclGroups 配置文件回环:所属组与组密钥经 Save/Load 不丢。
+func TestStoreRoundtripAclGroups(t *testing.T) {
+	dir := t.TempDir()
+	st := &Store{Path: filepath.Join(dir, "config.yaml")}
+	secrets := []GroupSecret{{Name: "admin", Secret: "admin-pw"}, {Name: "guest", Secret: "guest-pw"}}
+	if err := st.Save(Config{Enabled: true, Join: JoinConfig{
+		NetworkName: "n", NetworkSecret: "s", Peers: []string{"tcp://1.1.1.1:11010"},
+		Groups:       []string{"admin"},
+		GroupSecrets: secrets,
+	}}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := st.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !reflect.DeepEqual(got.Join.Groups, []string{"admin"}) || !reflect.DeepEqual(got.Join.GroupSecrets, secrets) {
+		t.Fatalf("身份组回环不符: %+v", got.Join)
+	}
+}
+
+// TestImportExportAclGroups 验证导出文件携带身份组时可导入(组随 join 段落地);
+// 所属组缺密钥的导出文件在导入时即报错,不会静默丢组。
+func TestImportExportAclGroups(t *testing.T) {
+	withGroups := strings.Replace(exportSample, "routes:",
+		"  groups:\n    - admin\n  groupSecrets:\n    - name: admin\n      secret: admin-pw\nroutes:", 1)
+	join, _, _, err := ImportExport([]byte(withGroups))
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if !reflect.DeepEqual(join.Groups, []string{"admin"}) || !reflect.DeepEqual(join.GroupSecrets, []GroupSecret{{Name: "admin", Secret: "admin-pw"}}) {
+		t.Fatalf("join 身份组不符: %+v", join)
+	}
+
+	missingSecret := strings.Replace(exportSample, "routes:", "  groups:\n    - admin\nroutes:", 1)
+	if _, _, _, err := ImportExport([]byte(missingSecret)); err == nil || !strings.Contains(err.Error(), "所属组「admin」缺少组密钥") {
+		t.Fatalf("所属组缺密钥应报错: %v", err)
+	}
+}
+
+// TestClientArgsAclGroups 验证身份组经配置文件传给 easytier:启用时参数含 --config-file
+// (落在数据目录)与 --disable-env-parsing;未启用时不传(命令行与以前完全一致)。
+func TestClientArgsAclGroups(t *testing.T) {
+	dir := t.TempDir()
+	rt := NewRuntime(&Store{Path: filepath.Join(dir, "config.yaml")}, dir)
+	rt.newDownloader = nil
+	base := Config{Enabled: true, EasyTier: EasyTierConfig{RPCAddr: "127.0.0.1:15889"},
+		Join: JoinConfig{NetworkName: "n", NetworkSecret: "s", Peers: []string{"tcp://1.1.1.1:11010"}}}
+
+	on := base
+	on.Join.Groups = []string{"admin"}
+	on.Join.GroupSecrets = []GroupSecret{{Name: "admin", Secret: "admin-pw"}}
+	args := rt.mainEasyTierConfig(on, "").Args()
+	found := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--config-file" && args[i+1] == filepath.Join(dir, "acl-groups.toml") {
+			found = true
+		}
+	}
+	if !found || !slices.Contains(args, "--disable-env-parsing") {
+		t.Fatalf("启用身份组应经 --config-file 传配置文件:%v", args)
+	}
+
+	for _, a := range rt.mainEasyTierConfig(base, "").Args() {
+		if a == "--config-file" || a == "--disable-env-parsing" {
+			t.Fatalf("未启用身份组不应传配置文件相关旗子")
+		}
 	}
 }

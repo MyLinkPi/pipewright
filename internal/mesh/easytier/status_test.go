@@ -536,9 +536,10 @@ func TestExecCLIRunnerLogsCommandAndOutput(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-cli.sh")
 	// 形参含 "fail" 走连接失败(stderr+退 1),否则输出 JSON;输出不夹带引号外的命令行串,便于断言。
+	// config 模拟 EasyTier 的整份配置快照(不脱敏,含 network_secret)。
 	body := "#!/bin/sh\n" +
 		"case \"$*\" in *fail*) echo 'failed to connect to rpc portal: Connection refused' >&2; exit 1;; esac\n" +
-		"echo '{\"hostname\":\"alpha\"}'\n"
+		"echo '{\"hostname\":\"alpha\",\"config\":\"network_secret = \\\"leak-me\\\"\"}'\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatalf("写伪 CLI:%v", err)
 	}
@@ -558,17 +559,20 @@ func TestExecCLIRunnerLogsCommandAndOutput(t *testing.T) {
 	run := execCLIRunner(script)
 	args := []string{"--rpc-portal", "127.0.0.1:15889", "-o", "json", "node", "info"}
 	out, err := run(context.Background(), args)
-	if err != nil || !strings.Contains(string(out), "alpha") {
+	if err != nil || !strings.Contains(string(out), "alpha") || !strings.Contains(string(out), "leak-me") {
 		t.Fatalf("成功路径: out=%q err=%v", out, err)
 	}
 	logged := buf.String()
 	for _, want := range []string{
 		"easytier-cli: 执行 " + script + " --rpc-portal 127.0.0.1:15889 -o json node info",
-		`easytier-cli: 输出(node info): {"hostname":"alpha"}`,
+		`easytier-cli: 输出(node info): {"hostname":"alpha","config":` + nodeConfigOmitted + `}`,
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("成功路径日志缺 %q:\n%s", want, logged)
 		}
+	}
+	if strings.Contains(logged, "leak-me") {
+		t.Fatalf("配置快照里的密钥不应落日志:\n%s", logged)
 	}
 
 	buf.mu.Lock()
@@ -589,5 +593,106 @@ func TestExecCLIRunnerLogsCommandAndOutput(t *testing.T) {
 	}
 	if len(probed) == 0 || probed[0] != "127.0.0.1:15889" {
 		t.Fatalf("实测入口地址 = %v", probed)
+	}
+}
+
+// TestLogSafeOutput 验证落日志前的输出净化(各平台可跑,不依赖 sh):node info 的
+// config(整份配置快照,含 network_secret / group_secret)被替换为占位符,其余成员保持
+// 原顺序;peer/route 查询、不带 config 的输出与非 JSON 文本原样返回。
+func TestLogSafeOutput(t *testing.T) {
+	nodeArgs := []string{"--rpc-portal", "127.0.0.1:15888", "-o", "json", "node", "info"}
+	peerArgs := []string{"--rpc-portal", "127.0.0.1:15888", "-o", "json", "peer", "list"}
+
+	raw := "{\n  \"peer_id\": 7,\n  \"config\": \"network_identity.network_secret = \\\"top-secret\\\"\",\n  \"hostname\": \"h\"\n}"
+	got := logSafeOutput(nodeArgs, []byte(raw))
+	if want := `{"peer_id":7,"config":` + nodeConfigOmitted + `,"hostname":"h"}`; got != want {
+		t.Fatalf("node info 净化 = %s, want %s", got, want)
+	}
+
+	for name, c := range map[string]struct {
+		args []string
+		out  string
+		want string // 空 = 期望原样返回
+	}{
+		"peer 列表原样":      {peerArgs, `[{"hostname":"a","config":"top-secret"}]`, ""},
+		"不带 config 原样":   {nodeArgs, `{"hostname":"h"}`, ""},
+		"非 JSON 文本原样":    {nodeArgs, "not json at all", ""},
+		"非对象(JSON 数组)原样": {nodeArgs, `["config"]`, ""},
+		// 半截/没法安全定位 config 时整段省略:日志少一行,好过泄一份密钥。
+		"半截配置快照整体省略": {nodeArgs, `{"config":"top-secret"`, nodeInfoOmitted},
+		"污染输出整体省略":   {nodeArgs, "warning: x\n{\"config\":\"top-secret\"}", nodeInfoOmitted},
+	} {
+		want := c.want
+		if want == "" {
+			want = c.out
+		}
+		if got := logSafeOutput(c.args, []byte(c.out)); got != want {
+			t.Errorf("%s: logSafeOutput = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestLogSafeOutputCredential 验证凭据子命令的输出净化(各平台可跑,不依赖 sh):
+// credential generate 的输出含 credential_secret(文本形态下出现在 credential_secret
+// 行与示例命令两处),不解析、整段省略;list / revoke 的输出不含私钥,原样返回。
+func TestLogSafeOutputCredential(t *testing.T) {
+	const secret = "kQ7vT2xP9wLmN4bR8cYhU3jF6sD1gZ5a"
+	generate := []string{"--rpc-portal", "127.0.0.1:15888", "credential", "generate",
+		"--ttl", "3600", "--credential-id", "uuid-1"}
+	for name, out := range map[string]string{
+		"文本形态": "Credential generated successfully:\n  credential_id:     uuid-1\n  credential_secret: " + secret +
+			"\n\nTo use this credential on a new node:\n  easytier-core --network-name <name> --secure-mode --credential " + secret + " -p <node-url>\n",
+		"JSON 形态": `{"credential_id":"uuid-1","credential_secret":"` + secret + `"}`,
+	} {
+		if got := logSafeOutput(generate, []byte(out)); got != credentialOutputOmitted {
+			t.Errorf("%s: generate 输出应整段省略,得到 %q", name, got)
+		}
+	}
+
+	listOut := `[{"credential_id":"uuid-1","groups":["admin"],"expiry_unix":1790000000}]`
+	list := []string{"--rpc-portal", "127.0.0.1:15888", "-o", "json", "credential", "list"}
+	if got := logSafeOutput(list, []byte(listOut)); got != listOut {
+		t.Errorf("list 输出不含私钥,应原样返回: %q", got)
+	}
+	revoke := []string{"--rpc-portal", "127.0.0.1:15888", "credential", "revoke", "uuid-1"}
+	if got := logSafeOutput(revoke, []byte("Credential revoked successfully\n")); got != "Credential revoked successfully\n" {
+		t.Errorf("revoke 输出应原样返回: %q", got)
+	}
+}
+
+// TestExecCLIRunnerOmitsCredentialGenerate 用 sh 伪 CLI 验证真 exec 路径:credential
+// generate 成功时原始输出照常交给解析,日志里只有一行省略替身、不出现私钥。
+func TestExecCLIRunnerOmitsCredentialGenerate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 sh 伪二进制,Windows 跳过")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-cli.sh")
+	const secret = "kQ7vT2xP9wLmN4bR8cYhU3jF6sD1gZ5a"
+	body := "#!/bin/sh\n" +
+		"echo 'Credential generated successfully:'\n" +
+		"echo '  credential_secret: " + secret + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("写伪 CLI:%v", err)
+	}
+
+	var buf syncBuf
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer log.SetOutput(os.Stderr)
+
+	run := execCLIRunner(script)
+	out, err := run(context.Background(), []string{"--rpc-portal", "127.0.0.1:15889",
+		"credential", "generate", "--ttl", "3600", "--credential-id", "uuid-1"})
+	if err != nil || !strings.Contains(string(out), secret) {
+		t.Fatalf("解析侧应仍拿到原始输出: out=%q err=%v", out, err)
+	}
+	logged := buf.String()
+	if strings.Contains(logged, secret) {
+		t.Fatalf("credential generate 的私钥落进了日志:\n%s", logged)
+	}
+	want := "easytier-cli: 输出(credential generate 3600 uuid-1): " + credentialOutputOmitted
+	if !strings.Contains(logged, want) {
+		t.Fatalf("日志应以替身代替输出,缺 %q:\n%s", want, logged)
 	}
 }

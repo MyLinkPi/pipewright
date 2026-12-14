@@ -34,6 +34,7 @@ const join = ref<JoinDraft>({
   networkSecret: '',
   credential: '',
   relayOnly: false,
+  groups: [],
 })
 const baseJoin = ref<JoinDraft>({ ...join.value })
 const easytier = ref<EasytierDraft>({ binDir: '', rpcAddr: '' })

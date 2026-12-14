@@ -8,6 +8,7 @@ import {
   buildRoutesPatch,
   buildSocksPatch,
   describeConfig,
+  groupRowsDraft,
   joinDraft,
   socksDraft,
   type JoinDraft,
@@ -26,6 +27,11 @@ function view(): ConfigView {
       virtualIp: '',
       hostname: 'host-a',
       relayOnly: false,
+      groups: ['admin'],
+      groupSecrets: [
+        { name: 'admin', hasSecret: true },
+        { name: 'guest', hasSecret: true },
+      ],
     },
     routes: ['10.0.0.0/8'],
     socks5: { enabled: true, port: 1080, exitNodes: ['10.126.14.2'] },
@@ -70,6 +76,55 @@ describe('buildJoinPatch', () => {
     const base = joinDraft(view().join)
     expect(buildJoinPatch({ ...base, relayOnly: false }, base)).toEqual({})
     expect(buildJoinPatch({ ...base, relayOnly: true }, base)).toEqual({ relayOnly: true })
+  })
+
+  it('身份组:行集或成员变化才提交,未变不提交', () => {
+    const base = joinDraft(view().join)
+    expect(
+      buildJoinPatch({ ...base, groups: base.groups.map((g) => ({ ...g })) }, base),
+    ).toEqual({})
+    // 打开 guest 的「本机加入」:所属组与已知组密钥一起提交。
+    const joined = base.groups.map((g) => (g.name === 'guest' ? { ...g, member: true } : { ...g }))
+    expect(buildJoinPatch({ ...base, groups: joined }, base)).toEqual({
+      groups: ['admin', 'guest'],
+      groupSecrets: [
+        { name: 'admin', secret: '' },
+        { name: 'guest', secret: '' },
+      ],
+    })
+  })
+
+  it('身份组:密钥留空保持已存,填写才随行提交', () => {
+    const base = joinDraft(view().join)
+    const typed = base.groups.map((g) => (g.name === 'guest' ? { ...g, secret: ' guest-pw ' } : { ...g }))
+    expect(buildJoinPatch({ ...base, groups: typed }, base)).toEqual({
+      groups: ['admin'],
+      groupSecrets: [
+        { name: 'admin', secret: '' },
+        { name: 'guest', secret: 'guest-pw' },
+      ],
+    })
+  })
+})
+
+describe('groupRowsDraft', () => {
+  it('已知组每行一条,所属组标记为加入', () => {
+    expect(
+      groupRowsDraft(
+        ['admin'],
+        [
+          { name: 'admin', hasSecret: true },
+          { name: 'guest', hasSecret: true },
+        ],
+      ),
+    ).toEqual([
+      { name: 'admin', secret: '', member: true },
+      { name: 'guest', secret: '', member: false },
+    ])
+  })
+
+  it('所属组没有密钥行时补一行便于修正', () => {
+    expect(groupRowsDraft(['orphan'], [])).toEqual([{ name: 'orphan', secret: '', member: true }])
   })
 })
 
@@ -140,6 +195,7 @@ describe('describeConfig', () => {
         peers: [],
         virtualIp: '',
         hostname: 'actual-host',
+        groups: [],
       },
       routes: ['10.0.0.0/8'],
       socks5: { enabled: true, port: 1080, exitNodes: [] },
@@ -177,6 +233,55 @@ describe('describeConfig', () => {
     const host = rows.find((r) => r.key === 'hostname')
     expect(host?.configured).toBe('host-a')
     expect(host?.actual).toBe('actual-host')
+  })
+
+  it('身份组行回显组名,并如实说明配置是否随连接下发', () => {
+    const snap: StatusSnapshot = {
+      configured: true,
+      enabled: true,
+      join: {
+        networkName: 'net-a',
+        hasSecret: true,
+        hasCredential: false,
+        secureMode: true,
+        peers: [],
+        virtualIp: '',
+        hostname: 'actual-host',
+        groups: ['admin'],
+      },
+      routes: [],
+      socks5: { enabled: false, port: 0, exitNodes: [] },
+      proxies: [],
+      supervisor: { running: true, lastErr: '', restarts: 0, startedAt: '', adopted: false },
+      easytier: null,
+      binaries: { corePath: '', cliPath: '', version: '', downloading: false, lastErr: '' },
+      service: { runningAs: 'service', pid: 1 },
+      clientVersion: 'v1.6.7',
+      clientPath: '',
+      securityGroup: {
+        configured: false,
+        accessKeyId: '',
+        hasSecret: false,
+        groups: [],
+        lastIp: '',
+        lastRun: '',
+        lastErr: '',
+        results: [],
+      },
+    }
+    const rows = describeConfig(view(), snap)
+    const groups = rows.find((r) => r.key === 'groups')
+    expect(groups?.configured).toBe('admin')
+    expect(groups?.actual).toBe('已随连接配置下发')
+    expect(describeConfig(view(), { ...snap, enabled: false }).find((r) => r.key === 'groups')?.actual).toBe(
+      '未连接（连接后生效）',
+    )
+    // 未加入任何组:不夸大状态。
+    const none = view()
+    none.join.groups = []
+    const noGroups = { ...snap, join: { ...snap.join, groups: [] } }
+    expect(describeConfig(none, noGroups).find((r) => r.key === 'groups')?.configured).toBe('未加入任何组')
+    expect(describeConfig(none, noGroups).find((r) => r.key === 'groups')?.actual).toBe('—')
   })
 })
 

@@ -3,6 +3,8 @@ package servicereg
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/huangchengsir/pipewright/internal/target"
 )
@@ -27,8 +30,14 @@ const (
 	// nginxStageDir 是配置下发中转目录(宿主与容器内同路径):先测后换的隔离沙箱,
 	// 测试版主配置的 include 指向中转 conf.d,校验通过才替换正式配置。
 	nginxStageDir = "/tmp/pipewright-nginx-stage"
-	// certTmpPrefix 是证书宿主临时落盘路径(Upload 后 docker cp)。
-	certTmpPrefix = "/tmp/pipewright-sr-cert-"
+	// certTmpDirTmpl 是证书在宿主上的私有临时目录模板:mktemp -d 建 0700 目录(目录名随机,
+	// 防 /tmp 抢注),证书/私钥只在该目录内落盘,拷进容器后立即删除。
+	certTmpDirTmpl = "/tmp/pipewright-sr-cert.XXXXXX"
+	// certTmpLegacyGlob 匹配 /tmp 下的证书临时产物:旧版明文落盘、从不清理的
+	// pipewright-sr-cert-<域名>-*.pem,以及异常退出残留的私有目录;每轮 apply 清理。
+	certTmpLegacyGlob = "pipewright-sr-cert-*"
+	// certTmpCleanupTimeout 是删除证书私有临时目录的独立预算(不随 apply 的 ctx 取消而跳过)。
+	certTmpCleanupTimeout = 10 * time.Second
 	// nginxImageEnv 允许经环境变量覆盖镜像(默认 nginx:stable-alpine,官方镜像自带
 	// stream 动态模块 + docker 内嵌 DNS 可用)。
 	nginxImageEnv = "PIPEWRIGHT_NGINX_IMAGE"
@@ -584,6 +593,10 @@ func groupTargetComment(group *httpGroup) string {
 // StripPathPrefix(仅 path 非根时生效):实例池用 proxy_pass 尾斜杠(URI "/",nginx 以之
 // 替换匹配的 location 前缀);address 变量反代的 proxy_pass 不允许 URI,改用 rewrite 剥前缀。
 //
+// UpstreamPath(上游基础路径,空 = 根):请求 URI 重写为 UpstreamPath + 原路径(勾选剥离前缀
+// 时为 UpstreamPath + 去掉公开前缀后的路径),再走无 URI 的 proxy_pass —— 变量 proxy_pass
+// 不允许带 URI,rewrite 是两条分支(实例池/单上游)唯一的统一做法。
+//
 // 反代头:proxy_http_version 1.1 + Upgrade $http_upgrade。Connection 分两种:
 //
 //	实例池/转发 → $connection_upgrade(非 WS 为空 → 不发送,使 upstream keepalive 复用连接);
@@ -600,8 +613,17 @@ func writeProxyLocation(b *strings.Builder, indent string, svc RegisteredService
 		return
 	}
 	strip := svc.StripPathPrefix && svc.Path != ""
+	base := svc.UpstreamPath
 	b.WriteString(indent + "location " + loc + " {\n")
-	if strip && !r.useUpstream {
+	switch {
+	case base != "":
+		// 上游基础路径:公开路径 → 基础路径(+ 原路径);剥离前缀时丢掉公开路径段。
+		if strip {
+			b.WriteString(indent + "    rewrite ^" + escapeLocationRegex(svc.Path) + "(/.*)?$ " + base + "$1 break;\n")
+		} else {
+			b.WriteString(indent + "    rewrite ^(.*)$ " + base + "$1 break;\n")
+		}
+	case strip && !r.useUpstream:
 		b.WriteString(indent + "    rewrite ^" + escapeLocationRegex(svc.Path) + "(/.*)?$ /$1 break;\n")
 	}
 	if r.useUpstream {
@@ -610,7 +632,8 @@ func writeProxyLocation(b *strings.Builder, indent string, svc RegisteredService
 			scheme = "https"
 		}
 		pass := scheme + "://" + r.upsName
-		if strip {
+		// 基础路径已由 rewrite 处理;无基础路径时沿用「尾斜杠替换前缀」的既有形态(零 diff)。
+		if strip && base == "" {
 			pass += "/"
 		}
 		b.WriteString(indent + "    proxy_pass " + pass + ";\n")
@@ -749,6 +772,9 @@ func writeSanitized(b *strings.Builder, s string) {
 func upstreamTarget(svc RegisteredService) string {
 	scheme, host := splitUpstreamScheme(svc.Upstream)
 	target := net.JoinHostPort(host, strconv.Itoa(svc.UpstreamPort))
+	if svc.UpstreamPath != "" {
+		target += svc.UpstreamPath
+	}
 	if scheme != "" {
 		return scheme + "://" + target
 	}
@@ -1230,9 +1256,84 @@ func connectUpstream(ctx context.Context, tg target.Service, st *Settings, serve
 
 // ---------- 证书下发 ----------
 
-// deployCerts 把全部基域证书解密并落进网关容器卷(每轮 apply 全量重放,幂等;文件小代价可忽略)。
-// 私钥落 0600。解密仅在进程内进行,绝不日志/回库。
+// sha256sumLineRe 匹配 sha256sum 文本模式的一行输出(哈希 + 两个空格 + 路径;二进制模式为
+// 「哈希 + 空格 + *路径」,不认);不合的行直接忽略。
+var sha256sumLineRe = regexp.MustCompile(`^([0-9a-fA-F]{64})  (\S+)$`)
+
+// parseSha256Sum 解析 sha256sum 输出为「路径 → 哈希(小写 hex)」。容器内文件缺失时
+// sha256sum 整体非零退出、仍输出其余文件的哈希,故调用方不看退出码:没读出哈希的路径
+// 一律按「内容未知」处理。
+func parseSha256Sum(out string) map[string]string {
+	hashes := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		m := sha256sumLineRe.FindStringSubmatch(strings.TrimSpace(line))
+		if m != nil {
+			hashes[m[2]] = strings.ToLower(m[1])
+		}
+	}
+	return hashes
+}
+
+// remoteCertHashes 用一条 sha256sum 读回网关容器内各证书文件的当前内容哈希(路径 → hex)。
+// 镜像无 sha256sum 等命令级失败同样返回空表(退出码不判),由调用方退回全量下发;
+// 仅传输失败返回错误(后续下发命令同样会失败)。
+func remoteCertHashes(ctx context.Context, tg target.Service, st *Settings, serverID string, paths []string) (map[string]string, error) {
+	res, err := tg.Exec(ctx, serverID, append([]string{"docker", "exec", st.ContainerName, "sha256sum"}, paths...))
+	if err != nil {
+		return nil, err
+	}
+	return parseSha256Sum(res.Stdout), nil
+}
+
+// contentSHA256 返回内容哈希的小写 hex(与容器内 sha256sum 输出同口径)。
+func contentSHA256(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// certTmpDirRe 校验 mktemp -d 回显的私有临时目录:格式不符即报错,绝不把私钥写到来历不明的路径。
+var certTmpDirRe = regexp.MustCompile(`^/tmp/pipewright-sr-cert\.[A-Za-z0-9]{3,32}$`)
+
+// deployCerts 把基域证书落进网关容器卷。每轮 apply:
+//
+//	先清掉 /tmp 下的证书临时产物(旧版明文落盘、从不清理的 pipewright-sr-cert-<域名>-*.pem,
+//	及异常退出残留的私有目录;best-effort)
+//	→ 读回容器内现有文件的内容哈希(每台网关一条 sha256sum),只给**内容有变**的基域走下发
+//	  (mkdir + docker cp + chmod);未变的不落宿主临时文件、不 docker cp。容器刚建、文件缺失
+//	  或哈希读不出一律视为有变(全量下发)—— 比对只是省命令的捷径,不会让证书漏发
+//	→ 需要下发时,证书/私钥只落在 mktemp -d 建的 0700 私有目录里,拷进容器后立即删除:
+//	  宿主上不留私钥明文。
+//
+// 容器内私钥落 0600。解密仅在进程内进行,绝不日志/回库。
 func (s *service) deployCerts(ctx context.Context, st *Settings, serverID string, domains []Domain) error {
+	// 历史临时产物清理:须先于本轮私有目录的创建(清理模式同样匹配私有目录)。
+	_, _ = s.tg.Exec(ctx, serverID, []string{"find", "-H", "/tmp", "-maxdepth", "1", "-name", certTmpLegacyGlob, "-exec", "rm", "-rf", "{}", "+"})
+
+	paths := make([]string, 0, len(domains)*2)
+	for _, d := range domains {
+		if d.HasCert {
+			paths = append(paths, nginxCertsDir+"/"+d.BaseDomain+"/fullchain.pem", nginxCertsDir+"/"+d.BaseDomain+"/privkey.pem")
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	remote, herr := remoteCertHashes(ctx, s.tg, st, serverID, paths)
+	if herr != nil {
+		return herr
+	}
+	// 私有临时目录到首个有变的基域才建(本轮无需下发时不建,省两条命令)。
+	var tmpDir string
+	// 私有目录用完即删:挂独立预算,不随 ctx 取消而跳过(半途超时也不能把私钥留在宿主)。
+	// 删除失败不影响已完成的下发 —— 目录是 0700,下一轮 apply 的清理会兜底。
+	defer func() {
+		if tmpDir == "" {
+			return
+		}
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), certTmpCleanupTimeout)
+		defer cancel()
+		_, _ = s.tg.Exec(cctx, serverID, []string{"rm", "-rf", tmpDir})
+	}()
 	for _, d := range domains {
 		if !d.HasCert {
 			continue
@@ -1250,13 +1351,21 @@ func (s *service) deployCerts(ctx context.Context, st *Settings, serverID string
 			return uerr
 		}
 		dir := nginxCertsDir + "/" + d.BaseDomain
+		if remote[dir+"/fullchain.pem"] == contentSHA256(certPEM) && remote[dir+"/privkey.pem"] == contentSHA256(keyPEM) {
+			continue // 容器内已是同一份证书与私钥。
+		}
+		if tmpDir == "" {
+			if tmpDir, err = s.makeCertTmpDir(ctx, serverID); err != nil {
+				return err
+			}
+		}
 		if _, err := s.tg.Exec(ctx, serverID, []string{"docker", "exec", st.ContainerName, "mkdir", "-p", dir}); err != nil {
 			return err
 		}
-		if err := s.cpToContainer(ctx, st, serverID, certPEM, d.BaseDomain+"-fullchain.pem", dir+"/fullchain.pem"); err != nil {
+		if err := s.cpToContainer(ctx, st, serverID, certPEM, tmpDir+"/fullchain.pem", dir+"/fullchain.pem"); err != nil {
 			return err
 		}
-		if err := s.cpToContainer(ctx, st, serverID, keyPEM, d.BaseDomain+"-privkey.pem", dir+"/privkey.pem"); err != nil {
+		if err := s.cpToContainer(ctx, st, serverID, keyPEM, tmpDir+"/privkey.pem", dir+"/privkey.pem"); err != nil {
 			return err
 		}
 		// 私钥收紧权限(best-effort)。
@@ -1265,13 +1374,26 @@ func (s *service) deployCerts(ctx context.Context, st *Settings, serverID string
 	return nil
 }
 
-// cpToContainer:Upload 到宿主临时路径 → docker cp 进容器目标路径(与 applyCaddyfile 同手法)。
-func (s *service) cpToContainer(ctx context.Context, st *Settings, serverID string, content []byte, tmpName, containerPath string) error {
-	tmp := certTmpPrefix + tmpName
-	if err := s.tg.Upload(ctx, serverID, bytes.NewReader(content), tmp); err != nil {
+// makeCertTmpDir 在网关主机上建证书私有临时目录(mktemp -d:0700、目录名随机)。
+func (s *service) makeCertTmpDir(ctx context.Context, serverID string) (string, error) {
+	res, err := s.tg.Exec(ctx, serverID, []string{"mktemp", "-d", certTmpDirTmpl})
+	if err != nil {
+		return "", err
+	}
+	dir := strings.TrimSpace(res.Stdout)
+	if res.ExitCode != 0 || !certTmpDirRe.MatchString(dir) {
+		return "", fmt.Errorf("%w: 创建证书私有临时目录失败:%s", ErrApply, strings.TrimSpace(firstNonEmpty(res.Stderr, res.Stdout)))
+	}
+	return dir, nil
+}
+
+// cpToContainer:Upload 到宿主私有临时目录内的 tmpPath → docker cp 进容器目标路径(与
+// applyCaddyfile 同手法)。
+func (s *service) cpToContainer(ctx context.Context, st *Settings, serverID string, content []byte, tmpPath, containerPath string) error {
+	if err := s.tg.Upload(ctx, serverID, bytes.NewReader(content), tmpPath); err != nil {
 		return err
 	}
-	res, err := s.tg.Exec(ctx, serverID, []string{"docker", "cp", tmp, st.ContainerName + ":" + containerPath})
+	res, err := s.tg.Exec(ctx, serverID, []string{"docker", "cp", tmpPath, st.ContainerName + ":" + containerPath})
 	if err != nil {
 		return err
 	}
@@ -1286,10 +1408,12 @@ func (s *service) cpToContainer(ctx context.Context, st *Settings, serverID stri
 // applyNginxConf 把渲染产物(主配置 + conf.d/ 每服务文件)下发并热加载:
 //
 //	宿主与容器各建中转目录 /tmp/pipewright-nginx-stage(先测后换的沙箱)
-//	→ 全部产物 Upload 到宿主中转、docker cp 进容器中转(live 正式主配置 + test 沙箱
-//	  主配置两份:test 的 include 指向中转 conf.d,使 nginx -t 校验的就是**本轮新文件**)
+//	→ 全部产物 Upload 到宿主中转、docker cp 进容器中转(容器看不到宿主文件系统,必须先
+//	  拷入):live 正式主配置 + test 沙箱主配置两份逐个拷(test 的 include 指向中转 conf.d,
+//	  使 nginx -t 校验的就是**本轮新文件**);conf.d/ 整目录一次拷完 —— 命令数不随服务数增长
 //	→ docker exec nginx -t -c <中转>/nginx.test.conf(校验失败不动活配置)
-//	→ 全量替换卷内 conf.d(先清后写,防已删服务残留旧文件被误加载)→ 主配置覆盖
+//	→ 全量替换卷内 conf.d(先清后写,防已删服务残留旧文件被误加载;同样整目录一次拷入)
+//	  → 主配置覆盖
 //	→ docker exec nginx -s reload(master 优雅热加载)→ best-effort 清理中转。
 //
 // live / test 是同一输入的两次渲染,仅 include 目录不同(live 用 nginxConfDir,test 用
@@ -1316,15 +1440,21 @@ func applyNginxConf(ctx context.Context, tg target.Service, st *Settings, server
 		}
 	}
 
-	// 1) 容器中转目录重建 + 全部产物拷入(容器看不到宿主文件系统,必须先拷入)。
+	// 1) 容器中转目录重建 + 全部产物拷入:两份主配置逐个拷,conf.d/ 整目录一次拷入
+	//    (docker cp 源路径以 /. 结尾 = 只拷目录内容;无服务文件时不必拷)。
 	if err := execOK(ctx, tg, serverID, []string{"docker", "exec", st.ContainerName, "rm", "-rf", nginxStageDir}); err != nil {
 		return err
 	}
 	if err := execOK(ctx, tg, serverID, []string{"docker", "exec", st.ContainerName, "mkdir", "-p", nginxStageDir + "/conf.d"}); err != nil {
 		return err
 	}
-	for _, u := range uploads {
-		if err := dockerCpOK(ctx, tg, serverID, u.path, st.ContainerName+":"+u.path); err != nil {
+	for _, name := range []string{"nginx.conf", "nginx.test.conf"} {
+		if err := dockerCpOK(ctx, tg, serverID, nginxStageDir+"/"+name, st.ContainerName+":"+nginxStageDir+"/"+name); err != nil {
+			return err
+		}
+	}
+	if len(live.Files) > 0 {
+		if err := dockerCpOK(ctx, tg, serverID, nginxStageDir+"/conf.d/.", st.ContainerName+":"+nginxStageDir+"/conf.d"); err != nil {
 			return err
 		}
 	}
@@ -1338,15 +1468,15 @@ func applyNginxConf(ctx context.Context, tg target.Service, st *Settings, server
 		return fmt.Errorf("%w: nginx -t 校验失败:%s", ErrApply, strings.TrimSpace(firstNonEmpty(val.Stderr, val.Stdout)))
 	}
 
-	// 3) 全量替换正式 conf.d(先清后建:已删服务的旧文件不再残留)→ 逐文件落位。
+	// 3) 全量替换正式 conf.d(先清后建:已删服务的旧文件不再残留)→ 整目录一次落位。
 	if err := execOK(ctx, tg, serverID, []string{"docker", "exec", st.ContainerName, "rm", "-rf", nginxConfDir}); err != nil {
 		return err
 	}
 	if err := execOK(ctx, tg, serverID, []string{"docker", "exec", st.ContainerName, "mkdir", "-p", nginxConfDir}); err != nil {
 		return err
 	}
-	for _, f := range live.Files {
-		if err := dockerCpOK(ctx, tg, serverID, nginxStageDir+"/conf.d/"+f.Name, st.ContainerName+":"+nginxConfDir+"/"+f.Name); err != nil {
+	if len(live.Files) > 0 {
+		if err := dockerCpOK(ctx, tg, serverID, nginxStageDir+"/conf.d/.", st.ContainerName+":"+nginxConfDir); err != nil {
 			return err
 		}
 	}
@@ -1380,7 +1510,7 @@ func execOK(ctx context.Context, tg target.Service, serverID string, cmd []strin
 	return nil
 }
 
-// dockerCpOK 把宿主文件拷进容器(路径均为平台自管理常量,无用户输入)。
+// dockerCpOK 把宿主文件或目录拷进容器(路径均为平台自管理常量,无用户输入)。
 func dockerCpOK(ctx context.Context, tg target.Service, serverID, hostPath, containerPath string) error {
 	res, err := tg.Exec(ctx, serverID, []string{"docker", "cp", hostPath, containerPath})
 	if err != nil {

@@ -247,6 +247,9 @@ func printSnapshot(snap *pwclient.StatusSnapshot) {
 		fmt.Println("入网认证:   长期密钥(network secret)+ Secure Mode")
 	}
 	fmt.Println("对端地址:  ", strings.Join(snap.Join.Peers, ", "))
+	if len(snap.Join.Groups) > 0 {
+		fmt.Println("身份组:    ", strings.Join(snap.Join.Groups, ", "), "(平台节点需配置相同的组才会识别)")
+	}
 	if n := len(snap.EasyTier.Links); n > 0 {
 		fmt.Printf("集群链路:   %d 个对端在线\n", n)
 		for _, l := range snap.EasyTier.Links {

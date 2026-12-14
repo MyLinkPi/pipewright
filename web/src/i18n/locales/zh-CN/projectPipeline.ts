@@ -16,6 +16,7 @@ export default {
   pacOnHint: '运行将按运行分支读取仓库 .pipewright.yml 驱动(文件缺失或非法时回退到此处配置)。',
   pacOffHint: '开启后,每次运行按运行分支读取仓库根 .pipewright.yml 驱动(缺失或非法则回退此处配置)。',
   pacToggleFailed: '切换失败,请重试。',
+  saveAndRunPacNote: '已开启「流水线即代码」:本次运行将按运行分支读取仓库中的 {file},此处保存的配置仅在仓库文件缺失或非法时生效。',
 
   // ─── PR 状态检查(提交状态回写 · Story 8-9 / FR-8-9)────────────────
   prStatusTitle: 'PR 状态检查',
@@ -59,6 +60,7 @@ export default {
   badgeErrors: '{n} 错误',
   saving: '保存中…',
   saveDraft: '保存',
+  saveAndRun: '保存并运行',
 
   // ─── 横幅 / 状态 ────────────────────────────────────────────────
   dismiss: '关闭提示',

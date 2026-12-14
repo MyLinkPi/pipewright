@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -439,4 +440,48 @@ func TestBuildArgsRelayOnly(t *testing.T) {
 	off.RelayOnly = false
 	got = buildArgs(off, helpFlags{})
 	assertFlagAbsent(t, got, "--disable-p2p", "关闭时应保留 P2P 直连(不传旗子)")
+}
+
+// TestBuildArgsAclGroups 验证身份组传参:启用时追加 --config-file(落在实例目录,无实例
+// 目录回落数据目录)与 --disable-env-parsing(组密钥按字面值,不被 ${VAR} 展开);
+// 未启用时两个旗子都不传(平台节点与旧配置的命令行保持不变)。
+func TestBuildArgsAclGroups(t *testing.T) {
+	on := Config{NetworkName: "net", NetworkSecret: "sec", RPCAddr: "127.0.0.1:15888",
+		Hostname: "h1", DataDir: "/data",
+		AclGroups:       []string{"admin"},
+		AclGroupSecrets: []AclGroupSecret{{Name: "admin", Secret: "admin-pw"}}}
+	got := buildArgs(on, helpFlags{})
+	if !containsPair(got, "--config-file", filepath.Join("/data", aclConfigFileName)) {
+		t.Fatalf("无实例目录应回落数据目录:%v", got)
+	}
+	if !slices.Contains(got, "--disable-env-parsing") {
+		t.Fatalf("启用身份组应传 --disable-env-parsing:%v", got)
+	}
+
+	on.NetworkDir = "/data/easytier"
+	got = buildArgs(on, helpFlags{})
+	if !containsPair(got, "--config-file", filepath.Join("/data/easytier", aclConfigFileName)) {
+		t.Fatalf("有实例目录应用实例目录:%v", got)
+	}
+
+	off := on
+	off.AclGroups, off.AclGroupSecrets = nil, nil
+	got = buildArgs(off, helpFlags{})
+	assertFlagAbsent(t, got, "--config-file", "未启用身份组不应传配置文件")
+	assertFlagAbsent(t, got, "--disable-env-parsing", "未启用身份组不应传 --disable-env-parsing")
+}
+
+// TestSupervisorStartAclRequiresDir 验证启用身份组但没有目录可放配置文件时 Start 直接
+// 报错(不进入监督循环)。该校验先于能力探测,不触碰二进制。
+func TestSupervisorStartAclRequiresDir(t *testing.T) {
+	sup := New(Config{Mode: "managed", NetworkName: "net", CorePath: "/nonexistent/easytier-core",
+		AclGroups:       []string{"admin"},
+		AclGroupSecrets: []AclGroupSecret{{Name: "admin", Secret: "admin-pw"}}})
+	err := sup.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "身份组") {
+		t.Fatalf("缺目录应报可读错误: %v", err)
+	}
+	if sup.Snapshot().Running {
+		t.Fatal("不应拉起子进程")
+	}
 }

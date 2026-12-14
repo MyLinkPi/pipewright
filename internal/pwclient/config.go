@@ -1,6 +1,6 @@
 // Package pwclient 是 pipewright 集群客户端(Win11 pwclient.exe)的核心领域层:GUI 无关、
 // 可单测。职责:
-//   - 配置(YAML)持久化与归一化:加入参数(网络名/密钥/peers/虚拟 IP)与路由网段列表;
+//   - 配置(YAML)持久化与归一化:加入参数(网络名/密钥/peers/虚拟 IP/身份组)与路由网段列表;
 //   - 运行时:复用 internal/mesh/easytier 的监督器托管 easytier-core 子进程组网,
 //     指纹对账(配置变化才重启),二进制定位 + 缺失自动下载;
 //   - 升级:按候选源(GitHub 官方 → gh-proxy 兜底)检查/下载/校验客户端发版包,
@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -45,6 +47,21 @@ type JoinConfig struct {
 	// 直连,其余节点经中继 —— 受限网络下向其他节点端口的 P2P 出站会被防火墙断网。
 	// 本机选择,不随平台导出传播(与 routes/socks5 同级)。
 	RelayOnly bool `yaml:"relayOnly"`
+	// Groups 是本机声明所属的身份组(EasyTier ACL group 的 members):平台节点的 ACL
+	// 规则按源/目的组放行或拦截流量。每个组须在 GroupSecrets 里有同名密钥,否则无法
+	// 生成身份证明(EasyTier 对此静默忽略该组,故归一化直接报错)。长期密钥与临时
+	// 凭据两种入网形态都可声明(凭据自带的组与之取并集)。
+	Groups []string `yaml:"groups"`
+	// GroupSecrets 是本机已知的组及共享密钥(EasyTier declares):生成本机组身份证明、
+	// 校验对端组身份都用它,须与集群内其余节点的组定义一致。密钥明文落盘(0600);
+	// 绝不回显/入日志。
+	GroupSecrets []GroupSecret `yaml:"groupSecrets"`
+}
+
+// GroupSecret 是一个已知的身份组及其共享密钥。
+type GroupSecret struct {
+	Name   string `yaml:"name" json:"name"`
+	Secret string `yaml:"secret" json:"secret"` // 只写不读:IPC 回显只报 hasSecret
 }
 
 // EasyTierConfig 是 easytier 二进制定位与本地 RPC 状态口。
@@ -192,6 +209,9 @@ func Normalize(cfg Config) (Config, error) {
 	if err := normalizeAliyun(&cfg); err != nil {
 		return cfg, err
 	}
+	if err := normalizeAclGroups(&cfg.Join); err != nil {
+		return cfg, err
+	}
 	cfg.EasyTier.BinDir = strings.TrimSpace(cfg.EasyTier.BinDir)
 	cfg.EasyTier.RPCAddr = strings.TrimSpace(cfg.EasyTier.RPCAddr)
 	if cfg.EasyTier.RPCAddr == "" {
@@ -305,6 +325,100 @@ func normalizeAliyun(cfg *Config) error {
 // AliyunReady 报告安全组同步是否具备完整配置(AK 成对 + 至少一组)。
 func (c Config) AliyunReady() bool {
 	return c.Aliyun.AccessKeyID != "" && c.Aliyun.AccessKeySecret != "" && len(c.Aliyun.Groups) > 0
+}
+
+const (
+	// groupSecretMinLen 是组密钥的最短长度:日志打码对不足 4 字节的值直接跳过
+	// (easytier.Config.sensitive),而过短的组密钥会被 easytier-core 随启动配置明文
+	// 打进输出。
+	groupSecretMinLen = 4
+	// groupMaxNameLen 是组名的长度上限(字符数)。
+	groupMaxNameLen = 64
+)
+
+// normalizeAclGroups 归一化身份组段:组名与组密钥行去空白、去空项、去重(保序);组名
+// 非空、不含空白/控制字符;组密钥行两字段必填,同名组的密钥须一致;所属组必须有同名
+// 组密钥(缺即报错 —— 配置来自 GUI/手输须即时反馈,而 EasyTier 对缺密钥的组静默忽略)。
+func normalizeAclGroups(j *JoinConfig) error {
+	secrets := make([]GroupSecret, 0, len(j.GroupSecrets))
+	byName := make(map[string]string, len(j.GroupSecrets))
+	for _, g := range j.GroupSecrets {
+		g.Name = strings.TrimSpace(g.Name)
+		g.Secret = strings.TrimSpace(g.Secret)
+		if g.Name == "" && g.Secret == "" {
+			continue
+		}
+		if err := validGroupName(g.Name); err != nil {
+			return err
+		}
+		if g.Secret == "" {
+			return fmt.Errorf("%w: 组「%s」缺少组密钥", ErrInvalidConfig, g.Name)
+		}
+		if err := validGroupSecret(g.Secret); err != nil {
+			return err
+		}
+		if old, dup := byName[g.Name]; dup {
+			if old != g.Secret {
+				return fmt.Errorf("%w: 组「%s」重复且密钥不一致", ErrInvalidConfig, g.Name)
+			}
+			continue
+		}
+		byName[g.Name] = g.Secret
+		secrets = append(secrets, g)
+	}
+	j.GroupSecrets = secrets
+
+	groups := make([]string, 0, len(j.Groups))
+	seen := make(map[string]struct{}, len(j.Groups))
+	for _, name := range j.Groups {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if err := validGroupName(name); err != nil {
+			return err
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		if _, known := byName[name]; !known {
+			return fmt.Errorf("%w: 所属组「%s」缺少组密钥(无法生成身份证明)", ErrInvalidConfig, name)
+		}
+		seen[name] = struct{}{}
+		groups = append(groups, name)
+	}
+	j.Groups = groups
+	return nil
+}
+
+// validGroupName 校验组名:非空、不超长、不含空白与控制字符(组名会写进 EasyTier 的
+// TOML 配置与日志)。
+func validGroupName(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: 组密钥行缺少组名", ErrInvalidConfig)
+	}
+	if utf8.RuneCountInString(name) > groupMaxNameLen {
+		return fmt.Errorf("%w: 组名 %q 超长(最多 %d 个字符)", ErrInvalidConfig, name, groupMaxNameLen)
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("%w: 组名 %q 不能包含空白或控制字符", ErrInvalidConfig, name)
+		}
+	}
+	return nil
+}
+
+// validGroupSecret 校验组密钥:达到打码下限、不含控制字符(首尾空白已去除)。
+func validGroupSecret(secret string) error {
+	if utf8.RuneCountInString(secret) < groupSecretMinLen {
+		return fmt.Errorf("%w: 组密钥至少 %d 个字符(过短无法在日志中打码)", ErrInvalidConfig, groupSecretMinLen)
+	}
+	for _, r := range secret {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("%w: 组密钥不能包含控制字符", ErrInvalidConfig)
+		}
+	}
+	return nil
 }
 
 // socks5Port 取生效的 SOCKS5 端口(未启用 = 0)。

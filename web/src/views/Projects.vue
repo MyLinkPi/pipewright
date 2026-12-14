@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useDirtyGuard } from '../composables/useDirtyGuard'
@@ -18,13 +18,9 @@ import {
   type PurgeResult,
 } from '../api/projects'
 import { listCredentials, createCredential, type Credential, type CredentialType } from '../api/credentials'
-import { listPushedRevisions, type PushedRevision } from '../api/mesh'
-import { triggerManual, type RunDetail, type TriggerManualInput } from '../api/runs'
-import { listRefs, listCommits, type GitRef, type GitCommit } from '../api/refs'
-import RunParamsEditor from '../components/RunParamsEditor.vue'
-import TypedRunParams from '../components/TypedRunParams.vue'
+import type { RunDetail } from '../api/runs'
+import ManualTriggerModal from '../components/projects/ManualTriggerModal.vue'
 import CredentialSelect from '../components/projects/CredentialSelect.vue'
-import { getParameters, validateParamValues, type ParamDef } from '../api/parameters'
 import { HttpError } from '../api/http'
 import { repoHost, classifyCredentialReject, buildPurgeItems, purgeOptionsFrom, type PurgeItem, type PurgeItemKey } from './projects.helpers'
 import ContainerAiPanel from '../components/ops/ContainerAiPanel.vue'
@@ -649,162 +645,21 @@ async function confirmDelete(): Promise<void> {
 
 // ─── manual trigger modal ─────────────────────────────────────────────────────
 
-const triggerModalOpen   = ref(false)
-const triggerProject     = ref<Project | null>(null)
-const triggerForm        = ref({ branch: '', commit: '' })
-const triggerParams      = ref<Record<string, string>>({})
-const triggerDefs        = ref<ParamDef[]>([])
-const triggerPushed     = ref(false)          // 触发对象是被推送源项目 → 修订/条目选择
-const triggerRevisions  = ref<PushedRevision[]>([])
-const triggerRevision   = ref('')
-const triggerItemSel    = ref<Record<string, boolean>>({})
-const triggerBranchError = ref('')
-const triggerBanner      = ref('')
-const triggerSubmitting  = ref(false)
-
-const triggerSnapshot = ref('')
-function triggerEditJson(): string {
-  return JSON.stringify({ form: triggerForm.value, params: triggerParams.value })
-}
-async function requestTriggerClose(): Promise<void> {
-  if (triggerEditJson() !== triggerSnapshot.value && !(await confirmDiscard())) return
-  closeTriggerModal()
-}
+/** 触发对象非空即挂载弹窗;关闭 / 运行创建后置空卸载(每次打开都是新实例)。 */
+const triggerProject = ref<Project | null>(null)
 
 function openTriggerModal(p: Project): void {
-  triggerProject.value     = p
-  triggerForm.value        = { branch: p.defaultBranch || '', commit: '' }
-  triggerParams.value      = {}
-  triggerDefs.value        = []
-  triggerBranchError.value = ''
-  triggerBanner.value      = ''
-  triggerSubmitting.value  = false
-  triggerModalOpen.value   = true
-  triggerSnapshot.value    = triggerEditJson()
-  const pushed = p.sourceType === 'pushed'
-  triggerPushed.value    = pushed
-  triggerRevisions.value = []
-  triggerRevision.value  = ''
-  triggerItemSel.value   = {}
-  if (pushed) {
-    listPushedRevisions(p.id)
-      .then((res) => { triggerRevisions.value = res.items ?? [] })
-      .catch(() => { triggerRevisions.value = [] })
-  } else {
-    void loadBranchOptions(p.id)
-  }
-  void loadTriggerDefs(p.id)
-}
-
-// 类型化运行参数定义(P0):有定义 → 弹窗渲染类型化控件;无 → 回退自由 KV。失败静默(降级)。
-async function loadTriggerDefs(projectId: string): Promise<void> {
-  try {
-    triggerDefs.value = await getParameters(projectId)
-  } catch {
-    triggerDefs.value = []
-  }
-}
-
-// 代码管理区(Story 8-18):拉取真实分支/commit 供下拉建议(datalist);未启用/失败 → 静默回退手填。
-const branchOptions = ref<GitRef[]>([])
-const commitOptions = ref<GitCommit[]>([])
-async function loadBranchOptions(projectId: string): Promise<void> {
-  branchOptions.value = []
-  commitOptions.value = []
-  try {
-    const refs = await listRefs(projectId)
-    branchOptions.value = [...refs.branches, ...refs.tags]
-  } catch {
-    // 代码管理区未启用(503)或仓库不可达:静默,保持纯文本输入(优雅降级)。
-  }
-  void loadCommitOptions(projectId, triggerForm.value.branch)
-}
-
-// 据当前分支拉最近 commit 供 commit 下拉(分支变化时刷新);失败静默。
-let commitLoadSeq = 0
-async function loadCommitOptions(projectId: string, ref: string): Promise<void> {
-  const seq = ++commitLoadSeq
-  try {
-    const commits = await listCommits(projectId, ref, 30)
-    if (seq === commitLoadSeq) commitOptions.value = commits
-  } catch {
-    if (seq === commitLoadSeq) commitOptions.value = []
-  }
-}
-
-/** 当前所选修订(或最新修订)的条目名列表(条目多选候选)。 */
-const revisionItems = computed<string[]>(() => {
-  const revs = triggerRevisions.value
-  if (!triggerRevision.value) return revs.length ? revs[0].items : []
-  const hit = revs.find((r) => r.label === triggerRevision.value)
-  return hit ? hit.items : []
-})
-
-watch(triggerRevision, () => { triggerItemSel.value = {} })
-
-function onTriggerBranchInput(): void {
-  triggerBranchError.value = ''
-  if (triggerProject.value) void loadCommitOptions(triggerProject.value.id, triggerForm.value.branch)
+  triggerProject.value = p
 }
 
 function closeTriggerModal(): void {
-  if (triggerSubmitting.value) return
-  triggerModalOpen.value = false
-  triggerProject.value   = null
+  triggerProject.value = null
 }
 
-async function handleTriggerSubmit(): Promise<void> {
-  triggerBranchError.value = ''
-  triggerBanner.value      = ''
-
-  // 分支可选:留空时后端按项目默认分支解析(项目已知默认分支,不必逼用户填)。
-  const branch = triggerForm.value.branch.trim()
-
-  if (!triggerProject.value) return
-
-  // 类型化参数:提交前客户端即时校验(后端仍会再校验一次 422)。
-  if (triggerDefs.value.length) {
-    const verr = validateParamValues(triggerDefs.value, triggerParams.value)
-    if (verr) {
-      triggerBanner.value = verr
-      return
-    }
-  }
-
-  triggerSubmitting.value = true
-
-  try {
-    const input: TriggerManualInput = {}
-    if (branch) input.branch = branch
-    const commit = triggerForm.value.commit.trim()
-    if (commit) input.commit = commit
-    if (Object.keys(triggerParams.value).length) input.params = triggerParams.value
-    // 被推送源:部署时选择修订与条目(默认最新修订 / 全部条目)。
-    if (triggerPushed.value) {
-      if (triggerRevision.value) input.revision = triggerRevision.value
-      const items = Object.entries(triggerItemSel.value).filter(([, on]) => on).map(([n]) => n)
-      if (items.length) input.items = items
-    }
-
-    const run: RunDetail = await triggerManual(triggerProject.value.id, input)
-    triggerModalOpen.value = false
-    triggerProject.value   = null
-    void router.push(`/runs/${run.id}`)
-  } catch (err) {
-    if (err instanceof HttpError) {
-      if (err.status === 0) {
-        triggerBanner.value = t('projects.errNetwork')
-      } else if (err.status === 404) {
-        triggerBanner.value = t('projects.triggerErrNotFound')
-      } else {
-        triggerBanner.value = err.apiError?.message ?? t('projects.triggerErrStatus', { status: err.status })
-      }
-    } else {
-      triggerBanner.value = t('projects.triggerErrRetry')
-    }
-  } finally {
-    triggerSubmitting.value = false
-  }
+/** 运行已创建 → 跳转运行详情。 */
+function handleTriggered(run: RunDetail): void {
+  closeTriggerModal()
+  void router.push(`/runs/${run.id}`)
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -1169,185 +1024,12 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
   <!-- ═══════════════════════════════════════════════════════════════════════
        Manual trigger modal
   ════════════════════════════════════════════════════════════════════════ -->
-  <Teleport to="body">
-    <div
-      v-if="triggerModalOpen && triggerProject"
-      class="modal-scrim"
-      role="dialog"
-      :aria-label="t('projects.triggerDialogAria', { name: triggerProject.name })"
-      aria-modal="true"
-      @keydown.esc="requestTriggerClose"
-    >
-      <div class="modal modal--sm">
-        <!-- Header -->
-        <div class="modal-head">
-          <div class="modal-icon modal-icon--run" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
-              <polygon points="5 3 19 12 5 21 5 3" fill="currentColor" stroke="none"/>
-            </svg>
-          </div>
-          <div>
-            <h3 class="modal-title">{{ t('projects.triggerTitle') }}</h3>
-            <p class="modal-sub">{{ t('projects.triggerSub', { name: triggerProject.name }) }}</p>
-          </div>
-          <button
-            class="modal-close"
-            :aria-label="t('projects.closeDialog')"
-            :disabled="triggerSubmitting"
-            @click="requestTriggerClose"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 6 6 18M6 6l12 12"/>
-            </svg>
-          </button>
-        </div>
-
-        <!-- Error banner -->
-        <div
-          v-if="triggerBanner"
-          class="banner banner--error modal-banner"
-          role="alert"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/>
-          </svg>
-          {{ triggerBanner }}
-        </div>
-
-        <form
-          class="modal-form"
-          novalidate
-          @submit.prevent="handleTriggerSubmit"
-        >
-          <!-- Branch(仅 git 项目;被推送源项目无分支) -->
-          <div v-if="!triggerPushed" class="field">
-            <label class="field-label" for="trigger-branch">
-              {{ t('projects.branch') }}
-              <span class="field-hint-inline">{{ t('projects.branchHint') }}</span>
-            </label>
-            <input
-              id="trigger-branch"
-              v-model="triggerForm.branch"
-              class="field-input field-input--mono"
-              :class="{ 'field-input--error': triggerBranchError }"
-              type="text"
-              placeholder="master"
-              autocomplete="off"
-              list="trigger-branch-options"
-              :disabled="triggerSubmitting"
-              :aria-invalid="triggerBranchError ? 'true' : undefined"
-              :aria-describedby="triggerBranchError ? 'trigger-branch-err' : undefined"
-              @input="onTriggerBranchInput"
-            />
-            <!-- 代码管理区:真实分支/tag 下拉建议(空则纯文本输入,优雅降级) -->
-            <datalist id="trigger-branch-options">
-              <option v-for="r in branchOptions" :key="r.name" :value="r.name" />
-            </datalist>
-            <span
-              v-if="triggerBranchError"
-              id="trigger-branch-err"
-              class="field-error"
-              role="alert"
-            >{{ triggerBranchError }}</span>
-          </div>
-
-          <!-- Commit (optional; 仅 git 项目) -->
-          <div v-if="!triggerPushed" class="field">
-            <label class="field-label" for="trigger-commit">
-              {{ t('projects.commit') }}
-              <span class="field-hint-inline">{{ t('projects.commitHint') }}</span>
-            </label>
-            <input
-              id="trigger-commit"
-              v-model="triggerForm.commit"
-              class="field-input field-input--mono"
-              type="text"
-              :placeholder="t('projects.commitPlaceholder')"
-              autocomplete="off"
-              list="trigger-commit-options"
-              :disabled="triggerSubmitting"
-            />
-            <!-- 代码管理区:当前分支最近 commit 下拉建议(短 sha — 首行说明) -->
-            <datalist id="trigger-commit-options">
-              <option v-for="c in commitOptions" :key="c.sha" :value="c.short">{{ c.subject }}</option>
-            </datalist>
-          </div>
-
-          <!-- Pushed source · 部署时选择修订与条目(空 = 最新修订 / 全部条目) -->
-          <div v-if="triggerPushed" class="field">
-            <label class="field-label" for="trigger-revision">
-              {{ t('projects.pushedRevision') }}
-              <span class="field-hint-inline">{{ t('projects.pushedRevisionHint') }}</span>
-            </label>
-            <select
-              id="trigger-revision"
-              v-model="triggerRevision"
-              class="field-input"
-              :disabled="triggerSubmitting"
-            >
-              <option value="">{{ t('projects.pushedRevisionLatest') }}</option>
-              <option v-for="r in triggerRevisions" :key="r.id" :value="r.label">
-                {{ r.label }} · {{ r.items.length }} {{ t('projects.pushedItemsUnit') }}
-              </option>
-            </select>
-          </div>
-          <div v-if="triggerPushed && revisionItems.length" class="field">
-            <label class="field-label">{{ t('projects.pushedItems') }}
-              <span class="field-hint-inline">{{ t('projects.pushedItemsHint') }}</span>
-            </label>
-            <div class="pushed-items">
-              <label v-for="name in revisionItems" :key="name" class="pushed-item">
-                <input v-model="triggerItemSel[name]" type="checkbox" :disabled="triggerSubmitting" />
-                <span class="field-input--mono">{{ name }}</span>
-              </label>
-            </div>
-          </div>
-
-          <!-- Parameters · 有类型化定义(P0)→ 渲染类型化控件;无 → 自由 KV(Story 8-11) -->
-          <div class="field">
-            <label class="field-label">
-              {{ t('projects.params') }}
-              <span class="field-hint-inline">{{ triggerDefs.length ? t('projects.paramsHintTyped') : t('projects.paramsHintFree') }}</span>
-            </label>
-            <TypedRunParams
-              v-if="triggerDefs.length"
-              :key="`typed-${triggerProject.id}`"
-              :defs="triggerDefs"
-              v-model="triggerParams"
-            />
-            <RunParamsEditor
-              v-else
-              :key="triggerProject.id"
-              v-model="triggerParams"
-              :disabled="triggerSubmitting"
-            />
-          </div>
-
-          <!-- Footer -->
-          <div class="modal-footer">
-            <button
-              type="button"
-              class="btn-secondary"
-              :disabled="triggerSubmitting"
-              @click="requestTriggerClose"
-            >{{ t('projects.cancel') }}</button>
-            <button
-              type="submit"
-              class="btn-run"
-              :disabled="triggerSubmitting"
-              :aria-busy="triggerSubmitting"
-            >
-              <span v-if="triggerSubmitting" class="spinner" aria-hidden="true" />
-              <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <polygon points="5 3 19 12 5 21 5 3" fill="currentColor"/>
-              </svg>
-              {{ triggerSubmitting ? t('projects.triggering') : t('projects.runNow') }}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  </Teleport>
+  <ManualTriggerModal
+    v-if="triggerProject"
+    :project="triggerProject"
+    @close="closeTriggerModal"
+    @triggered="handleTriggered"
+  />
 
   <!-- ═══════════════════════════════════════════════════════════════════════
        New project modal
@@ -2558,42 +2240,6 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
   transform: none;
 }
 
-.btn-run {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 34px;
-  padding: 0 15px;
-  border: none;
-  background: var(--color-primary);
-  color: #fff;
-  font-family: var(--font-sans);
-  font-size: 0.83rem;
-  font-weight: 600;
-  border-radius: var(--rounded);
-  cursor: pointer;
-  box-shadow: 0 5px 16px var(--color-primary-soft);
-  transition: background-color var(--duration-fast), transform var(--duration-fast), box-shadow var(--duration-fast);
-  white-space: nowrap;
-}
-
-.btn-run:hover:not(:disabled) {
-  background: var(--color-primary-press);
-  transform: translateY(-1px);
-}
-
-.btn-run:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 3px;
-}
-
-.btn-run:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  transform: none;
-  box-shadow: none;
-}
-
 /* ─── modal ─────────────────────────────────────────────────────────────────── */
 .modal-scrim {
   position: fixed;
@@ -2661,11 +2307,6 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
 .modal-icon--danger {
   background: var(--color-red-soft);
   color: var(--color-red);
-}
-
-.modal-icon--run {
-  background: var(--color-primary-soft);
-  color: var(--color-primary);
 }
 
 .modal-title {
@@ -3128,8 +2769,6 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; border-top-color: currentColor; }
 }
-.pushed-items { display: flex; flex-wrap: wrap; gap: 8px; }
 .pushed-badge { flex-shrink: 0; align-self: center; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--color-primary); color: var(--color-primary); background: var(--color-primary-soft); }
 .new-commits-badge { flex-shrink: 0; align-self: center; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--color-amber-line); color: var(--color-amber); background: var(--color-amber-soft); }
-.pushed-item { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--color-border); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
 </style>
