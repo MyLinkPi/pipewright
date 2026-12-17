@@ -20,7 +20,7 @@ function preview(over: Partial<PurgePreview> = {}): PurgePreview {
   return {
     projectId: 'p1',
     projectName: 'shop',
-    platform: { runs: 3, deployTargets: 2, runLogs: 10, artifacts: 0, routes: 0, templates: 0 },
+    platform: { pipelineConfigs: 1, runs: 3, deployTargets: 2, runLogs: 10, artifacts: 0, routes: 0, templates: 0 },
     repoMirror: { shared: false, sharedWith: [] },
     services: [],
     containers: [],
@@ -50,10 +50,10 @@ describe('buildPurgeItems', () => {
     expect(keys).toEqual(['platform', 'repoMirror'])
   })
 
-  it('有服务/容器/通知/制品时展示对应项,容器声明依赖 services', () => {
+  it('有服务/容器/通知/制品时展示对应项,容器依赖 services,匿名卷依赖 containers', () => {
     const items = buildPurgeItems(
       preview({
-        platform: { runs: 1, deployTargets: 1, runLogs: 5, artifacts: 4, routes: 1, templates: 2 },
+        platform: { pipelineConfigs: 1, runs: 1, deployTargets: 1, runLogs: 5, artifacts: 4, routes: 1, templates: 2 },
         services: [
           {
             id: 'svc-1',
@@ -72,11 +72,14 @@ describe('buildPurgeItems', () => {
     )
     const byKey = Object.fromEntries(items.map((i) => [i.key, i]))
     expect(Object.keys(byKey).sort()).toEqual(
-      ['artifacts', 'containers', 'notifications', 'platform', 'repoMirror', 'services'].sort(),
+      ['anonymousVolumes', 'artifacts', 'containers', 'notifications', 'platform', 'repoMirror', 'services'].sort(),
     )
     expect(byKey.services.count).toBe(1)
     expect(byKey.containers.count).toBe(1)
     expect(byKey.containers.requires).toBe('services')
+    expect(byKey.anonymousVolumes.count).toBe(1)
+    expect(byKey.anonymousVolumes.requires).toBe('containers')
+    expect(byKey.anonymousVolumes.hintKey).toBe('projects.purgeAnonymousVolumesHint')
     expect(byKey.notifications.count).toBe(3)
     expect(byKey.artifacts.count).toBe(4)
     expect(byKey.services.hintKey).toBeUndefined()
@@ -123,6 +126,18 @@ describe('purgeOptionsFrom', () => {
       repoMirror: false,
       services: true,
       containers: true,
+      anonymousVolumes: false,
+      notifications: false,
+      artifacts: false,
+    })
+  })
+
+  it('勾选容器匿名卷时选项对象携带 anonymousVolumes', () => {
+    expect(purgeOptionsFrom({ services: true, containers: true, anonymousVolumes: true })).toEqual({
+      repoMirror: false,
+      services: true,
+      containers: true,
+      anonymousVolumes: true,
       notifications: false,
       artifacts: false,
     })

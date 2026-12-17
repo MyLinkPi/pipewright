@@ -77,6 +77,7 @@ export type PurgeItemKey =
   | 'repoMirror'
   | 'services'
   | 'containers'
+  | 'anonymousVolumes'
   | 'notifications'
   | 'artifacts'
 
@@ -145,6 +146,16 @@ export function buildPurgeItems(pv: PurgePreview | null): PurgeItem[] {
       requires: 'services',
       hintKey: 'projects.purgeRequiresServices',
     })
+    items.push({
+      key: 'anonymousVolumes',
+      labelKey: 'projects.purgeItemAnonymousVolumes',
+      // 匿名卷无法仅凭平台数据精确计数,这里展示涉及的容器数(随这些容器的删除一并清理)。
+      count: pv.containers.length,
+      checked: false,
+      locked: false,
+      requires: 'containers',
+      hintKey: 'projects.purgeAnonymousVolumesHint',
+    })
   }
 
   const notifyCount = pv.platform.routes + pv.platform.templates
@@ -177,9 +188,11 @@ export function purgeOptionsFrom(checked: Partial<Record<PurgeItemKey, boolean>>
     repoMirror: !!checked.repoMirror,
     services: !!checked.services,
     containers: !!checked.containers,
+    anonymousVolumes: !!checked.anonymousVolumes,
     notifications: !!checked.notifications,
     artifacts: !!checked.artifacts,
   }
-  const any = opt.repoMirror || opt.services || opt.containers || opt.notifications || opt.artifacts
+  const any =
+    opt.repoMirror || opt.services || opt.containers || opt.anonymousVolumes || opt.notifications || opt.artifacts
   return any ? opt : undefined
 }

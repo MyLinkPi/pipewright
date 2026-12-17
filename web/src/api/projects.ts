@@ -142,7 +142,7 @@ export async function updateProject(id: string, input: UpdateProjectInput): Prom
 }
 
 /**
- * 删除项目时的额外清理项(逐项独立勾选;全不传 = 只删平台数据,保持 204 契约)。
+ * 删除项目时的额外清理项(逐项独立勾选)。
  * 平台数据库数据(项目 / 流水线 / 运行历史 / 日志 / 部署记录)恒会清理,不可取消。
  */
 export interface PurgeOptions {
@@ -152,6 +152,8 @@ export interface PurgeOptions {
   services?: boolean
   /** 删除目标机上由这些服务注册出的容器(docker rm -f);必须同时勾选 services。 */
   containers?: boolean
+  /** 删除容器时一并清理关联的匿名卷(docker rm -f -v);必须同时勾选 containers。具名卷与宿主目录保留。 */
+  anonymousVolumes?: boolean
   /** 删除项目级通知路由与模板(全局路由 / 模板不动)。 */
   notifications?: boolean
   /** 触发一轮制品库孤儿回收(内容寻址跨项目去重,24h 宽限,不会立刻删完)。 */
@@ -191,6 +193,7 @@ export interface PurgePreview {
   projectName: string
   /** 必清的平台数据规模(仅展示)。 */
   platform: {
+    pipelineConfigs: number
     runs: number
     deployTargets: number
     runLogs: number
@@ -205,18 +208,31 @@ export interface PurgePreview {
   warnings: string[]
 }
 
-/** 带勾选项删除时返回的清理结果明细(200);未勾选任何项时后端返回 204。 */
+/** 清理掉的一条项目级通知配置(回执核对用)。 */
+export interface PurgeNotificationItem {
+  kind: 'route' | 'template'
+  id: string
+  event: string
+  channelId?: string
+  channelName?: string
+}
+
+/** 删除后返回的完整清理回执(200)。 */
 export interface PurgeResult {
   cleaned: {
     containers: Array<{ serverId: string; serverName: string; container: string; removed: boolean }>
     services: string[]
     routes: number
     templates: number
+    notificationItems: PurgeNotificationItem[]
+    pipelineConfigs: number
     runs: number
     deployTargets: number
     runLogs: number
+    artifacts: number
     mirrorRemoved: boolean
     gcRemoved: number
+    anonymousVolumesCleaned: boolean
   }
   skipped: Array<{
     kind: 'service' | 'container'
@@ -234,14 +250,12 @@ export async function previewProjectPurge(id: string): Promise<PurgePreview> {
 }
 
 /**
- * 删除项目。传入 purge 且至少勾选一项时,后端按「容器 → 服务 → 通知 → 平台数据」顺序
- * 完整清理并返回明细(200);不传 purge 时仅删除平台数据(204)。
+ * 删除项目并始终请求清理回执(receipt=true):后端按「容器 → 服务 → 通知 → 平台数据」
+ * 顺序执行并返回完整明细(200);未勾选额外清理项时仅删除平台数据,回执中的平台计数仍完整。
+ * 若后端未装配清理服务而退回 204,则返回 undefined。
  */
 export async function deleteProject(id: string, purge?: PurgeOptions): Promise<PurgeResult | void> {
-  if (purge) {
-    return http.delete<PurgeResult>(`/api/projects/${id}`, { purge })
-  }
-  return http.delete<void>(`/api/projects/${id}`)
+  return http.delete<PurgeResult>(`/api/projects/${id}`, { purge: purge ?? {}, receipt: true })
 }
 
 /** One stage's summary from a previewed `.pipewright.yml` (no secrets). */

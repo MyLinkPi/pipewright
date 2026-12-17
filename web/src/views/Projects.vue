@@ -561,8 +561,13 @@ function purgeItemDisabled(item: PurgeItem): boolean {
 function togglePurgeItem(key: PurgeItemKey, checked: boolean): void {
   if (key === 'platform') return
   const next = { ...purgeChecked.value, [key]: checked }
-  // 取消「已注册服务」时连带取消「目标机容器」(网关不能指向已删端点)。
-  if (key === 'services' && !checked) next.containers = false
+  // 取消「已注册服务」时连带取消「目标机容器」(网关不能指向已删端点)与其匿名卷清理。
+  if (key === 'services' && !checked) {
+    next.containers = false
+    next.anonymousVolumes = false
+  }
+  // 取消「目标机容器」时连带取消「容器匿名卷」(匿名卷随容器删除才可清理)。
+  if (key === 'containers' && !checked) next.anonymousVolumes = false
   purgeChecked.value = next
 }
 
@@ -622,8 +627,8 @@ async function confirmDelete(): Promise<void> {
     const res = await deleteProject(id, opt)
     headProbeRevision += 1
     projects.value = projects.value.filter((p) => p.id !== id)
-    if (opt && res) {
-      // 有勾选项:展示清理结果明细(已清理 / 已跳过 / 警告),用户确认后再关闭。
+    if (res) {
+      // 始终展示完整清理回执(平台数据计数 / 已清理资源 / 已跳过 / 警告),用户确认后再关闭。
       purgeResult.value = res
     } else {
       resetDeleteModal()
@@ -1479,15 +1484,44 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
           <div v-if="purgeResult" class="purge-result">
             <p class="purge-result-title">{{ t('projects.purgeResultTitle') }}</p>
             <ul class="purge-result-list">
+              <li>
+                {{
+                  t('projects.purgeCleanedPlatform', {
+                    configs: purgeResult.cleaned.pipelineConfigs,
+                    runs: purgeResult.cleaned.runs,
+                    logs: purgeResult.cleaned.runLogs,
+                    deploys: purgeResult.cleaned.deployTargets,
+                    artifacts: purgeResult.cleaned.artifacts,
+                  })
+                }}
+              </li>
               <li v-for="(name, i) in purgeResult.cleaned.services" :key="`svc-${i}`">
                 {{ t('projects.purgeCleanedService', { name }) }}
               </li>
               <li v-for="(c, i) in purgeResult.cleaned.containers" :key="`ctn-${i}`">
                 {{ t('projects.purgeCleanedContainer', { container: c.container, server: c.serverName }) }}
               </li>
-              <li v-if="purgeResult.cleaned.routes + purgeResult.cleaned.templates > 0">
-                {{ t('projects.purgeCleanedNotifications', { count: purgeResult.cleaned.routes + purgeResult.cleaned.templates }) }}
-              </li>
+              <template v-if="purgeResult.cleaned.routes + purgeResult.cleaned.templates > 0">
+                <li>
+                  {{ t('projects.purgeCleanedNotifications', { count: purgeResult.cleaned.routes + purgeResult.cleaned.templates }) }}
+                </li>
+                <li
+                  v-for="(n, i) in purgeResult.cleaned.notificationItems"
+                  :key="`nt-${i}`"
+                  class="purge-result-subitem"
+                >
+                  {{
+                    n.kind === 'route'
+                      ? t('projects.purgeCleanedNotificationRoute', {
+                          event: n.event,
+                          channel: n.channelName || n.channelId || '—',
+                          id: n.id,
+                        })
+                      : t('projects.purgeCleanedNotificationTemplate', { event: n.event, id: n.id })
+                  }}
+                </li>
+              </template>
+              <li v-if="purgeResult.cleaned.anonymousVolumesCleaned">{{ t('projects.purgeCleanedAnonymousVolumes') }}</li>
               <li v-if="purgeResult.cleaned.mirrorRemoved">{{ t('projects.purgeCleanedMirror') }}</li>
               <li v-if="purgeResult.cleaned.gcRemoved > 0">
                 {{ t('projects.purgeCleanedArtifacts', { count: purgeResult.cleaned.gcRemoved }) }}
@@ -2724,6 +2758,11 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
   margin-top: 10px;
   font-size: 0.78rem;
   font-weight: 600;
+  color: var(--color-dim);
+}
+
+.purge-result-subitem {
+  font-size: 0.74rem;
   color: var(--color-dim);
 }
 

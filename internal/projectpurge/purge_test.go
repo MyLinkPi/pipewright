@@ -291,6 +291,9 @@ func TestPreview(t *testing.T) {
 // 服务、容器、项目级通知、镜像、制品全部保持原样。
 func TestExecuteDefaultOptionsOnlyDeletesPlatformData(t *testing.T) {
 	f := setup(t)
+	mustExec(t, f.db,
+		`INSERT INTO pipeline_configs (project_id, spec_json, spec_yaml, status, created_at, updated_at)
+		 VALUES (?, '{}', '', 'draft', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, f.projA)
 	res, err := f.svc.Execute(context.Background(), f.projA, Options{})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -316,7 +319,7 @@ func TestExecuteDefaultOptionsOnlyDeletesPlatformData(t *testing.T) {
 	if len(f.mirrorCalls) != 0 || f.gcCalls != 0 {
 		t.Fatalf("未勾选镜像/制品,不应触发: mirror=%v gc=%d", f.mirrorCalls, f.gcCalls)
 	}
-	if res.Cleaned.Runs != 1 || res.Cleaned.DeployTargets != 1 {
+	if res.Cleaned.PipelineConfigs != 1 || res.Cleaned.Runs != 1 || res.Cleaned.DeployTargets != 1 {
 		t.Fatalf("结果明细应回填平台计数: %+v", res.Cleaned)
 	}
 }
@@ -384,6 +387,84 @@ func TestExecuteRejectsContainersWithoutServices(t *testing.T) {
 	}
 }
 
+// TestExecuteAnonymousVolumesAddsRmVolumesFlag 验证勾选匿名卷清理时容器删除带 -v
+// (只清匿名卷;具名卷由 docker 语义保留),且在结果中标记已清理。
+func TestExecuteAnonymousVolumesAddsRmVolumesFlag(t *testing.T) {
+	f := setup(t)
+	res, err := f.svc.Execute(context.Background(), f.projA, Options{
+		Services: true, Containers: true, AnonymousVolumes: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	joined := strings.Join(f.tgt.cmds, "\n")
+	if !strings.Contains(joined, "srv-1 docker rm -f -v web-1") {
+		t.Fatalf("勾选匿名卷清理应执行 docker rm -f -v web-1, cmds = %v", f.tgt.cmds)
+	}
+	if !res.Cleaned.AnonymousVolumesCleaned {
+		t.Fatalf("成功删除容器且勾选匿名卷清理时应标记 AnonymousVolumesCleaned: %+v", res.Cleaned)
+	}
+	if n := count(t, f.db, `SELECT COUNT(1) FROM projects WHERE id = ?`, f.projA); n != 0 {
+		t.Fatalf("项目应已删除")
+	}
+}
+
+// TestExecuteAnonymousVolumesWithoutContainersRejected 验证勾匿名卷清理却没勾容器清理被拒:
+// 匿名卷清理依附于容器删除,不能单独执行。
+func TestExecuteAnonymousVolumesWithoutContainersRejected(t *testing.T) {
+	f := setup(t)
+	for _, opt := range []Options{
+		{AnonymousVolumes: true},
+		{Services: true, AnonymousVolumes: true},
+	} {
+		if _, err := f.svc.Execute(context.Background(), f.projA, opt); !errors.Is(err, ErrInvalidOptions) {
+			t.Fatalf("opt %+v err = %v, want ErrInvalidOptions", opt, err)
+		}
+	}
+	if n := count(t, f.db, `SELECT COUNT(1) FROM projects WHERE id = ?`, f.projA); n != 1 {
+		t.Fatalf("非法选项不应删除项目")
+	}
+	if len(f.tgt.cmds) != 0 || len(f.reg.deleted) != 0 {
+		t.Fatalf("非法选项不应动目标机或服务: cmds=%v deleted=%v", f.tgt.cmds, f.reg.deleted)
+	}
+}
+
+// TestExecuteContainersOnlyKeepsRmFlagsWithoutVolumes 验证未勾匿名卷清理时命令不带 -v
+// (具名卷与匿名卷都保留),结果也不报 AnonymousVolumesCleaned。
+func TestExecuteContainersOnlyKeepsRmFlagsWithoutVolumes(t *testing.T) {
+	f := setup(t)
+	res, err := f.svc.Execute(context.Background(), f.projA, Options{Services: true, Containers: true})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	joined := strings.Join(f.tgt.cmds, "\n")
+	if !strings.Contains(joined, "srv-1 docker rm -f web-1") || strings.Contains(joined, "docker rm -f -v") {
+		t.Fatalf("未勾匿名卷清理时不应带 -v, cmds = %v", f.tgt.cmds)
+	}
+	if res.Cleaned.AnonymousVolumesCleaned {
+		t.Fatalf("未勾匿名卷清理不应标记 AnonymousVolumesCleaned: %+v", res.Cleaned)
+	}
+}
+
+// TestExecuteAnonymousVolumesContainerAlreadyGoneNotCleaned 验证容器已不存在时幂等通过,
+// 不误报匿名卷已清理。
+func TestExecuteAnonymousVolumesContainerAlreadyGoneNotCleaned(t *testing.T) {
+	f := setup(t)
+	f.tgt.existing = map[string]bool{}
+	res, err := f.svc.Execute(context.Background(), f.projA, Options{
+		Services: true, Containers: true, AnonymousVolumes: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Cleaned.AnonymousVolumesCleaned {
+		t.Fatalf("容器已不存在时不应标记 AnonymousVolumesCleaned: %+v", res.Cleaned)
+	}
+	if strings.Contains(strings.Join(f.tgt.cmds, "\n"), "docker rm") {
+		t.Fatalf("容器已不存在时不应发删除命令: %v", f.tgt.cmds)
+	}
+}
+
 // TestExecuteDeletesProjectNotificationsKeepsGlobal 验证通知清理只删项目级,全局行保留。
 func TestExecuteDeletesProjectNotificationsKeepsGlobal(t *testing.T) {
 	f := setup(t)
@@ -393,6 +474,19 @@ func TestExecuteDeletesProjectNotificationsKeepsGlobal(t *testing.T) {
 	}
 	if res.Cleaned.Routes != 1 || res.Cleaned.Templates != 1 {
 		t.Fatalf("应各删 1 行: %+v", res.Cleaned)
+	}
+	if len(res.Cleaned.NotificationItems) != 2 {
+		t.Fatalf("回执应列出 2 条通知明细: %+v", res.Cleaned.NotificationItems)
+	}
+	byID := map[string]NotificationItem{}
+	for _, it := range res.Cleaned.NotificationItems {
+		byID[it.ID] = it
+	}
+	if r := byID["route-proj"]; r.Kind != "route" || r.Event != "build_failed" || r.ChannelID != "ch-1" || r.ChannelName != "feishu" {
+		t.Fatalf("通知路由回执不对: %+v", r)
+	}
+	if tp := byID["tpl-proj"]; tp.Kind != "template" || tp.Event != "build_failed" {
+		t.Fatalf("通知模板回执不对: %+v", tp)
 	}
 	if n := count(t, f.db, `SELECT COUNT(1) FROM notification_routes WHERE project_id IS NULL`); n != 1 {
 		t.Fatalf("全局路由必须保留")

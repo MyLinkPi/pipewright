@@ -6,6 +6,8 @@
 //	repoMirror    平台本地 git 仓库镜像缓存(无其它项目共用同一 repo_url 才删)
 //	services      本项目**独占**的已注册服务(级联删实例 + 网关配置收敛);被其它项目引用的跳过
 //	containers    目标机上由这些服务注册出的容器(docker rm -f);依赖 services
+//	anonymousVolumes 删除容器时一并清理匿名卷(docker rm -f -v);依赖 containers;
+//	                  具名卷(含平台自动生成的 pw-* 卷)与宿主目录绑定不受影响
 //	notifications 项目级通知路由与模板(无外键的孤儿行;全局行绝不动)
 //	artifacts     触发一轮制品库孤儿回收(内容寻址跨项目去重,只能交给 GC,24h 宽限)
 //
@@ -58,16 +60,18 @@ var containerNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // Options 是本次删除要额外执行的清理项(全 false = 只删平台数据)。
 type Options struct {
-	RepoMirror    bool `json:"repoMirror"`
-	Services      bool `json:"services"`
-	Containers    bool `json:"containers"`
-	Notifications bool `json:"notifications"`
-	Artifacts     bool `json:"artifacts"`
+	RepoMirror bool `json:"repoMirror"`
+	Services   bool `json:"services"`
+	Containers bool `json:"containers"`
+	// AnonymousVolumes 删除容器时附带 -v,清理容器关联的匿名卷(具名卷不会删);依赖 Containers。
+	AnonymousVolumes bool `json:"anonymousVolumes"`
+	Notifications    bool `json:"notifications"`
+	Artifacts        bool `json:"artifacts"`
 }
 
 // Any 报告是否有任一额外清理项被勾选。
 func (o Options) Any() bool {
-	return o.RepoMirror || o.Services || o.Containers || o.Notifications || o.Artifacts
+	return o.RepoMirror || o.Services || o.Containers || o.AnonymousVolumes || o.Notifications || o.Artifacts
 }
 
 // ProjectService 是 project.Service 的窄面(本包只需读项目 + 删项目)。
@@ -151,12 +155,13 @@ type MirrorImpact struct {
 
 // Counts 是「平台数据」必清项的规模(仅供展示;恒会清理)。
 type Counts struct {
-	Runs          int `json:"runs"`
-	DeployTargets int `json:"deployTargets"`
-	RunLogs       int `json:"runLogs"`
-	Artifacts     int `json:"artifacts"`
-	Routes        int `json:"routes"`
-	Templates     int `json:"templates"`
+	PipelineConfigs int `json:"pipelineConfigs"`
+	Runs            int `json:"runs"`
+	DeployTargets   int `json:"deployTargets"`
+	RunLogs         int `json:"runLogs"`
+	Artifacts       int `json:"artifacts"`
+	Routes          int `json:"routes"`
+	Templates       int `json:"templates"`
 }
 
 // Preview 是删除前的影响预览(只读)。
@@ -179,17 +184,31 @@ type ContainerResult struct {
 	Removed bool `json:"removed"`
 }
 
+// NotificationItem 是清理掉的一条项目级通知配置(回执核对用:只有 ID / 事件 / 渠道,绝无消息正文)。
+type NotificationItem struct {
+	Kind        string `json:"kind"` // route | template
+	ID          string `json:"id"`
+	Event       string `json:"event"`
+	ChannelID   string `json:"channelId,omitempty"`
+	ChannelName string `json:"channelName,omitempty"`
+}
+
 // Cleaned 是实际清理掉的东西。
 type Cleaned struct {
-	Containers    []ContainerResult `json:"containers"`
-	Services      []string          `json:"services"`
-	Routes        int               `json:"routes"`
-	Templates     int               `json:"templates"`
-	Runs          int               `json:"runs"`
-	DeployTargets int               `json:"deployTargets"`
-	RunLogs       int               `json:"runLogs"`
-	MirrorRemoved bool              `json:"mirrorRemoved"`
-	GCRemoved     int               `json:"gcRemoved"`
+	Containers        []ContainerResult  `json:"containers"`
+	Services          []string           `json:"services"`
+	Routes            int                `json:"routes"`
+	Templates         int                `json:"templates"`
+	NotificationItems []NotificationItem `json:"notificationItems"`
+	PipelineConfigs   int                `json:"pipelineConfigs"`
+	Runs              int                `json:"runs"`
+	DeployTargets     int                `json:"deployTargets"`
+	RunLogs           int                `json:"runLogs"`
+	Artifacts         int                `json:"artifacts"`
+	MirrorRemoved     bool               `json:"mirrorRemoved"`
+	GCRemoved         int                `json:"gcRemoved"`
+	// AnonymousVolumesCleaned 表示勾选了匿名卷清理且至少成功删除了一个容器(其匿名卷随 docker rm -v 清理)。
+	AnonymousVolumesCleaned bool `json:"anonymousVolumesCleaned"`
 }
 
 // Skipped 是被跳过未清理的资源及原因。
@@ -239,7 +258,7 @@ func (s *Service) Preview(ctx context.Context, projectID string) (*Preview, erro
 // 回收镜像与制品。任一「阻断级」步骤失败即返回错误且平台数据保持不变(容器步骤除外:
 // 容器步骤失败时已删的容器不可回滚,但平台数据与服务行都不会被删,可重试)。
 func (s *Service) Execute(ctx context.Context, projectID string, opt Options) (*Result, error) {
-	if opt.Containers && !opt.Services {
+	if (opt.Containers && !opt.Services) || (opt.AnonymousVolumes && !opt.Containers) {
 		return nil, ErrInvalidOptions
 	}
 	if strings.TrimSpace(projectID) == "" {
@@ -256,19 +275,30 @@ func (s *Service) Execute(ctx context.Context, projectID string, opt Options) (*
 	}
 
 	res := &Result{Skipped: []Skipped{}, Warnings: append([]string{}, snap.warnings...)}
+	res.Cleaned.PipelineConfigs = snap.counts.PipelineConfigs
 	res.Cleaned.Runs = snap.counts.Runs
 	res.Cleaned.DeployTargets = snap.counts.DeployTargets
 	res.Cleaned.RunLogs = snap.counts.RunLogs
+	res.Cleaned.Artifacts = snap.counts.Artifacts
 	res.Cleaned.Containers = []ContainerResult{}
 	res.Cleaned.Services = []string{}
+	res.Cleaned.NotificationItems = []NotificationItem{}
 
 	// 1) 容器(仅独占服务的实例;必须先于服务删除 —— 删服务会连带删掉实例行)。
 	if opt.Containers {
-		removed, skipped, cerr := s.removeContainers(ctx, snap)
+		removed, skipped, cerr := s.removeContainers(ctx, snap, opt.AnonymousVolumes)
 		res.Cleaned.Containers = removed
 		res.Skipped = append(res.Skipped, skipped...)
 		if cerr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrContainerCleanupFailed, cerr)
+		}
+		if opt.AnonymousVolumes {
+			for _, c := range removed {
+				if c.Removed {
+					res.Cleaned.AnonymousVolumesCleaned = true
+					break
+				}
+			}
 		}
 	}
 
@@ -298,12 +328,13 @@ func (s *Service) Execute(ctx context.Context, projectID string, opt Options) (*
 
 	// 3) 项目级通知路由与模板(无外键,不删会留孤儿;全局行 project_id IS NULL 绝不动)。
 	if opt.Notifications {
-		routes, templates, nerr := s.deleteProjectNotifications(ctx, projectID)
+		routes, templates, items, nerr := s.deleteProjectNotifications(ctx, projectID)
 		if nerr != nil {
 			return nil, nerr
 		}
 		res.Cleaned.Routes = routes
 		res.Cleaned.Templates = templates
+		res.Cleaned.NotificationItems = items
 	}
 
 	// 4) 平台数据(项目行 + 级联;含 run_logs / deploy_targets 显式清理)。
@@ -361,6 +392,7 @@ func (s *Service) loadCounts(ctx context.Context, projectID, repoURL string, sna
 		sql  string
 		dest *int
 	}{
+		{`SELECT COUNT(1) FROM pipeline_configs WHERE project_id = ?`, &snap.counts.PipelineConfigs},
 		{`SELECT COUNT(1) FROM pipeline_runs WHERE project_id = ?`, &snap.counts.Runs},
 		{fmt.Sprintf(runScoped, "deploy_targets"), &snap.counts.DeployTargets},
 		{fmt.Sprintf(runScoped, "run_logs"), &snap.counts.RunLogs},
@@ -474,7 +506,7 @@ func (s *Service) loadServices(ctx context.Context, projectID string, snap *snap
 
 // removeContainers 逐个删除目标机容器;返回 (已处理结果, 跳过项, 失败摘要)。
 // 幂等:目标机上已不存在的容器视为已清理。任一失败即返回错误(调用方中止后续删除)。
-func (s *Service) removeContainers(ctx context.Context, snap *snapshot) ([]ContainerResult, []Skipped, error) {
+func (s *Service) removeContainers(ctx context.Context, snap *snapshot, removeAnonymousVolumes bool) ([]ContainerResult, []Skipped, error) {
 	if s.deps.Targets == nil {
 		return nil, nil, fmt.Errorf("目标服务器服务未装配,无法清理容器")
 	}
@@ -507,7 +539,7 @@ func (s *Service) removeContainers(ctx context.Context, snap *snapshot) ([]Conta
 		if name == "" {
 			name = c.ServerID
 		}
-		removed, err := s.removeOneContainer(ctx, c.ServerID, c.Container)
+		removed, err := s.removeOneContainer(ctx, c.ServerID, c.Container, removeAnonymousVolumes)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s@%s: %v", c.Container, name, err))
 			continue
@@ -522,7 +554,8 @@ func (s *Service) removeContainers(ctx context.Context, snap *snapshot) ([]Conta
 
 // removeOneContainer 在一台目标机上删除一个容器;返回是否真的删掉了(不存在 → false,nil)。
 // 命令一律 array 化经 target.Exec(不拼 shell);容器名已过白名单。
-func (s *Service) removeOneContainer(ctx context.Context, serverID, container string) (bool, error) {
+// removeAnonymousVolumes=true 时带 -v:只清理容器关联的匿名卷,具名卷与宿主目录绑定不会被删。
+func (s *Service) removeOneContainer(ctx context.Context, serverID, container string, removeAnonymousVolumes bool) (bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, containerExecTimeout)
 	defer cancel()
 
@@ -535,7 +568,12 @@ func (s *Service) removeOneContainer(ctx context.Context, serverID, container st
 	if strings.TrimSpace(ids) == "" {
 		return false, nil // 已不存在:幂等通过
 	}
-	if _, err := s.exec(cctx, serverID, []string{"docker", "rm", "-f", container}); err != nil {
+	rmCmd := []string{"docker", "rm", "-f"}
+	if removeAnonymousVolumes {
+		rmCmd = append(rmCmd, "-v")
+	}
+	rmCmd = append(rmCmd, container)
+	if _, err := s.exec(cctx, serverID, rmCmd); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -578,23 +616,74 @@ func (s *Service) ensureNoActiveRuns(ctx context.Context, projectID string) erro
 	return nil
 }
 
-// deleteProjectNotifications 删除项目级通知路由与模板;返回各自删除行数。
+// deleteProjectNotifications 删除项目级通知路由与模板;返回各自删除行数与逐条回执明细。
 // projectID 为空直接报错 —— 绝不允许退化成「删全部」(全局行 project_id IS NULL 必须保留)。
-func (s *Service) deleteProjectNotifications(ctx context.Context, projectID string) (int, int, error) {
+func (s *Service) deleteProjectNotifications(ctx context.Context, projectID string) (int, int, []NotificationItem, error) {
 	if strings.TrimSpace(projectID) == "" {
-		return 0, 0, fmt.Errorf("projectpurge: empty project id")
+		return 0, 0, nil, fmt.Errorf("projectpurge: empty project id")
+	}
+	items, err := s.listProjectNotifications(ctx, projectID)
+	if err != nil {
+		return 0, 0, nil, err
 	}
 	routes, err := s.deps.DB.ExecContext(ctx, `DELETE FROM notification_routes WHERE project_id = ?`, projectID)
 	if err != nil {
-		return 0, 0, fmt.Errorf("projectpurge: delete notification routes: %w", err)
+		return 0, 0, nil, fmt.Errorf("projectpurge: delete notification routes: %w", err)
 	}
 	templates, err := s.deps.DB.ExecContext(ctx, `DELETE FROM notification_templates WHERE project_id = ?`, projectID)
 	if err != nil {
-		return 0, 0, fmt.Errorf("projectpurge: delete notification templates: %w", err)
+		return 0, 0, nil, fmt.Errorf("projectpurge: delete notification templates: %w", err)
 	}
 	rn, _ := routes.RowsAffected()
 	tn, _ := templates.RowsAffected()
-	return int(rn), int(tn), nil
+	return int(rn), int(tn), items, nil
+}
+
+// listProjectNotifications 采集将被删除的项目级通知配置(回执明细)。
+// 只取 ID / 事件 / 渠道 ID 与渠道名,不读取模板正文(避免正文进入日志或审计)。
+func (s *Service) listProjectNotifications(ctx context.Context, projectID string) ([]NotificationItem, error) {
+	items := []NotificationItem{}
+	for _, q := range []struct {
+		kind string
+		sql  string
+	}{
+		{
+			kind: "route",
+			sql: `SELECT r.id, r.event, COALESCE(r.channel_id, ''), COALESCE(c.name, '')
+			      FROM notification_routes r
+			      LEFT JOIN notification_channels c ON c.id = r.channel_id
+			      WHERE r.project_id = ? ORDER BY r.created_at, r.id`,
+		},
+		{
+			kind: "template",
+			sql: `SELECT t.id, t.event, COALESCE(t.channel_id, ''), COALESCE(c.name, '')
+			      FROM notification_templates t
+			      LEFT JOIN notification_channels c ON c.id = t.channel_id
+			      WHERE t.project_id = ? ORDER BY t.created_at, t.id`,
+		},
+	} {
+		rows, err := s.deps.DB.QueryContext(ctx, q.sql, projectID)
+		if err != nil {
+			return nil, fmt.Errorf("projectpurge: list project notifications: %w", err)
+		}
+		for rows.Next() {
+			var it NotificationItem
+			it.Kind = q.kind
+			if serr := rows.Scan(&it.ID, &it.Event, &it.ChannelID, &it.ChannelName); serr != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("projectpurge: scan project notification: %w", serr)
+			}
+			items = append(items, it)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("projectpurge: iterate project notifications: %w", rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			return nil, fmt.Errorf("projectpurge: close project notifications: %w", cerr)
+		}
+	}
+	return items, nil
 }
 
 // serviceExists 报告某服务是否仍在注册表里(用于区分「行删失败」与「仅网关收敛失败」)。

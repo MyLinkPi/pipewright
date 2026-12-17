@@ -181,9 +181,10 @@ func TestProjectPurgePreview(t *testing.T) {
 	var pv struct {
 		ProjectName string `json:"projectName"`
 		Platform    struct {
-			Runs          int `json:"runs"`
-			DeployTargets int `json:"deployTargets"`
-			Routes        int `json:"routes"`
+			PipelineConfigs int `json:"pipelineConfigs"`
+			Runs            int `json:"runs"`
+			DeployTargets   int `json:"deployTargets"`
+			Routes          int `json:"routes"`
 		} `json:"platform"`
 		Services []struct {
 			ID        string `json:"id"`
@@ -199,7 +200,7 @@ func TestProjectPurgePreview(t *testing.T) {
 	if pv.ProjectName != "shop" {
 		t.Fatalf("projectName = %q", pv.ProjectName)
 	}
-	if pv.Platform.Runs != 1 || pv.Platform.DeployTargets != 1 || pv.Platform.Routes != 1 {
+	if pv.Platform.PipelineConfigs != 1 || pv.Platform.Runs != 1 || pv.Platform.DeployTargets != 1 || pv.Platform.Routes != 1 {
 		t.Fatalf("平台计数不对: %+v", pv.Platform)
 	}
 	if len(pv.Services) != 1 || pv.Services[0].ID != "svc-1" || !pv.Services[0].Exclusive {
@@ -231,7 +232,10 @@ func TestProjectDeleteWithPurgeReturnsDetail(t *testing.T) {
 				Container string `json:"container"`
 				Removed   bool   `json:"removed"`
 			} `json:"containers"`
-			Routes int `json:"routes"`
+			PipelineConfigs   int                             `json:"pipelineConfigs"`
+			Runs              int                             `json:"runs"`
+			Routes            int                             `json:"routes"`
+			NotificationItems []projectpurge.NotificationItem `json:"notificationItems"`
 		} `json:"cleaned"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
@@ -245,6 +249,12 @@ func TestProjectDeleteWithPurgeReturnsDetail(t *testing.T) {
 	}
 	if res.Cleaned.Routes != 1 {
 		t.Fatalf("应清理 1 条项目级通知路由, got %d", res.Cleaned.Routes)
+	}
+	if res.Cleaned.PipelineConfigs != 1 || res.Cleaned.Runs != 1 {
+		t.Fatalf("回执平台计数不对: %+v", res.Cleaned)
+	}
+	if len(res.Cleaned.NotificationItems) != 1 || res.Cleaned.NotificationItems[0].ID != "route-proj" || res.Cleaned.NotificationItems[0].Event != "build_failed" {
+		t.Fatalf("通知回执明细不对: %+v", res.Cleaned.NotificationItems)
 	}
 	if len(f.reg.deleted) != 1 || f.reg.deleted[0] != "svc-1" {
 		t.Fatalf("服务应被删除: %v", f.reg.deleted)
@@ -294,6 +304,55 @@ func TestProjectDeletePurgeInvalidOptions(t *testing.T) {
 	}
 }
 
+// TestProjectDeletePurgeAnonymousVolumes 验证匿名卷清理选项传递到 docker rm -v 并在结果标记。
+func TestProjectDeletePurgeAnonymousVolumes(t *testing.T) {
+	f := setupPurgeServer(t)
+
+	resp := doJSON(t, f.client, http.MethodDelete, f.srv.URL+"/api/projects/"+f.projID, f.csrf,
+		`{"purge":{"services":true,"containers":true,"anonymousVolumes":true}}`)
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete status = %d, want 200: %s", resp.StatusCode, raw)
+	}
+	var res struct {
+		Cleaned struct {
+			AnonymousVolumesCleaned bool `json:"anonymousVolumesCleaned"`
+		} `json:"cleaned"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("decode result: %v (%s)", err, raw)
+	}
+	if !res.Cleaned.AnonymousVolumesCleaned {
+		t.Fatalf("结果应标记 anonymousVolumesCleaned=true: %s", raw)
+	}
+	if !strings.Contains(strings.Join(f.tgt.cmds, "\n"), "docker rm -f -v web-1") {
+		t.Fatalf("应执行 docker rm -f -v 清理匿名卷: %v", f.tgt.cmds)
+	}
+	if n := f.projectCount(t); n != 0 {
+		t.Fatalf("项目应已删除")
+	}
+}
+
+// TestProjectDeletePurgeAnonymousVolumesWithoutContainers 验证勾匿名卷却不勾容器 → 400,项目不动。
+func TestProjectDeletePurgeAnonymousVolumesWithoutContainers(t *testing.T) {
+	f := setupPurgeServer(t)
+
+	resp := doJSON(t, f.client, http.MethodDelete, f.srv.URL+"/api/projects/"+f.projID, f.csrf,
+		`{"purge":{"services":true,"anonymousVolumes":true}}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	assertErrCode(t, resp, "invalid_purge_options")
+	if n := f.projectCount(t); n != 1 {
+		t.Fatalf("非法选项不应删除项目")
+	}
+	if len(f.tgt.cmds) != 0 || len(f.reg.deleted) != 0 {
+		t.Fatalf("非法选项不应动目标机或服务: cmds=%v deleted=%v", f.tgt.cmds, f.reg.deleted)
+	}
+}
+
 // TestProjectDeleteWithEmptyPurgeKeeps204 验证全不勾(空 purge 对象)保持旧契约 204 且只删平台数据。
 func TestProjectDeleteWithEmptyPurgeKeeps204(t *testing.T) {
 	f := setupPurgeServer(t)
@@ -308,6 +367,45 @@ func TestProjectDeleteWithEmptyPurgeKeeps204(t *testing.T) {
 	}
 	if len(f.reg.deleted) != 0 || len(f.tgt.cmds) != 0 {
 		t.Fatalf("全不勾不应动服务与容器: deleted=%v cmds=%v", f.reg.deleted, f.tgt.cmds)
+	}
+}
+
+// TestProjectDeleteWithReceiptReturnsPlatformDetail 验证即使没有额外清理项,
+// 带 receipt=true 也返回 200 与平台数据清理回执(不再是无明细的 204)。
+func TestProjectDeleteWithReceiptReturnsPlatformDetail(t *testing.T) {
+	f := setupPurgeServer(t)
+
+	resp := doJSON(t, f.client, http.MethodDelete, f.srv.URL+"/api/projects/"+f.projID, f.csrf,
+		`{"purge":{},"receipt":true}`)
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, raw)
+	}
+	var res struct {
+		Cleaned struct {
+			PipelineConfigs int      `json:"pipelineConfigs"`
+			Runs            int      `json:"runs"`
+			DeployTargets   int      `json:"deployTargets"`
+			RunLogs         int      `json:"runLogs"`
+			Services        []string `json:"services"`
+			Containers      []any    `json:"containers"`
+		} `json:"cleaned"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("decode receipt: %v (%s)", err, raw)
+	}
+	if res.Cleaned.PipelineConfigs != 1 || res.Cleaned.Runs != 1 || res.Cleaned.DeployTargets != 1 || res.Cleaned.RunLogs != 0 {
+		t.Fatalf("平台数据回执计数不对: %+v", res.Cleaned)
+	}
+	if len(res.Cleaned.Services) != 0 || len(res.Cleaned.Containers) != 0 {
+		t.Fatalf("未勾选额外清理项不应清理服务/容器: %+v", res.Cleaned)
+	}
+	if len(f.reg.deleted) != 0 || len(f.tgt.cmds) != 0 {
+		t.Fatalf("未勾选额外清理项不应动服务与容器: deleted=%v cmds=%v", f.reg.deleted, f.tgt.cmds)
+	}
+	if n := f.projectCount(t); n != 0 {
+		t.Fatalf("项目应已删除")
 	}
 }
 

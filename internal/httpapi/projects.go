@@ -216,7 +216,7 @@ func writeProjectError(w http.ResponseWriter, err error) {
 	case errors.Is(err, project.ErrProjectHasActiveRuns):
 		writeError(w, http.StatusConflict, "project_has_active_runs", "该项目有进行中的运行,无法删除")
 	case errors.Is(err, projectpurge.ErrInvalidOptions):
-		writeError(w, http.StatusBadRequest, "invalid_purge_options", "勾选「清理目标机容器」时必须同时勾选「清理已注册服务」,否则网关会指向已删除的端点")
+		writeError(w, http.StatusBadRequest, "invalid_purge_options", "清理选项组合不合法:勾选「目标机上的容器」需同时勾选「已注册服务」(否则网关会指向已删除的端点);勾选「容器匿名卷」需同时勾选「目标机上的容器」")
 	case errors.Is(err, projectpurge.ErrContainerCleanupFailed):
 		// 容器清理失败即中止:平台数据与服务均未改动,可重试。摘要只含容器@机器名与目标机报错。
 		writeError(w, http.StatusConflict, "purge_failed", "目标机容器清理失败,已中止删除(平台数据未改动):"+err.Error())
@@ -399,12 +399,13 @@ func makeUpdateProjectHandler(svc project.Service, aud audit.Recorder, pipe proj
 // makeDeleteProjectHandler 返回 DELETE /api/projects/{id} handler。
 //
 // 请求体可选:{"purge":{"repoMirror":bool,"services":bool,"containers":bool,
-// "notifications":bool,"artifacts":bool}} —— 逐项勾选「删除项目时的额外清理」。
-//   - 空体 / 无 purge 字段 / 全 false → 旧行为:仅删平台数据 + 回收仓库镜像,204 No Content。
-//   - 有任一勾选项 → 走 projectpurge 编排(容器 → 服务 → 通知 → 平台数据 → 镜像/制品),
-//     200 + 清理结果明细(cleaned / skipped / warnings)。
+// "anonymousVolumes":bool,"notifications":bool,"artifacts":bool},"receipt":bool}
+// —— 逐项勾选「删除项目时的额外清理」,receipt=true 时即使没有额外清理项也返回 200 回执。
+//   - 空体 / 无 purge 字段 / 全 false 且未带 receipt → 旧行为:仅删平台数据 + 回收仓库镜像,204 No Content。
+//   - 有任一勾选项,或 receipt=true → 走 projectpurge 编排(容器 → 服务 → 通知 → 平台数据 → 镜像/制品),
+//     200 + 完整清理回执(cleaned / skipped / warnings)。
 //
-// 审计:恒记 project_delete;有勾选项时追加 project_purge(detail 只含名称与计数)。
+// 审计:恒记 project_delete;走编排时追加 project_purge(detail 只含名称与计数)。
 // purge 为 nil(未装配)时即使带 body 也退回旧行为。
 func makeDeleteProjectHandler(
 	svc project.Service,
@@ -421,7 +422,8 @@ func makeDeleteProjectHandler(
 
 		// 可选请求体(空体 = io.EOF,不算错误)。
 		var req struct {
-			Purge *projectpurge.Options `json:"purge"`
+			Purge   *projectpurge.Options `json:"purge"`
+			Receipt bool                  `json:"receipt"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 		if derr := json.NewDecoder(r.Body).Decode(&req); derr != nil && !errors.Is(derr, io.EOF) {
@@ -429,8 +431,13 @@ func makeDeleteProjectHandler(
 			return
 		}
 
-		if purge != nil && req.Purge != nil && req.Purge.Any() {
-			res, err := purge.Execute(r.Context(), id, *req.Purge)
+		hasPurge := req.Purge != nil && req.Purge.Any()
+		if purge != nil && (hasPurge || req.Receipt) {
+			opt := projectpurge.Options{}
+			if req.Purge != nil {
+				opt = *req.Purge
+			}
+			res, err := purge.Execute(r.Context(), id, opt)
 			if err != nil {
 				writeProjectError(w, err)
 				return
@@ -447,7 +454,7 @@ func makeDeleteProjectHandler(
 				Action:     audit.ActionProjectPurge,
 				TargetType: audit.TargetProject,
 				TargetID:   id,
-				Detail:     purgeAuditDetail(*req.Purge, res),
+				Detail:     purgeAuditDetail(opt, res),
 				IP:         clientIP(r),
 			})
 			writeJSON(w, http.StatusOK, res)
@@ -511,20 +518,28 @@ func purgeAuditDetail(opt projectpurge.Options, res *projectpurge.Result) map[st
 	}
 	return map[string]any{
 		"options": map[string]any{
-			"repoMirror":    opt.RepoMirror,
-			"services":      opt.Services,
-			"containers":    opt.Containers,
-			"notifications": opt.Notifications,
-			"artifacts":     opt.Artifacts,
+			"repoMirror":       opt.RepoMirror,
+			"services":         opt.Services,
+			"containers":       opt.Containers,
+			"anonymousVolumes": opt.AnonymousVolumes,
+			"notifications":    opt.Notifications,
+			"artifacts":        opt.Artifacts,
 		},
-		"services":   services,
-		"containers": containers,
-		"routes":     res.Cleaned.Routes,
-		"templates":  res.Cleaned.Templates,
-		"mirror":     res.Cleaned.MirrorRemoved,
-		"gcRemoved":  res.Cleaned.GCRemoved,
-		"skipped":    skipped,
-		"warnings":   len(res.Warnings),
+		"services":                services,
+		"containers":              containers,
+		"pipelineConfigs":         res.Cleaned.PipelineConfigs,
+		"runs":                    res.Cleaned.Runs,
+		"deployTargets":           res.Cleaned.DeployTargets,
+		"runLogs":                 res.Cleaned.RunLogs,
+		"artifacts":               res.Cleaned.Artifacts,
+		"routes":                  res.Cleaned.Routes,
+		"templates":               res.Cleaned.Templates,
+		"notifications":           len(res.Cleaned.NotificationItems),
+		"mirror":                  res.Cleaned.MirrorRemoved,
+		"gcRemoved":               res.Cleaned.GCRemoved,
+		"anonymousVolumesCleaned": res.Cleaned.AnonymousVolumesCleaned,
+		"skipped":                 skipped,
+		"warnings":                len(res.Warnings),
 	}
 }
 
