@@ -30,6 +30,14 @@ const props = defineProps<{
   projectId: string
 }>()
 
+/**
+ * 「调用记录」入口:Webhook 卡片跳 Hook 调用历史。
+ * 导航语义由宿主决定(流水线编辑器切 hooks tab;独立触发页跳深链),面板只发事件。
+ */
+const emit = defineEmits<{
+  (e: 'openHooks'): void
+}>()
+
 const { t } = useI18n()
 
 // ─── Load state ───────────────────────────────────────────────────────────────
@@ -384,6 +392,17 @@ const displayWebhookUrl = computed(() => {
           </span>
           <h2 id="tp-webhook-heading" class="card-title">{{ t('projectPanels.triggers.webhookTitle') }}</h2>
           <span class="card-sub">{{ t('projectPanels.triggers.webhookSub') }}</span>
+          <!-- Hook 调用记录入口:跳转宿主的 hooks 视图(流水线编辑器切 tab / 独立页深链) -->
+          <button
+            class="hooks-entry-btn"
+            :aria-label="t('projectHooks.entryAria')"
+            @click="emit('openHooks')"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 2a3 3 0 0 0-3 3c0 .8.3 1.5.9 2L13 12M6.5 12a3 3 0 1 0 3 3M12 20a3 3 0 1 0 0-6"/>
+            </svg>
+            {{ t('projectHooks.entryButton') }}
+          </button>
         </div>
         <div class="card-body">
           <div class="webhook-row">
@@ -640,6 +659,21 @@ const displayWebhookUrl = computed(() => {
 .card-icon { width: 22px; height: 22px; border-radius: 6px; background: var(--color-primary-soft); color: var(--color-primary); display: grid; place-items: center; flex-shrink: 0; }
 .card-title { font-size: 0.88rem; font-weight: 600; color: var(--color-text); }
 .card-sub { margin-left: 6px; font-size: 0.75rem; color: var(--color-faint); font-weight: 400; }
+/* ─── Hook 调用记录入口(Webhook 卡头右侧的紧凑跳转按钮)─── */
+.hooks-entry-btn {
+  margin-left: auto;
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 11px;
+  font-size: 0.75rem; font-weight: 500; font-family: var(--font-sans);
+  color: var(--color-text); background: var(--color-card-2);
+  border: 1px solid var(--color-border-strong); border-radius: var(--rounded);
+  cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  transition: border-color var(--duration-fast), color var(--duration-fast), background-color var(--duration-fast);
+}
+.hooks-entry-btn svg { color: var(--color-faint); }
+.hooks-entry-btn:hover { border-color: var(--color-primary); color: var(--color-primary); }
+.hooks-entry-btn:hover svg { color: var(--color-primary); }
+.hooks-entry-btn:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 .card-body { padding: 0; }
 .card-body--pad { padding: 16px 18px; }
 /* ─── Webhook ─────────────────────────────────── */

@@ -20,6 +20,7 @@ const getPipelineMock = vi.fn()
 const getSettingsMock = vi.fn()
 const listProjectsMock = vi.fn()
 const routerPushMock = vi.fn()
+const routerReplaceMock = vi.fn()
 
 vi.mock('../api/pipeline', () => ({
   getPipeline: (...args: unknown[]) => getPipelineMock(...args),
@@ -43,7 +44,7 @@ let routeQuery: Record<string, string> = { tab: 'vars' }
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: 'p1' }, query: routeQuery }),
   useRouter: () => ({
-    replace: vi.fn(),
+    replace: (...args: unknown[]) => routerReplaceMock(...args),
     push: (...args: unknown[]) => routerPushMock(...args),
     beforeEach: vi.fn(() => vi.fn()),
   }),
@@ -105,6 +106,22 @@ const ManualTriggerModalStub = {
   emits: ['close', 'triggered'],
 }
 
+/** 供 hooks tab 用例:stub 调用记录面板,断言 active 门控随 tab 深链联动。 */
+const HookCallsPanelStub = {
+  name: 'HookCallsPanel',
+  template: '<div class="hooks-stub" />',
+  props: ['projectId', 'active'],
+  emits: [],
+}
+
+/** 供 hooks 入口用例:stub 触发器面板,可手动 emit openHooks。 */
+const TriggersPanelStub = {
+  name: 'TriggersPanel',
+  template: '<div class="triggers-stub" />',
+  props: ['projectId'],
+  emits: ['openHooks'],
+}
+
 function mountView() {
   return mount(ProjectPipeline, {
     global: {
@@ -113,6 +130,7 @@ function mountView() {
         ManualTriggerModal: ManualTriggerModalStub,
         VarsCacheTab: true,
         TriggersPanel: true,
+        HookCallsPanel: HookCallsPanelStub,
         RunnerPanel: true,
         ValidationPanel: true,
         AIGenerateWizard: true,
@@ -187,7 +205,8 @@ function mountViewEx(extra: Record<string, unknown> = {}) {
         PipelineCanvas: PipelineCanvasStub,
         VarsCacheTab: VarsCacheTabStub,
         ManualTriggerModal: ManualTriggerModalStub,
-        TriggersPanel: true,
+        TriggersPanel: TriggersPanelStub,
+        HookCallsPanel: HookCallsPanelStub,
         RunnerPanel: true,
         ValidationPanel: true,
         AIGenerateWizard: true,
@@ -494,5 +513,50 @@ describe('ProjectPipeline — 保存并运行', () => {
 
     expect(w.find('.top-btn--run').attributes('disabled')).toBeDefined()
     expect(w.find('.top-btn--save').attributes('disabled')).toBeUndefined()
+  })
+})
+
+// ─── 第五个 tab:调用记录(hooks)──────────────────────────────────────────────
+
+describe('ProjectPipeline — hooks tab(深链与门控)', () => {
+  it('?tab=hooks 深链 → 第五个 tab 激活且 HookCallsPanel 收到 active=true', async () => {
+    routeQuery = { tab: 'hooks' }
+    const w = mountViewEx()
+    await flushPromises()
+
+    const hooksPanel = w.findComponent(HookCallsPanelStub)
+    expect(hooksPanel.exists()).toBe(true)
+    expect(hooksPanel.props('active')).toBe(true)
+    expect(hooksPanel.props('projectId')).toBe('p1')
+
+    const activeTabBtn = w.find('.tab-btn--active')
+    expect(activeTabBtn.attributes('id')).toBe('tab-hooks')
+    expect(w.findAll('.tab-btn')).toHaveLength(5)
+    // 面板容器挂载(面板内部自行决定是否拉取),tabpanel 的可及性属性接好
+    expect(w.find('#tabpanel-hooks').attributes('aria-labelledby')).toBe('tab-hooks')
+  })
+
+  it('默认 canvas tab → HookCallsPanel 收到 active=false(不加载)', async () => {
+    routeQuery = { tab: 'canvas' }
+    const w = mountViewEx()
+    await flushPromises()
+    expect(w.findComponent(HookCallsPanelStub).props('active')).toBe(false)
+  })
+
+  it('点击 tab 栏「调用记录」→ replace 深链 ?tab=hooks', async () => {
+    routeQuery = { tab: 'canvas' }
+    const w = mountViewEx()
+    await flushPromises()
+    await w.find('#tab-hooks').trigger('click')
+    expect(routerReplaceMock).toHaveBeenCalledWith({ query: { tab: 'hooks' } })
+  })
+
+  it('触发设置面板 emit openHooks → 切到 hooks tab(同一深链语义)', async () => {
+    routeQuery = { tab: 'triggers' }
+    const w = mountViewEx()
+    await flushPromises()
+    w.findComponent(TriggersPanelStub).vm.$emit('openHooks')
+    await nextTick()
+    expect(routerReplaceMock).toHaveBeenCalledWith({ query: { tab: 'hooks' } })
   })
 })

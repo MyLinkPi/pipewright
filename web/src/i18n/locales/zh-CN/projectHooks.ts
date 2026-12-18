@@ -1,0 +1,123 @@
+export default {
+  // ─── 入口(触发设置 Webhook 卡片 / 独立触发页)──────────────────────
+  entryButton: '调用记录',
+  entryAria: '查看 Hook 调用记录',
+
+  // ─── 面板 ─────────────────────────────────────────────────────────
+  panelTitle: 'Hook 调用记录',
+  panelSub: 'Webhook 接收、阶段钩子与运行通知的执行历史',
+  filterTypeAria: '按类型筛选',
+  filterStatusAria: '按状态筛选',
+  filterRunIdLabel: '运行',
+  filterRunIdPlaceholder: '按运行 ID 过滤',
+  filterRunIdAria: '按运行 ID 筛选',
+  filterAll: '全部',
+  refresh: '刷新',
+  refreshing: '刷新中…',
+  loading: '加载中…',
+  loadFailed: '加载调用记录失败,请稍后重试。',
+  loadFailedStatus: '加载调用记录失败({status})',
+  retry: '重试',
+  empty: '暂无调用记录',
+  emptyHint: '触发一次流水线或等待 Hook 执行后,这里会出现记录。',
+  loadMore: '加载更早记录',
+  noMore: '已到最早记录',
+  loadedCount: '已加载 {n} 条',
+  autoRefreshHint: '面板可见期间每 5 秒自动刷新',
+  pollFailedHint: '后台刷新失败,将在下个周期重试。',
+
+  // ─── 表格 ─────────────────────────────────────────────────────────
+  colTime: '时间',
+  colType: '类型',
+  colStatus: '状态',
+  colStage: '阶段 / 任务',
+  colRun: '运行',
+  colDuration: '耗时',
+  colBody: '请求体',
+  noValue: '—',
+  runLinkAria: '打开运行 {id}',
+  openDetailAria: '查看调用详情',
+  bodyTruncated: '已截断',
+
+  // ─── 状态枚举(冻结契约六态)────────────────────────────────────────
+  statuses: {
+    running: '进行中',
+    success: '成功',
+    failed: '失败',
+    partial_failed: '部分失败',
+    skipped: '已跳过',
+    unknown: '未知',
+  },
+
+  // ─── 类型枚举(冻结契约十四类;嵌套结构与点分类型名一一对应)──────────
+  types: {
+    webhook: {
+      receive: 'Webhook 接收',
+    },
+    stage: {
+      post: '阶段后置钩子',
+      notify: '阶段通知',
+    },
+    run: {
+      'terminal': {
+        dispatch: '运行终态分发',
+      },
+      notify: '运行通知',
+      pr_status: 'PR 状态回写',
+      chain: '下游链式触发',
+      diagnose: '运行诊断',
+    },
+    notification: {
+      delivery: '通知投递',
+    },
+    deploy: {
+      diagnose: '部署诊断',
+    },
+    approval: {
+      gate: '审批门禁',
+      notify: '审批通知',
+    },
+    mesh: {
+      trigger: '集群转发触发',
+      shared_build: '集群共享构建',
+    },
+  },
+
+  // ─── 详情抽屉 ─────────────────────────────────────────────────────
+  drawerAria: 'Hook 调用详情',
+  closeAria: '关闭详情',
+  copyId: '复制 ID',
+  copied: '已复制',
+  sectionMeta: '基本信息',
+  metaId: '调用 ID',
+  metaParent: '父调用',
+  parentLink: '查看父调用',
+  metaRun: '关联运行',
+  viewRun: '查看运行',
+  metaStage: '阶段',
+  metaJob: '任务',
+  metaCorrelation: '关联键',
+  metaAttempt: '尝试次数',
+  metaStartedAt: '开始时间',
+  metaFinishedAt: '结束时间',
+  metaDuration: '耗时',
+  metaBodySize: '请求体大小',
+  sectionError: '错误信息',
+  sectionContext: '上下文',
+  sectionRequest: '请求',
+  sectionResponse: '响应',
+  sectionHeaders: '请求头(已脱敏)',
+  headersEmpty: '无请求头',
+  sectionRawBody: '原始请求体',
+  rawBodyBase64Note: '非文本请求体,以 Base64 展示(编码:{encoding})。',
+  truncatedBadge: '已截断',
+  truncatedHint: '请求体超过保存上限,仅保留前一部分;上方大小为截断前的完整字节数。',
+  copyJson: '复制 JSON',
+  copyRawBody: '复制请求体',
+  copyIdShort: '复制',
+  sectionChildren: '子调用({n})',
+  childrenEmpty: '无子调用',
+  childOpenAria: '查看子调用 {id}',
+  drawerLoadFailed: '加载调用详情失败,请稍后重试。',
+  drawerLoadFailedStatus: '加载调用详情失败({status})',
+}

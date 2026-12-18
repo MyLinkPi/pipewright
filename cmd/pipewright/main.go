@@ -48,6 +48,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/dnsprovider"
 	"github.com/huangchengsir/pipewright/internal/fileadmin"
 	"github.com/huangchengsir/pipewright/internal/firewall"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/httpapi"
 	"github.com/huangchengsir/pipewright/internal/identity"
 	"github.com/huangchengsir/pipewright/internal/labels"
@@ -142,6 +143,13 @@ func main() {
 		log.Fatalf("store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
+
+	// 流水线 Hook 逐次调用记录(只读调试面):与 webhook_deliveries 去重账本分离。
+	// 启动时把上次进程遗留的 running 标为 unknown,不猜测成功或失败。
+	hookStore := hookinvocation.NewStore(st.DB)
+	if err := hookStore.MarkInterrupted(context.Background()); err != nil {
+		log.Printf("[hookinvocation] 警告:修复遗留调用状态失败(不影响启动):%v", err)
+	}
 
 	// 启动期 fail-fast:内嵌前端必须含 index.html,否则运行期白屏(空/错误 web/dist 也能编过)。
 	webFS := root.WebFS()
@@ -283,7 +291,7 @@ func main() {
 
 	// 装配 webhook 接收器(Story 3.2):按 token 定位项目触发配置、解密密钥验签、
 	// 解析 Gitee 投递、按 events+分支映射匹配、去重后经 RunService 创建运行(入 pool 调度)。
-	webhookReceiver := trigger.NewReceiver(st.DB, credVault, httpapi.NewRunCreator(runSvc))
+	webhookReceiver := trigger.NewReceiver(st.DB, credVault, httpapi.NewRunCreator(runSvc), hookStore)
 
 	// 装配审计地基(Story 1.4):敏感操作成功后写 append-only 审计表(SQLite trigger 硬拦
 	// UPDATE/DELETE)。Masker 在 detail 落库前脱敏(绝不写明文 secret);可选远端 sink
@@ -554,7 +562,7 @@ func main() {
 	// target 换成部署角色包装(specs 4.2):**不外挂 ObservingTarget** —— deploy 自身的
 	// s.exec → execObserved 已逐条回显命令与输出,再包一层会双份回显;本机部署目标经
 	// rolesFn 门禁(deploy_enabled=false → ErrLocalRoleDisabled)。
-	deploySvc := deploy.New(deployTargetSvc, runSvc, deploy.WithDiagnoseHook(httpapi.NewDiagnoseHook(runSvc, aiSvc, secretSrc)), deploy.WithArtifactStore(artStore), deploy.WithInstanceGateway(&instanceRollGateway{sr: serviceRegSvc}))
+	deploySvc := deploy.New(deployTargetSvc, runSvc, deploy.WithDiagnoseHook(httpapi.NewDiagnoseHookWithSource(runSvc, aiSvc, secretSrc, hookinvocation.TypeDeployDiagnose, hookStore)), deploy.WithArtifactStore(artStore), deploy.WithInstanceGateway(&instanceRollGateway{sr: serviceRegSvc}))
 
 	// Ceph 集群部署与管理(cephadm 引导 + 池/RBD/CephFS 管理;命令经 target SSH 层)。
 	cephSvc := ceph.New(st.DB, targetSvc, credVault)
@@ -738,9 +746,9 @@ func main() {
 		// 审批门 hook(Story 8-4):Gate 阶段阻塞等待人工批准/拒绝。进入等待态后 best-effort 发
 		// 「需要审批」通知 + 签名审批链接(链接前缀 = 系统配置里的对外访问地址,未配则跳过通知,
 		// 门行为不变;运行时可改)。
-		approvalNotifier := httpapi.NewApprovalNotifier(notifySvc, approvalSigner, publicURLResolver, runSvc)
-		dagOpts = append(dagOpts, dagrun.WithGate(httpapi.NewApprovalGate(runSvc, approvalCoord, approvalStore, approvalNotifier)))
-		builderOpts := []build.BuilderOption{build.WithArtifactStore(artStore), build.WithArtifactLister(runSvc.ListArtifacts), build.WithImageGC(os.Getenv("PIPEWRIGHT_NO_IMAGE_GC") != "1"), build.WithCommitRecorder(func(ctx context.Context, runID, commit string, commitAt time.Time, commitMessage string) {
+		approvalNotifier := httpapi.NewApprovalNotifier(notifySvc, approvalSigner, publicURLResolver, runSvc, hookStore)
+		dagOpts = append(dagOpts, dagrun.WithGate(httpapi.NewApprovalGate(runSvc, approvalCoord, approvalStore, approvalNotifier, hookStore)))
+		builderOpts := []build.BuilderOption{build.WithArtifactStore(artStore), build.WithHookRecorder(hookStore), build.WithArtifactLister(runSvc.ListArtifacts), build.WithImageGC(os.Getenv("PIPEWRIGHT_NO_IMAGE_GC") != "1"), build.WithCommitRecorder(func(ctx context.Context, runID, commit string, commitAt time.Time, commitMessage string) {
 			_ = runSvc.SetCommit(ctx, runID, commit, commitAt, commitMessage)
 		}), build.WithStageDeployer(deploySvc), build.WithStageNotifier(notifySvc), build.WithStageObjectUploader(objectStoreSvc), build.WithEcsPowerController(aliyunSvc), build.WithAITester(aiSvc), build.WithAITestInfra(&aiTestInfraAdapter{svc: targetSvc}), build.WithWaitCoordinator(waitCoord), clonerOpt, buildCacheOpt, builtinRegistryOpt, imageRotationOpt, imagePushCleanupOpt}
 		// 浏览器动作集(P2):控制机有容器 CLI 才注入浏览器桥编排;瘦控制机降级为纯 HTTP 验收。
@@ -767,6 +775,38 @@ func main() {
 				actor := "mesh:peer"
 				if st.Peer != "" {
 					actor = "mesh:" + st.Peer
+				}
+				// 提供方侧调用记录:与发起方记录分属不同环境/数据库,方向前缀防止同库自触发时互相覆盖。
+				correlation := "shared:inbound:" + st.JobID
+				input := hookinvocation.Input{
+					Type: hookinvocation.TypeMeshSharedBuild, RunID: st.RunID, JobID: st.JobID,
+					CorrelationID: correlation,
+					Context: map[string]any{
+						"direction": "inbound", "peer": st.Peer, "jobName": st.JobName,
+						"machine": st.ServerName, "action": action,
+					},
+					Request: map[string]any{"state": st.State, "exitCode": st.ExitCode},
+				}
+				if started, perr := time.Parse(time.RFC3339, st.QueuedAt); perr == nil {
+					input.StartedAt = started
+				}
+				if action == "received" {
+					hookinvocation.Begin(context.Background(), hookStore, input)
+				} else {
+					inv := hookStore.InvocationByCorrelation(context.Background(), correlation)
+					if inv == nil {
+						inv = hookinvocation.Begin(context.Background(), hookStore, input)
+					}
+					status := hookinvocation.StatusFailed
+					if action == mesh.SharedJobStateSucceeded {
+						status = hookinvocation.StatusSuccess
+					}
+					finished := time.Now()
+					if ended, perr := time.Parse(time.RFC3339, st.EndedAt); perr == nil {
+						finished = ended
+					}
+					inv.FinishAt(context.Background(), status,
+						map[string]any{"state": st.State, "exitCode": st.ExitCode, "hasResult": st.HasResult}, st.Error, finished)
 				}
 				detail := map[string]any{"jobId": st.JobID, "peerRun": st.RunID, "state": st.State}
 				if st.ServerName != "" {
@@ -921,13 +961,13 @@ func main() {
 	// 历史全局开关 PIPEWRIGHT_PR_STATUS=1 保留为**全局强开**:无视每项目开关,对所有项目回写(向后兼容)。
 	// API base 可经 env 覆盖(GitHub/Gitee 企业版自托管;空则用公有云默认),无论是否全局强开均生效。
 	// best-effort:失败仅记日志,不阻断 run 终态。
-	terminalHook := httpapi.NewNotifyHook(runSvc, notifySvc, secretSrc)
+	terminalHook := httpapi.NewNotifyHook(runSvc, notifySvc, secretSrc, hookStore)
 	prStatusGlobalOverride := strings.EqualFold(strings.TrimSpace(os.Getenv("PIPEWRIGHT_PR_STATUS")), "1")
 	reporter := prstatus.NewReporter(&http.Client{Timeout: 10 * time.Second}).WithBaseURLs(
 		strings.TrimSpace(os.Getenv("PIPEWRIGHT_PR_STATUS_GITHUB_BASE")),
 		strings.TrimSpace(os.Getenv("PIPEWRIGHT_PR_STATUS_GITEE_BASE")))
 	prHook := httpapi.NewPRStatusHook(runSvc, projectSvc, credVault, reporter,
-		publicURLResolver, prStatusGlobalOverride)
+		publicURLResolver, prStatusGlobalOverride, hookStore)
 	notify := terminalHook
 	terminalHook = func(ctx context.Context, runID, finalStatus string) {
 		notify(ctx, runID, finalStatus)
@@ -949,11 +989,33 @@ func main() {
 			log.Printf("[chain] 警告:PIPEWRIGHT_CHAIN_MAX_DEPTH=%q 非法(须为正整数),用默认 %d", v, chain.DefaultMaxDepth)
 		}
 	}
-	chainHook := chain.NewHook(chainSvc, runSvc, chainMaxDepth)
+	chainHook := chain.NewHook(chainSvc, runSvc, chainMaxDepth, hookStore)
 	priorTerminal := terminalHook
 	terminalHook = func(ctx context.Context, runID, finalStatus string) {
 		priorTerminal(ctx, runID, finalStatus)
 		chainHook(ctx, runID, finalStatus)
+	}
+	// 终态组合调用父记录:并发槽满由 WorkerPool observer 直接记 skipped;正常路径在这里关联三个子调用。
+	combinedTerminal := terminalHook
+	terminalHook = func(ctx context.Context, runID, finalStatus string) {
+		input := hookinvocation.Input{
+			Type: hookinvocation.TypeTerminalDispatch, RunID: runID,
+			Context: map[string]any{"finalStatus": finalStatus, "children": []string{"run.notify", "run.pr_status", "run.chain"}},
+		}
+		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if r, err := runSvc.Get(lookupCtx, runID); err == nil {
+			input.ProjectID = r.ProjectID
+		}
+		cancel()
+		inv := hookinvocation.Begin(ctx, hookStore, input)
+		defer func() {
+			if rec := recover(); rec != nil {
+				inv.Fail(context.WithoutCancel(ctx), fmt.Errorf("terminal hook panic: %v", rec), nil)
+				panic(rec)
+			}
+			inv.Succeed(context.WithoutCancel(ctx), map[string]any{"dispatched": true})
+		}()
+		combinedTerminal(hookinvocation.WithParentID(ctx, inv.ID()), runID, finalStatus)
 	}
 
 	// 并发/队列控制(FR-8-10):全局上限经 PIPEWRIGHT_MAX_CONCURRENT 设置(默认 = worker 数);
@@ -970,7 +1032,20 @@ func main() {
 
 	pool := run.NewWorkerPool(runSvc,
 		append(runnerOpts,
-			run.WithDiagnoseHook(httpapi.NewDiagnoseHook(runSvc, aiSvc, secretSrc)),
+			run.WithDiagnoseHook(httpapi.NewDiagnoseHookWithSource(runSvc, aiSvc, secretSrc, hookinvocation.TypeRunDiagnose, hookStore)),
+			run.WithHookObserver(func(ctx context.Context, event run.HookSkippedEvent) {
+				input := hookinvocation.Input{RunID: event.RunID, Context: map[string]any{"finalStatus": event.FinalStatus}}
+				switch event.Slot {
+				case "diagnose":
+					input.Type = hookinvocation.TypeRunDiagnose
+				default:
+					input.Type = hookinvocation.TypeTerminalDispatch
+				}
+				if r, err := runSvc.Get(ctx, event.RunID); err == nil {
+					input.ProjectID = r.ProjectID
+				}
+				hookinvocation.Skip(ctx, hookStore, input, event.Reason)
+			}),
 			// per-run 日志脱敏:每个 run 构建登记了该 run 真实凭据的 Masker(红线修)。
 			run.WithLogMaskerFunc(secretSrc.MaskerForRun),
 			// best-effort 终态钩子(通知 + 可选 PR 状态回写)。未配路由的事件不发送;绝不阻断 run 终态。
@@ -1051,7 +1126,7 @@ func main() {
 			return nil
 		},
 	})
-	meshAdminDeps := httpapi.NewMeshDeps(meshSvc, meshReceiver, meshClient, projectSvc, runSvc, pool, parameterSvc, targetSvc, pipelineSvc, auditRec, pushedStore, webhookReceiver, meshAdvertisePort).
+	meshAdminDeps := httpapi.NewMeshDeps(meshSvc, meshReceiver, meshClient, projectSvc, runSvc, pool, parameterSvc, targetSvc, pipelineSvc, auditRec, pushedStore, webhookReceiver, meshAdvertisePort).WithHookInvocations(hookStore).
 		WithRuntime(meshRT).WithServiceCatalog(serviceRegSvc).WithSharedBuild(sharedBuildSrv).WithMeshDNS(meshDNSSvc, meshDNSSyncer).
 		WithModeSwitcher(mesh.NewModeSwitcher(meshSvc, meshClient)).WithFirewallGuard(firewallSvc)
 
@@ -1119,6 +1194,17 @@ func main() {
 			// 安全扫描历史保留 30 天(明细 artifact 文件不回收,属可接受占用)。
 			if n, err := secScanSvc.Sweep(ctx, time.Now().Add(-30*24*time.Hour)); err == nil && n > 0 {
 				log.Printf("[security] 已清理 %d 条过期扫描记录", n)
+			}
+			return nil
+		}).
+		WithTask("hook-invocations-retention", func(ctx context.Context) error {
+			// Hook 调试记录独立于 run 保留开关:默认 30 天 + 每项目 2000 条;绝不触碰 webhook 去重账本。
+			n, err := hookStore.Prune(ctx, time.Now(), 30, 2000)
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				log.Printf("[hookinvocation] 已清理 %d 条过期调用记录", n)
 			}
 			return nil
 		})
@@ -1250,7 +1336,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr: cfg.Addr,
-		Handler: httpapi.New(webFS, authSvc, httpapi.WithVault(credVault), httpapi.WithProjects(projectSvc), httpapi.WithTriggers(triggerSvc), httpapi.WithPipelines(pipelineSvc), httpapi.WithPipelineSettings(pipelineSettingsSvc), httpapi.WithRuns(runSvc, pool), httpapi.WithWebhooks(webhookReceiver), httpapi.WithWebhookForwarder(webhookForwarder), httpapi.WithAudit(auditRec), httpapi.WithAccount(authSvc), httpapi.WithIdentity(identitySvc), httpapi.WithAISettings(aiSvc), httpapi.WithAIGenerate(repoAnalyzer), httpapi.WithRunDiff(runDiffer), httpapi.WithSource(sourceReader), httpapi.WithRefs(refsLister), httpapi.WithArtifactStore(artStore), httpapi.WithArtifactImageTransfer(meshImages), httpapi.WithArtifactTransfer(artifactTransfers), httpapi.WithServers(targetSvc), httpapi.WithLocalNode(localNodeReconciler{Service: localNodeSvc, onSaved: func(ctx context.Context) {
+		Handler: httpapi.New(webFS, authSvc, httpapi.WithVault(credVault), httpapi.WithProjects(projectSvc), httpapi.WithTriggers(triggerSvc), httpapi.WithPipelines(pipelineSvc), httpapi.WithPipelineSettings(pipelineSettingsSvc), httpapi.WithRuns(runSvc, pool), httpapi.WithHookInvocations(hookStore), httpapi.WithWebhooks(webhookReceiver), httpapi.WithWebhookForwarder(webhookForwarder), httpapi.WithAudit(auditRec), httpapi.WithAccount(authSvc), httpapi.WithIdentity(identitySvc), httpapi.WithAISettings(aiSvc), httpapi.WithAIGenerate(repoAnalyzer), httpapi.WithRunDiff(runDiffer), httpapi.WithSource(sourceReader), httpapi.WithRefs(refsLister), httpapi.WithArtifactStore(artStore), httpapi.WithArtifactImageTransfer(meshImages), httpapi.WithArtifactTransfer(artifactTransfers), httpapi.WithServers(targetSvc), httpapi.WithLocalNode(localNodeReconciler{Service: localNodeSvc, onSaved: func(ctx context.Context) {
 			// 角色开关(尤其是 gateway_enabled)保存后立即收敛本机网关入口 vhost;
 			// 失败只记日志,不回滚已保存的角色(配置已落库,下一次 apply 仍会重放)。
 			if rerr := serviceRegSvc.ReconcileLocalGateway(ctx); rerr != nil {

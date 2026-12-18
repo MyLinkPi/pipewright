@@ -10,41 +10,26 @@ import (
 	"time"
 
 	"github.com/huangchengsir/pipewright/internal/approval"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/notify"
 	"github.com/huangchengsir/pipewright/internal/run"
 )
 
-// NewNotifyHook 把 run.Service + notify.Service 适配为 run.WorkerPool 的 best-effort 通知钩子
-// (供 main 装配,使 run 包不 import notify;仿 NewDiagnoseHook 解耦)。
-//
-// 钩子在 run 落终态后被 worker 在独立 goroutine 调用:它「run 终态 → event → 构 Payload →
-// notify.Router.RouteEvent」。RouteEvent 内部已是 best-effort(未配路由不发、单渠道失败续发);
-// 此处再自带超时(防 webhook 慢响应把 goroutine 挂死),失败仅记日志,**绝不影响 run 终态**。
-//
-// run 终态 → 事件映射(冻结):
-//   - success        → build_succeeded
-//   - failed         → build_failed
-//   - partial_failed → deploy_failed
-//   - rolled_back    → rollback
-//
-// 其余终态/非终态不映射任何事件(不发)。
-func NewNotifyHook(runs run.Service, notifySvc notify.Service, secretSrc *RunSecretSource) func(ctx context.Context, runID, finalStatus string) {
+// NewNotifyHook 把 run.Service + notify.Service 适配为 run.WorkerPool 的 best-effort 通知钩子。
+// 可选 recorder 记录事件路由和逐渠道真实结果;nil 时行为不变。
+func NewNotifyHook(runs run.Service, notifySvc notify.Service, secretSrc *RunSecretSource, recorders ...hookinvocation.Recorder) func(ctx context.Context, runID, finalStatus string) {
+	var recorder hookinvocation.Recorder
+	if len(recorders) > 0 {
+		recorder = recorders[0]
+	}
 	return func(ctx context.Context, runID, finalStatus string) {
 		if runs == nil || notifySvc == nil {
 			return
 		}
-		event, ok := eventForStatus(finalStatus)
-		if !ok {
-			return // 无对应事件:不发。
-		}
-
 		// best-effort:自带超时;父 ctx 取消(停机)时一并取消。
 		hookCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 
-		// 取运行元数据构造 TemplateVars(项目名/分支/commit/状态/耗时/runId/errorSummary)。
-		// 取失败仅记日志、用降级 vars(仅含事件/状态/runId)继续:通知 best-effort,不因取数
-		// 失败而完全不发。errorSummary 经 notify.MaskErrorSummary 尽力脱敏(绝无明文 secret)。
 		var (
 			projectID, projectName, branch, commit, errorSummary string
 			durationMs                                           int64
@@ -61,6 +46,17 @@ func NewNotifyHook(runs run.Service, notifySvc notify.Service, secretSrc *RunSec
 			// 变量的明文),再过 notify 的关键字/形态正则兜底——双层确保通知正文绝无明文凭据。
 			errorSummary = maskerFor(hookCtx, secretSrc, runID).Scrub(notify.SummarizeFailure(r.FailureLog))
 		}
+		event, ok := eventForStatus(finalStatus)
+		input := hookinvocation.Input{
+			Type: hookinvocation.TypeRunNotify, ProjectID: projectID, RunID: runID,
+			ParentID: hookinvocation.ParentID(ctx),
+			Context:  map[string]any{"event": event, "finalStatus": finalStatus},
+		}
+		if !ok {
+			input.Context["event"] = ""
+			hookinvocation.Skip(hookCtx, recorder, input, "no_event_for_status")
+			return // 无对应事件:不发。
+		}
 
 		vars := notify.TemplateVars{
 			Project:      projectName,
@@ -74,13 +70,9 @@ func NewNotifyHook(runs run.Service, notifySvc notify.Service, secretSrc *RunSec
 		if durationMs > 0 {
 			vars.DurationMs = strconv.FormatInt(durationMs, 10)
 		}
-
-		// 按项目维度路由(Story 5.4):projectID 有项目级路由 → 整体覆盖(只走项目级);否则回退
-		// 全局。projectID 空(取数失败降级)→ 等价全局路径。按渠道渲染模板(无模板 → 平台默认,
-		// 5-2 行为不变)→ SendVia。RouteEventForProject 始终返回 nil;此处兜底防御。
-		if err := notifySvc.RouteEventForProject(hookCtx, projectID, event, vars); err != nil {
-			log.Printf("[notify] run %s: 事件 %s 路由 best-effort 失败:%v", runID, event, err)
-		}
+		input.Request = notifyVarsRequest(vars)
+		inv := hookinvocation.Begin(hookCtx, recorder, input)
+		routeNotifyAndRecord(hookCtx, recorder, notifySvc, inv, projectID, event, vars)
 	}
 }
 
@@ -88,27 +80,29 @@ func NewNotifyHook(runs run.Service, notifySvc notify.Service, secretSrc *RunSec
 const approvalLinkTTL = 24 * time.Hour
 
 // NewApprovalNotifier 构造审批门「需要审批」通知钩子(供 main 注入 NewApprovalGate)。
-//
-// run 进入 waiting_approval 后,本钩子 best-effort 地:签发签名审批链接(signer + publicURL)→
-// 构 TemplateVars(含 ActionURL)→ notifySvc.RouteEventForProject(EventApprovalRequired)。
-//   - signer 禁用(无 master key)/ notifySvc 为 nil → 返回 nil,门据此跳过通知(功能优雅关闭)。
-//   - publicURL 为按需解析器(系统配置里的平台对外访问地址):每次触发时读取,空 = 未配置,
-//     跳过(不发链接、不发通知)——运行时修改即时生效,无需重启。
-//   - 自带超时(防慢渠道挂死 goroutine);RouteEventForProject 内部已 best-effort(未配路由不发)。
-//   - 链接、token 绝不写日志。
-func NewApprovalNotifier(notifySvc notify.Service, signer *approval.Signer, publicURL func(context.Context) string, runs run.Service) ApprovalNotifier {
+// 可选 recorder 记录异步路由及逐渠道结果;签名链接/token 不进入记录。
+func NewApprovalNotifier(notifySvc notify.Service, signer *approval.Signer, publicURL func(context.Context) string, runs run.Service, recorders ...hookinvocation.Recorder) ApprovalNotifier {
 	if notifySvc == nil || signer == nil || !signer.Enabled() || publicURL == nil {
-		// 依赖不全:返回 nil,门据此跳过通知(功能优雅关闭)。
 		return nil
+	}
+	var recorder hookinvocation.Recorder
+	if len(recorders) > 0 {
+		recorder = recorders[0]
 	}
 	return func(ctx context.Context, projectID, projectName, runID, stageID string) {
 		base := strings.TrimRight(strings.TrimSpace(publicURL(ctx)), "/")
+		input := hookinvocation.Input{
+			Type: hookinvocation.TypeApprovalNotify, ProjectID: projectID, RunID: runID, StageID: stageID,
+			Context: map[string]any{"event": notify.EventApprovalRequired, "status": "waiting_approval"},
+		}
 		if base == "" {
-			return // 未配置对外地址:不发链接(与历史上 env 未设时语义一致)
+			hookinvocation.Skip(ctx, recorder, input, "public_url_not_configured")
+			return
 		}
 		token := signer.Sign(runID, stageID, time.Now().Add(approvalLinkTTL))
 		if token == "" {
-			return // 签名器禁用(防御);不发链接。
+			hookinvocation.Skip(ctx, recorder, input, "approval_link_unavailable")
+			return
 		}
 		link := base + "/approvals?token=" + url.QueryEscape(token)
 
@@ -119,8 +113,6 @@ func NewApprovalNotifier(notifySvc notify.Service, signer *approval.Signer, publ
 			RunID:     runID,
 			ActionURL: link,
 		}
-		// 取运行元数据,让审批卡片展示「审什么」:分支 / 提交 / 运行参数(发版的 VERSION 等)。
-		// best-effort:取不到就用基础 vars(仍发审批链接,绝不阻塞门)。
 		if runs != nil {
 			if r, err := runs.Get(ctx, runID); err == nil && r != nil {
 				vars.Branch = r.Trigger.Branch
@@ -129,8 +121,6 @@ func NewApprovalNotifier(notifySvc notify.Service, signer *approval.Signer, publ
 					vars.Params = r.Trigger.Params
 				}
 			}
-			// AI 验收摘要(specs/ai-test-node.md「结果呈现与通知」):审批人在卡片里直接看到
-			// 测试结论与用量/费用再放行。best-effort:无报告(未跑 ai_test)则不填,卡片不变。
 			if reports, rerr := runs.ListTestReports(ctx, runID); rerr == nil {
 				var b strings.Builder
 				for i, tr := range reports {
@@ -150,16 +140,118 @@ func NewApprovalNotifier(notifySvc notify.Service, signer *approval.Signer, publ
 				}
 			}
 		}
+		input.Request = notifyVarsRequest(vars)
+		inv := hookinvocation.Begin(ctx, recorder, input)
 
-		// 异步发:门随后阻塞在 coord.Wait 上等待决定,通知不应拖慢进入等待。脱离父 ctx
-		// (run 取消不应中断已发起的通知)+ 自带 30s 超时(防慢渠道挂死 goroutine)。best-effort,绝不冒泡。
+		// 异步发:门随后阻塞等待决定,通知不应拖慢进入等待。脱离父 ctx + 30s 超时。
 		go func() {
 			hookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if err := notifySvc.RouteEventForProject(hookCtx, projectID, notify.EventApprovalRequired, vars); err != nil {
-				log.Printf("[notify] run %s: 审批通知路由 best-effort 失败:%v", runID, err)
-			}
+			defer func() {
+				if rec := recover(); rec != nil {
+					inv.Fail(hookCtx, fmt.Errorf("approval notify panic: %v", rec), nil)
+					panic(rec)
+				}
+			}()
+			routeNotifyAndRecord(hookCtx, recorder, notifySvc, inv, projectID, notify.EventApprovalRequired, vars)
 		}()
+	}
+}
+
+// notifyVarsRequest 只保存调试所需的变量;ActionURL 由记录器按键名脱敏。
+func notifyVarsRequest(vars notify.TemplateVars) map[string]any {
+	return map[string]any{
+		"event": vars.Event, "status": vars.Status, "project": vars.Project,
+		"branch": vars.Branch, "commit": vars.Commit, "durationMs": vars.DurationMs,
+		"errorSummary": vars.ErrorSummary, "actionUrl": vars.ActionURL,
+		"testSummary": vars.TestSummary, "reportUrl": vars.ReportURL,
+	}
+}
+
+// routeNotifyAndRecord 执行路由并回填父/子记录;不改变原通知 best-effort 语义。
+func routeNotifyAndRecord(ctx context.Context, rec hookinvocation.Recorder, svc notify.Service, inv *hookinvocation.Invocation, projectID, event string, vars notify.TemplateVars) {
+	detailed, ok := svc.(notify.RouteDetailService)
+	if !ok {
+		err := svc.RouteEventForProject(ctx, projectID, event, vars)
+		if err != nil {
+			inv.Fail(ctx, err, map[string]any{"deliveryResultsAvailable": false})
+			return
+		}
+		inv.Succeed(ctx, map[string]any{"deliveryResultsAvailable": false})
+		return
+	}
+	report, err := detailed.RouteEventForProjectDetailed(ctx, projectID, event, vars)
+	if err != nil {
+		inv.Fail(ctx, err, map[string]any{"deliveryResultsAvailable": true})
+		return
+	}
+	status, response, errText := notifyReportResult(report)
+	inv.Finish(ctx, status, response, errText)
+	recordNotifyDeliveries(ctx, rec, inv.ID(), projectID, event, report)
+}
+
+func notifyReportResult(report *notify.RouteReport) (string, map[string]any, string) {
+	if report == nil {
+		return hookinvocation.StatusUnknown, map[string]any{"deliveryResultsAvailable": false}, ""
+	}
+	deliveries := make([]map[string]any, 0, len(report.Deliveries))
+	success, failed, skipped := 0, 0, 0
+	var firstErr string
+	for _, d := range report.Deliveries {
+		deliveries = append(deliveries, map[string]any{
+			"channelId": d.ChannelID, "status": d.Status, "reason": d.Reason,
+			"error": d.Error, "durationMs": d.DurationMS,
+		})
+		switch d.Status {
+		case "success":
+			success++
+		case "failed":
+			failed++
+			if firstErr == "" {
+				firstErr = d.Error
+			}
+		default:
+			skipped++
+		}
+	}
+	response := map[string]any{"scope": report.Scope, "deliveries": deliveries, "deliveryResultsAvailable": true}
+	if report.RouteError != "" {
+		response["reason"] = "route_query_failed"
+		return hookinvocation.StatusFailed, response, report.RouteError
+	}
+	if len(report.Deliveries) == 0 {
+		response["reason"] = "no_routes"
+		return hookinvocation.StatusSkipped, response, ""
+	}
+	switch {
+	case failed > 0 && success > 0:
+		return hookinvocation.StatusPartialFailed, response, firstErr
+	case failed > 0:
+		return hookinvocation.StatusFailed, response, firstErr
+	case success == 0:
+		response["reason"] = "all_channels_skipped"
+		return hookinvocation.StatusSkipped, response, ""
+	default:
+		return hookinvocation.StatusSuccess, response, ""
+	}
+}
+
+func recordNotifyDeliveries(ctx context.Context, rec hookinvocation.Recorder, parentID, projectID, event string, report *notify.RouteReport) {
+	if report == nil {
+		return
+	}
+	for _, d := range report.Deliveries {
+		status := d.Status
+		if status == "skipped" {
+			status = hookinvocation.StatusSkipped
+		}
+		child := hookinvocation.Begin(ctx, rec, hookinvocation.Input{
+			Type: hookinvocation.TypeNotificationDelivery, ParentID: parentID, ProjectID: projectID,
+			CorrelationID: parentID, StartedAt: d.StartedAt,
+			Context: map[string]any{"event": event, "scope": report.Scope, "reason": d.Reason},
+			Request: map[string]any{"channelId": d.ChannelID},
+		})
+		child.FinishAt(ctx, status, map[string]any{"channelId": d.ChannelID, "reason": d.Reason}, d.Error, d.FinishedAt)
 	}
 }
 

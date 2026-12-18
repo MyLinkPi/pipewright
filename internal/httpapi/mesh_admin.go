@@ -19,6 +19,7 @@ import (
 
 	"github.com/huangchengsir/pipewright/internal/audit"
 	"github.com/huangchengsir/pipewright/internal/firewall"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/mesh/easytier"
 	"github.com/huangchengsir/pipewright/internal/project"
@@ -84,6 +85,12 @@ func NewMeshDeps(
 		runSub: runSub, parameters: parameters, servers: servers, pipelines: pipelines,
 		audit: aud, pushedRevs: pushedRevs, webhookReceiver: webhookReceiver, advertisePort: advertisePort,
 	}}
+}
+
+// WithHookInvocations 注入集群入站 Hook 调用记录器。
+func (d meshAdminDeps) WithHookInvocations(store *hookinvocation.Store) meshAdminDeps {
+	d.hookInvocations = store
+	return d
 }
 
 // WithRuntime 注入集群运行时视图(集群页链路状态/监督器运行态展示;nil → 空态降级)。

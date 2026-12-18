@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/huangchengsir/pipewright/internal/dagrun"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/pipeline"
 	"github.com/huangchengsir/pipewright/internal/project"
@@ -125,18 +126,27 @@ func peerScopedSelector(sel string) bool {
 // runJobShared 执行一个 peer: 选择器节点:本地备工作区 → 提交对端 → 跟踪 → 回收产物。
 // 日志行归属「对端环境/共享机」(步骤 × 机器分组);失败映射 ErrBuildFailed / 取消映射 run.ErrCanceled。
 func (b *Builder) runJobShared(ctx context.Context, r *run.Run, stage pipeline.Stage, jb pipeline.Job, jrep dagrun.StageReporter, selector string) error {
+	input := hookinvocation.Input{
+		Type: hookinvocation.TypeMeshSharedBuild, ProjectID: r.ProjectID, RunID: r.ID,
+		StageID: stage.ID, StageName: stage.Name, JobID: jb.ID,
+		CorrelationID: r.ID + ":" + jb.ID,
+		Context:       map[string]any{"direction": "outbound", "jobName": jb.Name},
+	}
 	peerName, restSel, _, serr := runner.SplitPeerSelector(selector)
 	if serr != nil {
 		_ = jrep.Log(ctx, streamError, "选择器非法:"+selector)
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "invalid_peer_selector")
 		return ErrBuildFailed
 	}
 	if b.sharedGW == nil {
 		_ = jrep.Log(ctx, streamError, "集群共享构建未装配(本节点 mesh 未启用),无法执行 peer: 选择器")
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "shared_build_unavailable")
 		return ErrBuildFailed
 	}
 	peer, perr := b.sharedGW.ResolvePeer(ctx, peerName)
 	if perr != nil {
 		_ = jrep.Log(ctx, streamError, "解析 peer: 环境失败:"+perr.Error())
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "peer_not_found")
 		return ErrBuildFailed
 	}
 	// 全部日志先归属对端环境;上机后再按「对端/机名」细分(历史行不回溯,与远程构建同口径)。
@@ -151,6 +161,7 @@ func (b *Builder) runJobShared(ctx context.Context, r *run.Run, stage pipeline.S
 	// 1) 本地备工作区:克隆(含被推送源物化)+ 恢复上游产物 —— 源码从发起方上传,对端不触 git。
 	workspace, commitTag, cleanup, cerr := b.cloneJobWorkspace(ctx, r, proj, jrep)
 	if cerr != nil {
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "workspace_unavailable")
 		return cerr
 	}
 	defer cleanup()
@@ -159,6 +170,7 @@ func (b *Builder) runJobShared(ctx context.Context, r *run.Run, stage pipeline.S
 	spec, serr2 := b.buildSharedJobSpec(r, stage, jb, proj, settings, commitTag, restSel)
 	if serr2 != nil {
 		_ = jrep.Log(lctx, streamError, serr2.Error())
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "shared_spec_invalid")
 		return ErrBuildFailed
 	}
 
@@ -194,15 +206,27 @@ func (b *Builder) runJobShared(ctx context.Context, r *run.Run, stage pipeline.S
 		_ = jrep.Log(lctx, streamError, "读取工作区打包文件失败:"+ferr.Error())
 		return ErrBuildFailed
 	}
+	input.Context["peerNode"] = peer.NodeID
+	input.Context["peerName"] = peerDisplayName(peer)
+	input.Context["selector"] = restSel
+	input.Request = map[string]any{
+		"jobType": spec.JobType, "image": spec.Image, "selector": spec.Selector,
+		"timeoutMinutes": spec.TimeoutMinutes, "workspaceSize": spec.WorkspaceSize,
+		"workspaceSha256": spec.WorkspaceSHA256,
+	}
+	inv := hookinvocation.Begin(ctx, b.hookRecorder, input)
 	jobID, aerr := b.sharedGW.Submit(ctx, peer, spec, fr)
 	_ = fr.Close()
 	if aerr != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
+			inv.Finish(ctx, hookinvocation.StatusUnknown, map[string]any{"remoteStatus": "unknown"}, "submission canceled")
 			return run.ErrCanceled
 		}
 		_ = jrep.Log(lctx, streamError, "提交对端共享构建失败:"+aerr.Error())
+		inv.Finish(ctx, hookinvocation.StatusUnknown, map[string]any{"remoteStatus": "unknown"}, aerr.Error())
 		return ErrBuildFailed
 	}
+	inv.SetCorrelation(ctx, "shared:outbound:"+jobID)
 
 	// 4) 跟踪到终态(SSE 实时日志 + 断线轮询兜底);本端取消 → 传播取消对端任务。
 	st, terr := b.trackSharedJob(ctx, jrep, lctx, peer, jobID)
@@ -211,8 +235,27 @@ func (b *Builder) runJobShared(ctx context.Context, r *run.Run, stage pipeline.S
 		_ = b.sharedGW.Cancel(cctx, peer, jobID)
 		cancel()
 	}
+	response := map[string]any{"jobId": jobID, "remoteStatus": "unknown"}
 	if terr != nil {
+		if ctx.Err() != nil {
+			inv.Finish(ctx, hookinvocation.StatusUnknown, response, terr.Error())
+		} else {
+			inv.Fail(ctx, terr, response)
+		}
 		return terr
+	}
+	if st != nil {
+		response["remoteStatus"] = st.State
+		response["exitCode"] = st.ExitCode
+	}
+	if st == nil || st.State != mesh.SharedJobStateSucceeded {
+		errText := "shared build did not succeed"
+		if st != nil && st.Error != "" {
+			errText = st.Error
+		}
+		inv.Finish(ctx, hookinvocation.StatusFailed, response, errText)
+	} else {
+		inv.Succeed(ctx, response)
 	}
 
 	// 5) 产物回收(成功且对端有归档时)。
@@ -220,7 +263,12 @@ func (b *Builder) runJobShared(ctx context.Context, r *run.Run, stage pipeline.S
 		_ = jrep.Log(lctx, streamStdout, "✓ 集群共享构建完成(无声明产物,不回传)")
 		return nil
 	}
-	return b.recoverSharedResult(ctx, r, stage, jb, jrep, lctx, proj, settings, peer, jobID, spec)
+	if err := b.recoverSharedResult(ctx, r, stage, jb, jrep, lctx, proj, settings, peer, jobID, spec); err != nil {
+		inv.Fail(ctx, err, map[string]any{"jobId": jobID, "resultRecovered": false})
+		return err
+	}
+	inv.Succeed(ctx, map[string]any{"jobId": jobID, "remoteStatus": mesh.SharedJobStateSucceeded, "resultRecovered": true})
+	return nil
 }
 
 // buildSharedJobSpec 按节点类型组装对端任务 spec(env/vars 全部在本端解析为值)。

@@ -5,6 +5,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/project"
 	"github.com/huangchengsir/pipewright/internal/prstatus"
 	"github.com/huangchengsir/pipewright/internal/run"
@@ -31,30 +32,46 @@ func NewPRStatusHook(
 	reporter *prstatus.Reporter,
 	publicBaseURL func(context.Context) string,
 	globalOverride bool,
+	recorders ...hookinvocation.Recorder,
 ) func(ctx context.Context, runID, finalStatus string) {
+	var recorder hookinvocation.Recorder
+	if len(recorders) > 0 {
+		recorder = recorders[0]
+	}
 	return func(ctx context.Context, runID, finalStatus string) {
+		input := hookinvocation.Input{
+			Type: hookinvocation.TypeRunPRStatus, RunID: runID, ParentID: hookinvocation.ParentID(ctx),
+			Context: map[string]any{"finalStatus": finalStatus, "globalOverride": globalOverride},
+		}
 		r, err := runs.Get(ctx, runID)
 		if err != nil {
+			hookinvocation.Skip(ctx, recorder, input, "run_lookup_failed")
 			return
 		}
+		input.ProjectID = r.ProjectID
 		commit := strings.TrimSpace(r.Trigger.Commit)
 		if commit == "" {
+			hookinvocation.Skip(ctx, recorder, input, "missing_commit")
 			return // 无 commit(如手动触发未指定):无处可回写
 		}
 		proj, err := projects.Get(ctx, r.ProjectID)
 		if err != nil {
+			hookinvocation.Skip(ctx, recorder, input, "project_lookup_failed")
 			return
 		}
 		// 每项目开关门控:未开启且无全局强开 → 静默跳过(老项目默认行为)。
 		if !globalOverride && !proj.PRStatusEnabled {
+			hookinvocation.Skip(ctx, recorder, input, "project_disabled")
 			return
 		}
 		target, ok := prstatus.Detect(proj.RepoURL)
 		if !ok {
+			hookinvocation.Skip(ctx, recorder, input, "unsupported_platform")
 			return // 不支持的代码平台
 		}
 		token := revealPRToken(v, proj.CredentialID)
 		if token == "" {
+			hookinvocation.Skip(ctx, recorder, input, "missing_credential")
 			return // 无可用凭据
 		}
 
@@ -66,11 +83,18 @@ func NewPRStatusHook(
 				targetURL = base + "/runs/" + runID
 			}
 		}
+		input.Request = map[string]any{
+			"platform": target.Platform, "owner": target.Owner, "repo": target.Repo,
+			"commit": commit, "state": state, "description": desc, "targetUrl": targetURL,
+		}
+		inv := hookinvocation.Begin(ctx, recorder, input)
 		if err := reporter.Report(ctx, target, commit, state, desc, targetURL, token); err != nil {
 			log.Printf("[prstatus] 回写 %s/%s 失败(run %s):%v", target.Owner, target.Repo, runID, err)
+			inv.Fail(ctx, err, map[string]any{"state": state})
 			return
 		}
 		log.Printf("[prstatus] 已回写 %s %s/%s @ %s = %s", target.Platform, target.Owner, target.Repo, shortSHA(commit), state)
+		inv.Succeed(ctx, map[string]any{"state": state})
 	}
 }
 

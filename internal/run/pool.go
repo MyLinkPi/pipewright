@@ -76,6 +76,8 @@ type WorkerPool struct {
 	// (在 main 装配)负责「run 终态 → event → 构 Payload → Router.RouteEvent」,仿 diagnoseHook 解耦。
 	// 钩子在独立 goroutine + recover 中调用,失败仅记日志,**绝不阻断 run 终态**。
 	notifyHook func(ctx context.Context, runID, finalStatus string)
+	// hookObserver 只通知“Hook 因并发/取消而未进入执行”的中性事件;main 适配到调用记录。
+	hookObserver HookObserver
 
 	// logMasker 是日志行落库/出网前的**静态**脱敏器(AC-SEC-04;由 main 经 WithLogMasker 注入)。
 	// nil 则 dbStepSink.Log 不脱敏(纯单测可省)。被 logMaskerFunc 优先(若设)。
@@ -93,6 +95,44 @@ type WorkerPool struct {
 
 // PoolOption 配置 WorkerPool。
 type PoolOption func(*WorkerPool)
+
+// HookSkippedEvent 描述 Hook 已配置但本次未进入执行的原因;run 包不依赖具体记录存储。
+type HookSkippedEvent struct {
+	Slot        string // diagnose | terminal
+	RunID       string
+	FinalStatus string
+	Reason      string
+}
+
+// HookObserver 接收 Hook 未执行事件;实现必须自行 best-effort,不得影响 WorkerPool。
+type HookObserver func(context.Context, HookSkippedEvent)
+
+// WithHookObserver 注入未执行 Hook 的观测回调。
+func WithHookObserver(fn HookObserver) PoolOption {
+	return func(p *WorkerPool) {
+		if fn != nil {
+			p.hookObserver = fn
+		}
+	}
+}
+
+func (p *WorkerPool) observeHookSkipped(e HookSkippedEvent) {
+	if p == nil || p.hookObserver == nil {
+		return
+	}
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[run] hook observer recovered from panic: %v", rec)
+			}
+		}()
+		ctx := context.Background()
+		if p.ctx != nil {
+			ctx = context.WithoutCancel(p.ctx)
+		}
+		p.hookObserver(ctx, e)
+	}()
+}
 
 // WithConcurrency 设置并发上限(<1 时用默认)。
 func WithConcurrency(n int) PoolOption {
@@ -477,6 +517,8 @@ func (p *WorkerPool) execute(runID string) {
 	// (手动诊断仍可在详情页触发;真实失败的 runCtx.Err()==nil 不受影响。)
 	if final == StatusFailed && p.diagnoseHook != nil && runCtx.Err() == nil {
 		p.runDiagnoseHook(runID)
+	} else if final == StatusFailed && p.diagnoseHook != nil {
+		p.observeHookSkipped(HookSkippedEvent{Slot: "diagnose", RunID: runID, FinalStatus: final, Reason: "run_canceled"})
 	}
 
 	// run 落任意终态后触发 best-effort 通知(Story 5.2;已注入钩子时)。绝不阻断 run 终态:
@@ -497,6 +539,7 @@ func (p *WorkerPool) runDiagnoseHook(runID string) {
 		// 取得槽位,继续。
 	default:
 		log.Printf("[run] run %s: auto-diagnose skipped (并发上限 %d 已满);手动诊断仍可用", runID, maxConcurrentDiagnoses)
+		p.observeHookSkipped(HookSkippedEvent{Slot: "diagnose", RunID: runID, FinalStatus: StatusFailed, Reason: "concurrency_limit"})
 		return
 	}
 	p.wg.Add(1)
@@ -523,6 +566,7 @@ func (p *WorkerPool) runNotifyHook(runID, finalStatus string) {
 	case p.notifySem <- struct{}{}:
 	default:
 		log.Printf("[run] run %s: notify skipped (并发上限 %d 已满)", runID, maxConcurrentNotifies)
+		p.observeHookSkipped(HookSkippedEvent{Slot: "terminal", RunID: runID, FinalStatus: finalStatus, Reason: "concurrency_limit"})
 		return
 	}
 	p.wg.Add(1)

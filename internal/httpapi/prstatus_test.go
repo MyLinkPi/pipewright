@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/project"
 	"github.com/huangchengsir/pipewright/internal/prstatus"
 	"github.com/huangchengsir/pipewright/internal/run"
@@ -25,7 +26,7 @@ func (stubProberPR) Probe(_ context.Context, _ /*repoURL*/ string, _ vault.GitAu
 // prStatusHookFixture 起一个把所有平台 API 收编到本地的 httptest server,并装好真 run/project/vault
 // 服务 + 经种子建一个 GitHub 项目(带可 Reveal 的凭据)与一个带 commit 的成功 run。
 // 返回:hits(server 命中计数指针)、runID、projID、project.Service、reporter。
-func prStatusHookFixture(t *testing.T) (*int32, string, string, project.Service, *prstatus.Reporter, run.Service, vault.Vault) {
+func prStatusHookFixture(t *testing.T) (*int32, string, string, project.Service, *prstatus.Reporter, run.Service, vault.Vault, *hookinvocation.Store) {
 	t.Helper()
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -68,18 +69,22 @@ func prStatusHookFixture(t *testing.T) (*int32, string, string, project.Service,
 	}
 
 	reporter := prstatus.NewReporter(srv.Client()).WithBaseURLs(srv.URL, srv.URL)
-	return &hits, r.ID, projID, projSvc, reporter, runSvc, v
+	return &hits, r.ID, projID, projSvc, reporter, runSvc, v, hookinvocation.NewStore(st.DB)
 }
 
 // TestPRStatusHookGatedByProjectFlag 断言:flag 关 + 无全局强开 → 不回写;flag 开 → 回写。
 func TestPRStatusHookGatedByProjectFlag(t *testing.T) {
-	hits, runID, _, projSvc, reporter, runSvc, v := prStatusHookFixture(t)
+	hits, runID, _, projSvc, reporter, runSvc, v, hookStore := prStatusHookFixture(t)
 
-	// 1) flag 关 + globalOverride=false → 不应命中平台 API。
-	hook := NewPRStatusHook(runSvc, projSvc, v, reporter, func(context.Context) string { return "https://pw.example.com" }, false)
+	// 1) flag 关 + globalOverride=false → 不应命中平台 API,但留下明确跳过原因。
+	hook := NewPRStatusHook(runSvc, projSvc, v, reporter, func(context.Context) string { return "https://pw.example.com" }, false, hookStore)
 	hook(context.Background(), runID, run.StatusSuccess)
 	if got := atomic.LoadInt32(hits); got != 0 {
 		t.Fatalf("flag 关 + 无全局强开应跳过回写, 但平台 API 被命中 %d 次", got)
+	}
+	skipped, err := hookStore.List(context.Background(), hookinvocation.ListFilter{ProjectID: "proj-prstatus", Type: hookinvocation.TypeRunPRStatus})
+	if err != nil || len(skipped.Items) != 1 || skipped.Items[0].Status != hookinvocation.StatusSkipped || skipped.Items[0].Context["skipReason"] != "project_disabled" {
+		t.Fatalf("expected project_disabled invocation, got %#v, %v", skipped, err)
 	}
 
 	// 2) 开启每项目 PR 状态开关 → 应命中平台 API 一次。
@@ -91,11 +96,15 @@ func TestPRStatusHookGatedByProjectFlag(t *testing.T) {
 	if got := atomic.LoadInt32(hits); got != 1 {
 		t.Fatalf("flag 开后应回写一次, 平台 API 命中 = %d, want 1", got)
 	}
+	records, err := hookStore.List(context.Background(), hookinvocation.ListFilter{ProjectID: "proj-prstatus", Type: hookinvocation.TypeRunPRStatus})
+	if err != nil || len(records.Items) != 2 || records.Items[0].Status != hookinvocation.StatusSuccess {
+		t.Fatalf("expected success invocation after enabling flag, got %#v, %v", records, err)
+	}
 }
 
 // TestPRStatusHookGlobalOverride 断言:flag 关但 globalOverride=true → 仍回写(向后兼容全局强开)。
 func TestPRStatusHookGlobalOverride(t *testing.T) {
-	hits, runID, _, projSvc, reporter, runSvc, v := prStatusHookFixture(t)
+	hits, runID, _, projSvc, reporter, runSvc, v, _ := prStatusHookFixture(t)
 
 	// flag 默认关,但全局强开 → 应命中平台 API。
 	hook := NewPRStatusHook(runSvc, projSvc, v, reporter, func(context.Context) string { return "https://pw.example.com" }, true)

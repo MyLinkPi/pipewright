@@ -46,6 +46,8 @@ func TestMemberAllowed(t *testing.T) {
 		{http.MethodDelete, "/api/account/sessions/abc"},
 		{http.MethodGet, "/api/projects"},
 		{http.MethodGet, "/api/projects/p1/parameters"},
+		{http.MethodGet, "/api/projects/p1/hooks"},
+		{http.MethodGet, "/api/projects/p1/hooks/h1"},
 		{http.MethodPost, "/api/projects/p1/runs"},
 		{http.MethodGet, "/api/runs"},
 		{http.MethodGet, "/api/runs/r1"},

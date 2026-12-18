@@ -13,6 +13,7 @@ import (
 
 	"github.com/huangchengsir/pipewright/internal/artifactstore"
 	"github.com/huangchengsir/pipewright/internal/deploy"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/notify"
 	"github.com/huangchengsir/pipewright/internal/pipeline"
@@ -117,6 +118,8 @@ type Builder struct {
 	aiInfra     aiTestInfra
 	aiContainer aiTestContainerCLI
 	aiHTTP      *http.Client
+	// hookRecorder 记录阶段 post 等真实执行点;nil = 不记录,行为不变。
+	hookRecorder hookinvocation.Recorder
 }
 
 // buildCacheStore 抽象「按 key 恢复/保存工作区缓存路径」的能力(便于 fake 单测注入)。
@@ -151,6 +154,11 @@ type stageObjectUploader interface {
 
 // BuilderOption 配置 Builder(测试注入 fake driver/cloner)。
 type BuilderOption func(*Builder)
+
+// WithHookRecorder 注入流水线 Hook 调用记录器(只观测,不影响执行)。
+func WithHookRecorder(r hookinvocation.Recorder) BuilderOption {
+	return func(b *Builder) { b.hookRecorder = r }
+}
 
 // WithDriver 注入 Driver(测试用 fake;生产由 NewBuilder 探测)。
 func WithDriver(d Driver) BuilderOption {

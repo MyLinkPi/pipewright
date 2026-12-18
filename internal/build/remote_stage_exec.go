@@ -549,7 +549,7 @@ func (b *Builder) runMixedNode(
 	case isPushImageJob(jb.Type):
 		err = b.runPushImageJob(ctx, jrep, jb, r, settings)
 	case strings.TrimSpace(jb.Type) == "notify":
-		b.runNotifyJob(ctx, jrep, jb, r)
+		b.runNotifyJobForStage(ctx, jrep, jb, r, stage)
 	case isObjectUploadJob(jb.Type):
 		err = b.runOssUploadJob(ctx, jrep, jb, r)
 	case isAITestJob(jb.Type):
@@ -592,11 +592,13 @@ func (b *Builder) runLiftedStagePost(ctx context.Context, r *run.Run, stage pipe
 	proj, settings, perr := b.resolve(pctx, r)
 	if perr != nil {
 		_ = rep.Log(pctx, streamError, "阶段后置步骤:无法加载项目构建配置,跳过:"+perr.Error())
+		b.skipStagePost(pctx, r, stage, stageFailed, "project_config_unavailable")
 		return
 	}
 	ws, _, cleanup, err := b.cloneJobWorkspace(pctx, r, proj, rep)
 	if err != nil {
 		_ = rep.Log(pctx, streamError, "阶段后置步骤:工作区不可用,跳过")
+		b.skipStagePost(pctx, r, stage, stageFailed, "workspace_unavailable")
 		return
 	}
 	defer cleanup()

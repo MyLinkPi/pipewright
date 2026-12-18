@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/huangchengsir/pipewright/internal/dagrun"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/pipeline"
 	"github.com/huangchengsir/pipewright/internal/pushsource"
@@ -306,19 +307,28 @@ func (b *Builder) runMeshPushJob(ctx context.Context, rep dagrun.StageReporter, 
 
 // runMeshTriggerJob 执行 mesh_trigger:对对端项目建运行(explicit=显式项目 id;
 // origin=按本项目的对应关系寻址,即推送到对方的那份)→ 可选等待完成并回流日志/状态。
-func (b *Builder) runMeshTriggerJob(ctx context.Context, rep dagrun.StageReporter, jb pipeline.Job, r *run.Run) error {
+func (b *Builder) runMeshTriggerJob(ctx context.Context, rep dagrun.StageReporter, jb pipeline.Job, r *run.Run, stage pipeline.Stage) error {
+	input := hookinvocation.Input{
+		Type: hookinvocation.TypeMeshTrigger, ProjectID: r.ProjectID, RunID: r.ID,
+		StageID: stage.ID, StageName: stage.Name, JobID: jb.ID,
+		CorrelationID: r.ID + ":" + jb.ID,
+		Context:       map[string]any{"direction": "outbound", "jobName": jb.Name},
+	}
 	if b.meshClient == nil || b.meshPeers == nil {
 		_ = rep.Log(ctx, streamError, "集群触发节点「"+jb.Name+"」:集群依赖未装配")
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "mesh_dependency_unavailable")
 		return ErrBuildFailed
 	}
 	nodeID := strings.TrimSpace(cfgString(jb.Config, "node"))
 	if nodeID == "" {
 		_ = rep.Log(ctx, streamError, "集群触发节点「"+jb.Name+"」:未指定目标节点")
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "target_node_missing")
 		return ErrBuildFailed
 	}
 	peer, err := b.meshPeers.GetPeer(ctx, nodeID)
 	if errors.Is(err, mesh.ErrNotFound) || peer == nil {
 		_ = rep.Log(ctx, streamError, "集群触发节点「"+jb.Name+"」:目标节点不存在(节点表未登记)")
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "target_node_not_found")
 		return ErrBuildFailed
 	}
 
@@ -349,16 +359,37 @@ func (b *Builder) runMeshTriggerJob(ctx context.Context, rep dagrun.StageReporte
 		pid := strings.TrimSpace(cfgString(jb.Config, "project"))
 		if pid == "" {
 			_ = rep.Log(ctx, streamError, "集群触发节点「"+jb.Name+"」:未指定对方项目")
+			hookinvocation.Skip(ctx, b.hookRecorder, input, "target_project_missing")
 			return ErrBuildFailed
 		}
 		path = "/api/mesh/projects/" + pid + "/runs"
 	}
 
+	input.Context["peerNode"] = peer.NodeID
+	input.Context["peerName"] = peerDisplayName(peer)
+	input.Context["targetMode"] = strings.TrimSpace(cfgString(jb.Config, "targetMode"))
+	wait := true
+	if raw, ok := jb.Config["waitForCompletion"].(bool); ok {
+		wait = raw
+	}
+	input.Context["waitForCompletion"] = wait
+	paramKeys := make([]string, 0, len(params))
+	for k := range params {
+		paramKeys = append(paramKeys, k)
+	}
+	input.Request = map[string]any{"path": path, "paramKeys": paramKeys, "revision": body.Revision}
+	inv := hookinvocation.Begin(ctx, b.hookRecorder, input)
 	var result mesh.RunTriggerResult
 	if err := b.meshClient.Do(ctx, peer, "POST", path, body, &result); err != nil {
 		_ = rep.Log(ctx, streamError, "触发对方运行失败:"+meshPeerErrText(err))
+		if errors.Is(err, mesh.ErrPeerUnreachable) {
+			inv.Finish(ctx, hookinvocation.StatusUnknown, map[string]any{"remoteStatus": "unknown"}, err.Error())
+		} else {
+			inv.Fail(ctx, err, map[string]any{"remoteStatus": "unknown"})
+		}
 		return ErrBuildFailed
 	}
+	response := map[string]any{"accepted": true, "remoteRunId": result.RunID, "remoteStatus": "unknown", "waitForCompletion": wait}
 	deep := peer.DeepURL() + result.RunPath
 	paramNote := ""
 	if len(params) > 0 {
@@ -367,14 +398,18 @@ func (b *Builder) runMeshTriggerJob(ctx context.Context, rep dagrun.StageReporte
 	_ = rep.Log(ctx, streamStdout, fmt.Sprintf("· 已触发节点 %s 的运行 %s%s:%s",
 		peerDisplayName(peer), result.RunID, paramNote, deep))
 
-	wait := true
-	if raw, ok := jb.Config["waitForCompletion"].(bool); ok {
-		wait = raw
-	}
 	if !wait {
+		inv.Succeed(ctx, response)
 		return nil
 	}
-	return b.awaitMeshRun(ctx, rep, jb, peer, result.RunID, deep)
+	if err := b.awaitMeshRun(ctx, rep, jb, peer, result.RunID, deep); err != nil {
+		response["remoteStatus"] = "unknown"
+		inv.Fail(ctx, err, response)
+		return err
+	}
+	response["remoteStatus"] = run.StatusSuccess
+	inv.Succeed(ctx, response)
+	return nil
 }
 
 // awaitMeshRun 订阅对端运行 SSE,把状态/日志回流到本节点;终态映射成败。

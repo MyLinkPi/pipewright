@@ -15,6 +15,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/dag"
 	"github.com/huangchengsir/pipewright/internal/dagrun"
 	"github.com/huangchengsir/pipewright/internal/deploy"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/notify"
 	"github.com/huangchengsir/pipewright/internal/pipeline"
 	"github.com/huangchengsir/pipewright/internal/project"
@@ -433,7 +434,7 @@ func NewStageExecutor(b *Builder, reportSink TestReportSink) dagrun.StageExecuto
 				if isMeshPushJob(jb.Type) {
 					err = b.runMeshPushJob(ctx, jrep, jb, r)
 				} else {
-					err = b.runMeshTriggerJob(ctx, jrep, jb, r)
+					err = b.runMeshTriggerJob(ctx, jrep, jb, r, stage)
 				}
 				if err != nil {
 					_ = rep.JobDone(ctx, jb.ID, run.StepFailed)
@@ -496,7 +497,7 @@ func NewStageExecutor(b *Builder, reportSink TestReportSink) dagrun.StageExecuto
 					return run.ErrCanceled
 				}
 				_ = rep.JobRunning(ctx, jb.ID)
-				b.runNotifyJob(ctx, rep.JobReporter(jb.ID), jb, r)
+				b.runNotifyJobForStage(ctx, rep.JobReporter(jb.ID), jb, r, stage)
 				_ = rep.JobDone(ctx, jb.ID, run.StepSuccess)
 			}
 
@@ -621,7 +622,7 @@ func (b *Builder) runStageJobsDAG(
 			case isPushImageJob(jb.Type):
 				return b.runPushImageJob(ctx, jrep, jb, r, settings)
 			case strings.TrimSpace(jb.Type) == "notify":
-				b.runNotifyJob(ctx, jrep, jb, r)
+				b.runNotifyJobForStage(ctx, jrep, jb, r, stage)
 				return nil
 			case isObjectUploadJob(jb.Type):
 				return b.runOssUploadJob(ctx, jrep, jb, r)
@@ -634,7 +635,7 @@ func (b *Builder) runStageJobsDAG(
 			case isMeshPushJob(jb.Type):
 				return b.runMeshPushJob(ctx, jrep, jb, r)
 			case isMeshTriggerJob(jb.Type):
-				return b.runMeshTriggerJob(ctx, jrep, jb, r)
+				return b.runMeshTriggerJob(ctx, jrep, jb, r, stage)
 			case isWaitJob(jb.Type):
 				// 等待节点:被手动跳过 → 哨兵(调用方转 skipped、非失败);到时/失败原样透出。
 				skipped, werr := b.runWaitJob(ctx, rep, jrep, jb, r.ID, stage.Name)
@@ -999,18 +1000,31 @@ func probeStatus(ok bool) string {
 // 为上游节点;未配则沿用运行状态——内联节点执行时恒 running)。
 // best-effort:通知失败只记日志、不令阶段失败(与终态通知钩子一致)。
 func (b *Builder) runNotifyJob(ctx context.Context, rep dagrun.StageReporter, jb pipeline.Job, r *run.Run) {
+	b.runNotifyJobForStage(ctx, rep, jb, r, pipeline.Stage{})
+}
+
+func (b *Builder) runNotifyJobForStage(ctx context.Context, rep dagrun.StageReporter, jb pipeline.Job, r *run.Run, stage pipeline.Stage) {
+	input := hookinvocation.Input{
+		Type: hookinvocation.TypeStageNotify, ProjectID: r.ProjectID, RunID: r.ID,
+		StageID: stage.ID, StageName: stage.Name, JobID: jb.ID,
+		Context: map[string]any{"jobName": jb.Name},
+	}
 	if b.notifier == nil {
 		_ = rep.Log(ctx, streamStdout, "· 通知节点:通知服务未注入,跳过")
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "notifier_unavailable")
 		return
 	}
 	chRef := cfgString(jb.Config, "channel")
 	if chRef == "" {
 		_ = rep.Log(ctx, streamStdout, "· 通知节点:未配渠道,跳过")
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "channel_missing")
 		return
 	}
 	chID, chName := b.resolveChannel(ctx, chRef)
 	if chID == "" {
 		_ = rep.Log(ctx, streamError, "通知节点:找不到渠道「"+chRef+"」,跳过")
+		input.Request = map[string]any{"channelRef": chRef}
+		hookinvocation.Skip(ctx, b.hookRecorder, input, "channel_not_found")
 		return
 	}
 	commit := strings.TrimSpace(r.Trigger.Commit)
@@ -1062,9 +1076,32 @@ func (b *Builder) runNotifyJob(ctx context.Context, rep dagrun.StageReporter, jb
 			payload.Body = notify.RenderText(bodyTpl, vars)
 		}
 	}
-	if err := b.notifier.SendVia(ctx, chID, payload); err != nil {
+	input.Request = map[string]any{
+		"channelId": chID, "channelName": chName, "channelRef": chRef,
+		"statusFrom": statusFrom, "status": status,
+		"customTemplate": titleTpl != "" || bodyTpl != "",
+	}
+	inv := hookinvocation.Begin(ctx, b.hookRecorder, input)
+	if detailed, ok := b.notifier.(interface {
+		SendViaDetailed(context.Context, string, notify.Payload) (string, error)
+	}); ok {
+		status, serr := detailed.SendViaDetailed(ctx, chID, payload)
+		if serr != nil {
+			_ = rep.Log(ctx, streamError, "通知发送失败(best-effort):"+serr.Error())
+			inv.Fail(ctx, serr, map[string]any{"channelId": chID})
+			return
+		}
+		if status == "skipped" {
+			inv.Finish(ctx, hookinvocation.StatusSkipped, map[string]any{"channelId": chID, "reason": "channel_disabled"}, "")
+		} else {
+			inv.Succeed(ctx, map[string]any{"channelId": chID})
+		}
+	} else if err := b.notifier.SendVia(ctx, chID, payload); err != nil {
 		_ = rep.Log(ctx, streamError, "通知发送失败(best-effort):"+err.Error())
+		inv.Fail(ctx, err, map[string]any{"channelId": chID, "deliveryResultAvailable": false})
 		return
+	} else {
+		inv.Succeed(ctx, map[string]any{"channelId": chID, "deliveryResultAvailable": false})
 	}
 	_ = rep.Log(ctx, streamStdout, "· 已发通知 → 渠道「"+chName+"」")
 }

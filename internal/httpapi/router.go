@@ -39,6 +39,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/dnsprovider"
 	"github.com/huangchengsir/pipewright/internal/fileadmin"
 	"github.com/huangchengsir/pipewright/internal/firewall"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/i18n"
 	"github.com/huangchengsir/pipewright/internal/identity"
 	"github.com/huangchengsir/pipewright/internal/labels"
@@ -107,6 +108,7 @@ type options struct {
 	feedback             run.FeedbackService
 	secretSource         *RunSecretSource
 	receiver             *trigger.Receiver
+	hookInvocations      *hookinvocation.Store
 	webhookForwarder     *WebhookForwarder
 	audit                audit.Recorder
 	account              accountService
@@ -370,6 +372,11 @@ func WithRuns(s run.Service, sub runSubscriber) Option {
 		o.runs = s
 		o.runSub = sub
 	}
+}
+
+// WithHookInvocations 注入项目级 Hook 调用记录查询服务。
+func WithHookInvocations(s *hookinvocation.Store) Option {
+	return func(o *options) { o.hookInvocations = s }
 }
 
 // WithDiagnosisFeedback 注入诊断反馈服务(Story 7.5;FR-26),挂载
@@ -963,6 +970,10 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 		// GET 过 auth;PUT 为写方法,过 auth + CSRF。
 		ar.Get("/projects/{id}/chain", makeGetChainHandler(o.chain))
 		ar.Put("/projects/{id}/chain", makeSaveChainHandler(o.chain))
+
+		// 项目级 Hook 调用记录(只读):管理员和项目成员可查;详情强制 id+project_id 防跨项目读取。
+		ar.Get("/projects/{id}/hooks", makeListHookInvocationsHandler(o.hookInvocations, p))
+		ar.Get("/projects/{id}/hooks/{invocationId}", makeGetHookInvocationHandler(o.hookInvocations, p))
 
 		// 流水线编排配置(Story 2.2)。pl 为 nil 时 handler 返回 503。
 		// 与 /projects/{id}/trigger 同在 {id} 路由组内并存(不会被 /projects/{id} 吞)。

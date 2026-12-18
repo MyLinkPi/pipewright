@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/huangchengsir/pipewright/internal/audit"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/mesh"
 	"github.com/huangchengsir/pipewright/internal/project"
 	"github.com/huangchengsir/pipewright/internal/pushsource"
@@ -56,6 +57,8 @@ type meshDeps struct {
 	// webhookReceiver 处理经集群转发的 webhook 投递(/api/mesh/webhooks/{token} 的数据源;
 	// trigger.Receiver;nil = 端点 503 降级)。装配层经 NewMeshDeps 注入。
 	webhookReceiver *trigger.Receiver
+	// hookInvocations 记录集群入站触发的逐次调用(可选)。
+	hookInvocations *hookinvocation.Store
 	// catalogSrc 提供本端服务目录(跨环境转发;/api/mesh/servicereg/catalog 的数据源;
 	// servicereg.Service 满足;nil = 端点 503 降级)。装配层经 WithServiceCatalog 注入。
 	catalogSrc meshCatalogSource
@@ -210,7 +213,7 @@ func makeMeshWebhookHandler(d meshDeps) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "bad_request", "请求体过大或读取失败")
 			return
 		}
-		res, err := d.webhookReceiver.Handle(r.Context(), webhookDelivery(token, r.Header, body))
+		res, err := d.webhookReceiver.Handle(r.Context(), webhookDeliveryFromRequest(token, r, body, "mesh"))
 		writeWebhookResult(w, res, err)
 	}
 }
@@ -372,6 +375,10 @@ func triggerMeshRun(w http.ResponseWriter, r *http.Request, d meshDeps, projectI
 		Actor    string            `json:"actor"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+		hookinvocation.Skip(r.Context(), d.hookInvocations, hookinvocation.Input{
+			Type: hookinvocation.TypeMeshTrigger, ProjectID: projectID,
+			Context: map[string]any{"direction": "inbound"},
+		}, "invalid_body")
 		writeError(w, http.StatusBadRequest, "invalid_body", "请求体不是合法 JSON")
 		return
 	}
@@ -391,15 +398,27 @@ func triggerMeshRun(w http.ResponseWriter, r *http.Request, d meshDeps, projectI
 			actor = caller
 		}
 	}
+	paramKeys := make([]string, 0, len(params))
+	for k := range params {
+		paramKeys = append(paramKeys, k)
+	}
+	inv := hookinvocation.Begin(r.Context(), d.hookInvocations, hookinvocation.Input{
+		Type: hookinvocation.TypeMeshTrigger, ProjectID: projectID,
+		Context: map[string]any{"direction": "inbound", "peerNode": caller, "actor": actor},
+		Request: map[string]any{"paramKeys": paramKeys, "revision": body.Revision},
+	})
 	rn, err := d.runs.Create(r.Context(), projectID, run.Trigger{
 		Type:   run.TriggerMesh,
 		Actor:  "mesh:" + actor,
 		Params: params,
 	})
 	if err != nil {
+		inv.Fail(r.Context(), err, map[string]any{"accepted": false})
 		writeRunError(w, err)
 		return
 	}
+	inv.SetRunID(r.Context(), rn.ID)
+	inv.Succeed(r.Context(), map[string]any{"accepted": true, "runId": rn.ID, "runStatus": rn.Status})
 	recordAudit(r.Context(), d.audit, audit.Entry{
 		Actor:      "mesh:" + actor,
 		Action:     "run_trigger_mesh",

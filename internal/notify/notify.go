@@ -468,6 +468,21 @@ func (s *service) SendVia(ctx context.Context, channelID string, payload Payload
 	return s.deliver(ctx, ch, sealed, payload)
 }
 
+// SendViaDetailed 与 SendVia 相同,但额外返回 success/skipped/failed,供调用调试记录真实投递结果。
+func (s *service) SendViaDetailed(ctx context.Context, channelID string, payload Payload) (string, error) {
+	ch, sealed, err := s.load(ctx, channelID)
+	if err != nil {
+		return "failed", err
+	}
+	if !ch.Enabled {
+		return "skipped", nil
+	}
+	if err := s.deliver(ctx, ch, sealed, payload); err != nil {
+		return "failed", err
+	}
+	return "success", nil
+}
+
 // deliver 按 type 分派投递(webhook/email 实现;其余 not_implemented 人读)。
 // 返回人读错误(绝无敏感字段明文)。需 sealed(敏感字段密文)时在各 notifier 内解密、用完即弃。
 func (s *service) deliver(ctx context.Context, ch *Channel, sealed []byte, payload Payload) error {

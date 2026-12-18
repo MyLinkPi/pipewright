@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/huangchengsir/pipewright/internal/approval"
 	"github.com/huangchengsir/pipewright/internal/audit"
 	"github.com/huangchengsir/pipewright/internal/dagrun"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/pipeline"
 	"github.com/huangchengsir/pipewright/internal/run"
 )
@@ -33,8 +35,32 @@ type ApprovalNotifier func(ctx context.Context, projectID, projectName, runID, s
 // NewApprovalGate 构造注入 dagrun 的审批门 hook(供 main 装配)。
 // notifier 非 nil 时,在 run 进入 waiting_approval 后被 best-effort 调用(发「需要审批」通知 +
 // 签名审批链接);为 nil(或签名/PUBLIC_URL 未配)则不发通知,门行为不变。
-func NewApprovalGate(runs run.Service, coord *approval.Coordinator, store *approval.Store, notifier ApprovalNotifier) dagrun.GateFunc {
-	return func(ctx context.Context, r *run.Run, stage pipeline.Stage) (bool, error) {
+func NewApprovalGate(runs run.Service, coord *approval.Coordinator, store *approval.Store, notifier ApprovalNotifier, recorders ...hookinvocation.Recorder) dagrun.GateFunc {
+	var recorder hookinvocation.Recorder
+	if len(recorders) > 0 {
+		recorder = recorders[0]
+	}
+	return func(ctx context.Context, r *run.Run, stage pipeline.Stage) (approved bool, err error) {
+		inv := hookinvocation.Begin(ctx, recorder, hookinvocation.Input{
+			Type: hookinvocation.TypeApprovalGate, ProjectID: r.ProjectID, RunID: r.ID,
+			StageID: stage.ID, StageName: stage.Name,
+			Context: map[string]any{"timeout": defaultGateTimeout.String()},
+			Request: map[string]any{"stageId": stage.ID, "stageName": stage.Name},
+		})
+		defer func() {
+			if rec := recover(); rec != nil {
+				inv.Fail(context.WithoutCancel(ctx), fmt.Errorf("approval gate panic: %v", rec), nil)
+				panic(rec)
+			}
+			switch {
+			case err != nil && errors.Is(err, run.ErrGateRejected):
+				inv.Succeed(context.WithoutCancel(ctx), map[string]any{"approved": false, "reason": "rejected_or_timeout"})
+			case err != nil:
+				inv.Fail(context.WithoutCancel(ctx), err, map[string]any{"approved": false, "reason": "gate_failed"})
+			default:
+				inv.Succeed(context.WithoutCancel(ctx), map[string]any{"approved": approved})
+			}
+		}()
 		key := approval.Key(r.ID, stage.ID)
 		_ = store.CreatePending(ctx, r.ID, stage.ID, stage.Name)
 		ch := coord.Wait(key)
@@ -52,9 +78,8 @@ func NewApprovalGate(runs run.Service, coord *approval.Coordinator, store *appro
 		}
 
 		var (
-			approved bool
-			status   = approval.StatusRejected
-			by       string
+			status = approval.StatusRejected
+			by     string
 		)
 		select {
 		case d := <-ch:

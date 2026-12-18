@@ -1,0 +1,123 @@
+export default {
+  // ─── Entry (TriggersPanel webhook card / standalone triggers page) ──────
+  entryButton: 'Hook Calls',
+  entryAria: 'View hook invocation records',
+
+  // ─── Panel ──────────────────────────────────────────────────────────────
+  panelTitle: 'Hook Calls',
+  panelSub: 'Execution history of webhook receives, stage hooks and run notifications',
+  filterTypeAria: 'Filter by type',
+  filterStatusAria: 'Filter by status',
+  filterRunIdLabel: 'Run',
+  filterRunIdPlaceholder: 'Filter by run ID',
+  filterRunIdAria: 'Filter by run ID',
+  filterAll: 'All',
+  refresh: 'Refresh',
+  refreshing: 'Refreshing…',
+  loading: 'Loading…',
+  loadFailed: 'Failed to load hook calls. Please try again later.',
+  loadFailedStatus: 'Failed to load hook calls ({status})',
+  retry: 'Retry',
+  empty: 'No hook calls yet',
+  emptyHint: 'Records appear here after a pipeline runs or a hook executes.',
+  loadMore: 'Load earlier records',
+  noMore: 'Reached the earliest record',
+  loadedCount: '{n} loaded',
+  autoRefreshHint: 'Auto-refreshes every 5s while the panel is visible',
+  pollFailedHint: 'Background refresh failed; it will retry next cycle.',
+
+  // ─── Table ──────────────────────────────────────────────────────────────
+  colTime: 'Time',
+  colType: 'Type',
+  colStatus: 'Status',
+  colStage: 'Stage / Job',
+  colRun: 'Run',
+  colDuration: 'Duration',
+  colBody: 'Body',
+  noValue: '—',
+  runLinkAria: 'Open run {id}',
+  openDetailAria: 'View call details',
+  bodyTruncated: 'Truncated',
+
+  // ─── Status enum (frozen six-state contract) ────────────────────────────
+  statuses: {
+    running: 'Running',
+    success: 'Success',
+    failed: 'Failed',
+    partial_failed: 'Partial failure',
+    skipped: 'Skipped',
+    unknown: 'Unknown',
+  },
+
+  // ─── Type enum (frozen 14-type contract; nesting mirrors dotted names) ──
+  types: {
+    webhook: {
+      receive: 'Webhook receive',
+    },
+    stage: {
+      post: 'Stage post hook',
+      notify: 'Stage notify',
+    },
+    run: {
+      'terminal': {
+        dispatch: 'Run terminal dispatch',
+      },
+      notify: 'Run notify',
+      pr_status: 'PR status write-back',
+      chain: 'Downstream chain trigger',
+      diagnose: 'Run diagnosis',
+    },
+    notification: {
+      delivery: 'Notification delivery',
+    },
+    deploy: {
+      diagnose: 'Deploy diagnosis',
+    },
+    approval: {
+      gate: 'Approval gate',
+      notify: 'Approval notify',
+    },
+    mesh: {
+      trigger: 'Mesh forwarded trigger',
+      shared_build: 'Mesh shared build',
+    },
+  },
+
+  // ─── Detail drawer ──────────────────────────────────────────────────────
+  drawerAria: 'Hook call details',
+  closeAria: 'Close details',
+  copyId: 'Copy ID',
+  copied: 'Copied',
+  sectionMeta: 'Details',
+  metaId: 'Invocation ID',
+  metaParent: 'Parent call',
+  parentLink: 'View parent call',
+  metaRun: 'Linked run',
+  viewRun: 'View run',
+  metaStage: 'Stage',
+  metaJob: 'Job',
+  metaCorrelation: 'Correlation ID',
+  metaAttempt: 'Attempt',
+  metaStartedAt: 'Started at',
+  metaFinishedAt: 'Finished at',
+  metaDuration: 'Duration',
+  metaBodySize: 'Body size',
+  sectionError: 'Error',
+  sectionContext: 'Context',
+  sectionRequest: 'Request',
+  sectionResponse: 'Response',
+  sectionHeaders: 'Headers (masked)',
+  headersEmpty: 'No headers',
+  sectionRawBody: 'Raw body',
+  rawBodyBase64Note: 'Non-text body shown as Base64 (encoding: {encoding}).',
+  truncatedBadge: 'Truncated',
+  truncatedHint: 'The body exceeded the stored limit and only its head was kept; the size above is the full pre-truncation byte count.',
+  copyJson: 'Copy JSON',
+  copyRawBody: 'Copy body',
+  copyIdShort: 'Copy',
+  sectionChildren: 'Child calls ({n})',
+  childrenEmpty: 'No child calls',
+  childOpenAria: 'View child call {id}',
+  drawerLoadFailed: 'Failed to load call details. Please try again later.',
+  drawerLoadFailedStatus: 'Failed to load call details ({status})',
+}

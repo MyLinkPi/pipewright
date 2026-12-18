@@ -5,14 +5,20 @@
  * This wrapper preserves the original route for existing links/bookmarks.
  */
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import TriggersPanel from '../components/TriggersPanel.vue'
 import RunnerPanel from '../components/RunnerPanel.vue'
 
 const route = useRoute()
+const router = useRouter()
 const { t } = useI18n()
 const projectId = computed(() => route.params.id as string)
+
+/** Webhook 卡片「调用记录」入口:跳流水线编辑器的 hooks tab 深链。 */
+function openHookCalls(): void {
+  void router.push({ path: `/projects/${projectId.value}/pipeline`, query: { tab: 'hooks' } })
+}
 </script>
 
 <template>
@@ -30,7 +36,7 @@ const projectId = computed(() => route.params.id as string)
       </div>
     </header>
 
-    <TriggersPanel :project-id="projectId" />
+    <TriggersPanel :project-id="projectId" @open-hooks="openHookCalls" />
 
     <!-- 构建 runner(构建机池项目默认;从 TriggersPanel 迁出,构建配置归构建配置) -->
     <RunnerPanel :project-id="projectId" />

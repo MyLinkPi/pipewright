@@ -74,6 +74,15 @@ func webhookDelivery(token string, h http.Header, body []byte) trigger.Delivery 
 	}
 }
 
+// webhookDeliveryFromRequest 补充只用于调试的请求元数据;签名/token 头由记录器统一脱敏。
+func webhookDeliveryFromRequest(token string, r *http.Request, body []byte, source string) trigger.Delivery {
+	d := webhookDelivery(token, r.Header, body)
+	d.Headers = r.Header.Clone()
+	d.Source = source
+	d.RemoteAddr = clientIP(r)
+	return d
+}
+
 // writeWebhookResult 写回 Receiver.Handle 的结果(公网入口与集群转发入口共用)。
 // 验签失败 → 401(不创建);命中 → 200 {accepted:true,runId};否则 200 {accepted:false,ignored}。
 // 绝不回显密钥明文/密文;错误体永不含 secret。
@@ -117,7 +126,7 @@ func makeWebhookHandler(rc *trigger.Receiver, fwd *WebhookForwarder) http.Handle
 			return
 		}
 
-		res, err := rc.Handle(r.Context(), webhookDelivery(token, r.Header, body))
+		res, err := rc.Handle(r.Context(), webhookDeliveryFromRequest(token, r, body, "public"))
 		if errors.Is(err, trigger.ErrTokenNotFound) {
 			// token 不属于本环境:先尝试集群转发(命中即已写响应)。
 			if relayWebhookToMesh(w, fwd, r, token, body) {

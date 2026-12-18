@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/notify"
 	"github.com/huangchengsir/pipewright/internal/run"
 	"github.com/huangchengsir/pipewright/internal/store"
@@ -65,9 +66,10 @@ func TestNotifyHookEndToEndWebhook(t *testing.T) {
 
 	// run 服务 + worker pool,注入 NotifyHook(被测装配)。
 	runSvc := run.New(st.DB)
+	hookStore := hookinvocation.NewStore(st.DB)
 	pool := run.NewWorkerPool(runSvc,
 		run.WithRunner(&branchFailRunner{}),
-		run.WithNotifyHook(NewNotifyHook(runSvc, notifySvc, nil)),
+		run.WithNotifyHook(NewNotifyHook(runSvc, notifySvc, nil, hookStore)),
 	)
 	pool.Start()
 	t.Cleanup(func() { pool.Stop(context.Background()) })
@@ -136,6 +138,33 @@ func TestNotifyHookEndToEndWebhook(t *testing.T) {
 	}
 	if !strings.Contains(got, "failed") {
 		t.Fatalf("POST 体应含状态 failed: %s", got)
+	}
+	// 真实路由 + 逐渠道调用记录:父事件路由成功,子 delivery 成功,渠道 id 可追溯。
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		children, err := hookStore.List(context.Background(), hookinvocation.ListFilter{ProjectID: projID, Type: hookinvocation.TypeNotificationDelivery})
+		if err == nil && len(children.Items) == 1 && children.Items[0].Status == hookinvocation.StatusSuccess {
+			detail, derr := hookStore.Get(context.Background(), projID, children.Items[0].ID)
+			if derr != nil || detail.Request["channelId"] != ch.ID {
+				t.Fatalf("delivery detail = %#v, %v; want channelId %s", detail, derr, ch.ID)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("notification delivery invocation not recorded: %#v, %v", children, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	parents, err := hookStore.List(context.Background(), hookinvocation.ListFilter{ProjectID: projID, Type: hookinvocation.TypeRunNotify})
+	if err != nil || len(parents.Items) != 2 {
+		t.Fatalf("parent notify invocations = %#v, %v", parents, err)
+	}
+	statuses := map[string]int{}
+	for _, parent := range parents.Items {
+		statuses[parent.Status]++
+	}
+	if statuses[hookinvocation.StatusSuccess] != 1 || statuses[hookinvocation.StatusSkipped] != 1 {
+		t.Fatalf("expected one sent and one no-route parent, got %#v", statuses)
 	}
 }
 

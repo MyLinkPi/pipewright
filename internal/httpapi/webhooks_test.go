@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/huangchengsir/pipewright/internal/auth"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/project"
 	"github.com/huangchengsir/pipewright/internal/run"
 	"github.com/huangchengsir/pipewright/internal/trigger"
@@ -37,11 +38,12 @@ func setupWebhookServer(t *testing.T) (*httptest.Server, *http.Client, string, s
 	pool.Start()
 	t.Cleanup(func() { pool.Stop(context.Background()) })
 
-	receiver := trigger.NewReceiver(st.DB, v, NewRunCreator(rsvc))
+	hookStore := hookinvocation.NewStore(st.DB)
+	receiver := trigger.NewReceiver(st.DB, v, NewRunCreator(rsvc), hookStore)
 
 	srv := httptest.NewServer(New(testWebFSAuth(), svc,
 		WithVault(v), WithProjects(psvc), WithTriggers(tsvc),
-		WithRuns(rsvc, pool), WithWebhooks(receiver)))
+		WithRuns(rsvc, pool), WithWebhooks(receiver), WithHookInvocations(hookStore)))
 	t.Cleanup(srv.Close)
 
 	client := newTestClient(t)

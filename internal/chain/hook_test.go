@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/run"
 )
 
@@ -82,7 +83,7 @@ func TestHookTriggersDownstreamOnSuccess(t *testing.T) {
 	}
 	setRunSuccess(t, db, upRun.ID)
 
-	NewHook(chains, runs, DefaultMaxDepth)(context.Background(), upRun.ID, run.StatusSuccess)
+	NewHook(chains, runs, DefaultMaxDepth, hookinvocation.NewStore(db))(context.Background(), upRun.ID, run.StatusSuccess)
 
 	dRuns := runsForProject(t, db, down)
 	if len(dRuns) != 1 {
@@ -101,6 +102,19 @@ func TestHookTriggersDownstreamOnSuccess(t *testing.T) {
 	if got.Trigger.ChainDepth != 1 {
 		t.Fatalf("下游 chain_depth 应为 1,得 %d", got.Trigger.ChainDepth)
 	}
+	hookStore := hookinvocation.NewStore(db)
+	records, err := hookStore.List(context.Background(), hookinvocation.ListFilter{ProjectID: up, Type: hookinvocation.TypeRunChain})
+	if err != nil || len(records.Items) != 1 || records.Items[0].Status != hookinvocation.StatusSuccess {
+		t.Fatalf("expected one successful chain invocation, got %#v, %v", records, err)
+	}
+	detail, err := hookStore.Get(context.Background(), up, records.Items[0].ID)
+	if err != nil {
+		t.Fatalf("get chain invocation: %v", err)
+	}
+	targets, ok := detail.Response["targets"].([]any)
+	if !ok || len(targets) != 1 || targets[0].(map[string]any)["createdRunId"] != dRuns[0] {
+		t.Fatalf("chain response missing created run: %#v", detail.Response)
+	}
 }
 
 // TestHookOnlyOnSuccess 验证:非 success 终态不触发任何串联。
@@ -113,13 +127,18 @@ func TestHookOnlyOnSuccess(t *testing.T) {
 	_, _ = chains.Save(context.Background(), up, []Target{{DownstreamProjectID: down, Enabled: true}})
 
 	upRun, _ := runs.Create(context.Background(), up, run.Trigger{Type: run.TriggerManual})
-	hook := NewHook(chains, runs, DefaultMaxDepth)
+	hookStore := hookinvocation.NewStore(db)
+	hook := NewHook(chains, runs, DefaultMaxDepth, hookStore)
 	hook(context.Background(), upRun.ID, run.StatusFailed)
 	hook(context.Background(), upRun.ID, run.StatusPartialFailed)
 	hook(context.Background(), upRun.ID, run.StatusRolledBack)
 
 	if n := len(runsForProject(t, db, down)); n != 0 {
 		t.Fatalf("非成功终态不应触发串联,得 %d 个下游运行", n)
+	}
+	records, err := hookStore.List(context.Background(), hookinvocation.ListFilter{ProjectID: up, Type: hookinvocation.TypeRunChain, Status: hookinvocation.StatusSkipped})
+	if err != nil || len(records.Items) != 3 || records.Items[0].Context["skipReason"] != "upstream_not_success" {
+		t.Fatalf("expected three explicit skips, got %#v, %v", records, err)
 	}
 }
 

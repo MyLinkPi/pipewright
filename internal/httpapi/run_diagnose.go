@@ -3,12 +3,14 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/huangchengsir/pipewright/internal/ai"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/mask"
 	"github.com/huangchengsir/pipewright/internal/run"
 )
@@ -163,6 +165,15 @@ func maskerFor(ctx context.Context, src *RunSecretSource, runID string) *mask.Ma
 // 钩子在 run→failed 后被 worker 在独立 goroutine 调用:它「取失败日志 → 脱敏 → ai.Diagnose →
 // 保存」,自带超时(防黑洞 LLM 把 goroutine 挂死);失败仅记日志,**绝不影响 run 终态**。
 func NewDiagnoseHook(runs run.Service, aiSvc ai.Service, secretSrc *RunSecretSource) func(ctx context.Context, runID string) {
+	return newDiagnoseHook(runs, aiSvc, secretSrc, hookinvocation.TypeRunDiagnose, nil)
+}
+
+// NewDiagnoseHookWithSource 构造带调用记录的诊断钩子;deploy 与 run 使用不同 type 区分。
+func NewDiagnoseHookWithSource(runs run.Service, aiSvc ai.Service, secretSrc *RunSecretSource, hookType string, recorder hookinvocation.Recorder) func(ctx context.Context, runID string) {
+	return newDiagnoseHook(runs, aiSvc, secretSrc, hookType, recorder)
+}
+
+func newDiagnoseHook(runs run.Service, aiSvc ai.Service, secretSrc *RunSecretSource, hookType string, recorder hookinvocation.Recorder) func(ctx context.Context, runID string) {
 	return func(ctx context.Context, runID string) {
 		if runs == nil {
 			return
@@ -172,10 +183,35 @@ func NewDiagnoseHook(runs run.Service, aiSvc ai.Service, secretSrc *RunSecretSou
 		// 上调(原 30s 连单轮流式都会掐断);后台 goroutine 不占请求窗,无 UI 等待。
 		hookCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
-		// 自动诊断:仅持久化 ready 结果(persistUnavailable=false),不污染未诊断干净态。
-		if _, err := diagnoseRun(hookCtx, runs, aiSvc, secretSrc, runID, false); err != nil {
-			log.Printf("[diagnose] run %s: auto-diagnose best-effort failed: %v", runID, err)
+		input := hookinvocation.Input{
+			Type: hookType, RunID: runID, ParentID: hookinvocation.ParentID(ctx),
+			Context: map[string]any{"mode": "automatic", "persistUnavailable": false},
+			Request: map[string]any{"source": "run_failure"},
 		}
+		if r, err := runs.Get(hookCtx, runID); err == nil {
+			input.ProjectID = r.ProjectID
+		}
+		inv := hookinvocation.Begin(hookCtx, recorder, input)
+		defer func() {
+			if rec := recover(); rec != nil {
+				inv.Fail(context.WithoutCancel(ctx), fmt.Errorf("diagnose hook panic: %v", rec), nil)
+				panic(rec)
+			}
+		}()
+		// 自动诊断:仅持久化 ready 结果(persistUnavailable=false),不污染未诊断干净态。
+		diag, err := diagnoseRun(hookCtx, runs, aiSvc, secretSrc, runID, false)
+		if err != nil {
+			log.Printf("[diagnose] run %s: auto-diagnose best-effort failed: %v", runID, err)
+			inv.Fail(hookCtx, err, nil)
+			return
+		}
+		response := map[string]any{"persisted": false}
+		if diag != nil {
+			response["diagnosisStatus"] = diag.Status
+			response["reason"] = diag.Reason
+			response["persisted"] = diag.Status == "ready"
+		}
+		inv.Succeed(hookCtx, response)
 	}
 }
 

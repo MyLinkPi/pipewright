@@ -1,6 +1,7 @@
 package trigger
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,9 +15,11 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/store"
 	"github.com/huangchengsir/pipewright/internal/vault"
 )
@@ -120,26 +123,35 @@ type Delivery struct {
 	BodySignature string
 	// Actor 是提供商标签(gitee/github/gitea/gogs),写入运行触发信息的操作人;
 	// 空时回退 "gitee"(历史行为)。
-	Actor   string
+	Actor string
+	// RawBody 是验签与事件解析使用的原始字节。
 	RawBody []byte
+	// Headers/Source/RemoteAddr 只用于调用调试;敏感头由记录器统一脱敏。
+	Headers    map[string][]string
+	Source     string
+	RemoteAddr string
 }
 
 // Receiver 处理 webhook 投递(Gitee / GitHub / Gitea / Gogs):定位项目 → 解密密钥验签 → 解析/匹配 → 去重 → 创建运行。
 // 它复用 trigger 包内部的密钥解密(经 vault.OpenSecret),不经任何对外暴露明文的接口。
 type Receiver struct {
-	db     *sql.DB
-	vault  vault.Vault
-	runner RunCreator
+	db       *sql.DB
+	vault    vault.Vault
+	runner   RunCreator
+	recorder hookinvocation.Recorder
+	// 验签失败调试记录限频:同一 token 每分钟最多保留 30 条,防公开入口灌库。
+	debugMu       sync.Mutex
+	debugWindow   time.Time
+	debugFailures map[string]int
 }
 
-// NewReceiver 构造 webhook 接收器。
-//   - db:经参数化 SQL 触库(读触发配置 + 去重表)。
-//   - v:复用 vault secretbox 解密 webhook 签名密钥;未配置 → 验签不可用(明确拒绝,不 panic)。
-//   - runner:命中后创建运行(run.Service 适配)。
-//
-// 不在此做任何重活(无 init() 副作用)。
-func NewReceiver(db *sql.DB, v vault.Vault, runner RunCreator) *Receiver {
-	return &Receiver{db: db, vault: v, runner: runner}
+// NewReceiver 构造 webhook 接收器;可选 recorder 记录逐次调用调试信息。
+func NewReceiver(db *sql.DB, v vault.Vault, runner RunCreator, recorders ...hookinvocation.Recorder) *Receiver {
+	r := &Receiver{db: db, vault: v, runner: runner}
+	if len(recorders) > 0 {
+		r.recorder = recorders[0]
+	}
+	return r
 }
 
 // Handle 处理一次投递,返回处理结果或错误。
@@ -149,7 +161,14 @@ func NewReceiver(db *sql.DB, v vault.Vault, runner RunCreator) *Receiver {
 //   - 命中 → 创建运行,Result{Accepted:true, RunID:...}。
 func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 	cfg, secret, err := rc.loadForVerify(ctx, d.Token)
+	var inv *hookinvocation.Invocation
+	if cfg != nil {
+		inv = rc.beginDebug(ctx, cfg.ProjectID, d, secret)
+	}
 	if err != nil {
+		if inv != nil {
+			rc.finishUnauthorized(ctx, inv, d.Token, err, map[string]any{"errorCode": webhookErrorCode(err), "httpStatus": webhookErrorStatus(err)})
+		}
 		return nil, err
 	}
 	// 解密后的明文密钥用完即清零(防驻留)。
@@ -157,11 +176,13 @@ func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 
 	mode, ok := verifySignature(d, secret)
 	if !ok {
+		rc.finishUnauthorized(ctx, inv, d.Token, ErrUnauthorized, map[string]any{"errorCode": "unauthorized", "httpStatus": 401, "authMode": mode})
 		return nil, ErrUnauthorized
 	}
 	// 防重放时间窗:签名模式必须带新鲜 timestamp(缺失/超窗 → 401);
 	// 密码/body 签名模式若带 timestamp 也校验(通常不带,缺失则放行)。
 	if !timestampFresh(d.Timestamp, mode) {
+		rc.finishUnauthorized(ctx, inv, d.Token, ErrUnauthorized, map[string]any{"errorCode": "unauthorized", "reason": "stale_timestamp", "httpStatus": 401, "authMode": mode})
 		return nil, ErrUnauthorized
 	}
 
@@ -180,14 +201,23 @@ func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 	// 即无限灌库」——同 delivery 只入一行,重复投递一律 duplicate,不再无界增长。
 	recID, dup, err := rc.claim(ctx, cfg.ProjectID, deliveryKey, d.Event, parsed.Branch, parsed.Commit)
 	if err != nil {
+		inv.Fail(ctx, err, map[string]any{"errorCode": "internal", "httpStatus": 500, "authMode": mode})
 		return nil, err
 	}
+	response := map[string]any{
+		"authMode": mode, "event": d.Event, "branch": parsed.Branch, "commit": parsed.Commit,
+		"deliveryId": d.DeliveryID, "subscribed": subscribed, "httpStatus": 200,
+	}
 	if dup {
+		response["outcome"] = IgnoredDuplicate
+		inv.Finish(ctx, hookinvocation.StatusSkipped, response, "")
 		return &Result{Accepted: false, Ignored: IgnoredDuplicate}, nil
 	}
 
 	if !subscribed {
 		rc.setOutcome(ctx, recID, IgnoredEventNotSubscribed)
+		response["outcome"] = IgnoredEventNotSubscribed
+		inv.Finish(ctx, hookinvocation.StatusSkipped, response, "")
 		return &Result{Accepted: false, Ignored: IgnoredEventNotSubscribed}, nil
 	}
 
@@ -195,6 +225,8 @@ func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 	// 才触发。解析不出引用名(空分支)一律不触发(畸形 payload 防御)。
 	if !matchBranchFilter(parsed.Branch, cfg.BranchFilters) {
 		rc.setOutcome(ctx, recID, IgnoredNoBranchMatch)
+		response["outcome"] = IgnoredNoBranchMatch
+		inv.Finish(ctx, hookinvocation.StatusSkipped, response, "")
 		return &Result{Accepted: false, Ignored: IgnoredNoBranchMatch}, nil
 	}
 
@@ -202,6 +234,8 @@ func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 	// 拿不到改动文件列表(非 push 事件 / 畸形 payload / 无 commits)→ 放行不拦(诚实降级,见 matchPathFilters)。
 	if len(cfg.PathFilters) > 0 && len(parsed.ChangedFiles) > 0 && !matchPathFilters(cfg.PathFilters, parsed.ChangedFiles) {
 		rc.setOutcome(ctx, recID, IgnoredPathNoMatch)
+		response["outcome"] = IgnoredPathNoMatch
+		inv.Finish(ctx, hookinvocation.StatusSkipped, response, "")
 		return &Result{Accepted: false, Ignored: IgnoredPathNoMatch}, nil
 	}
 
@@ -214,8 +248,11 @@ func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 		// 创建失败:回滚去重占位,允许重试。回滚 DELETE 的错误不吞,合并进返回错误
 		// (否则占位残留会把后续重试误判为 duplicate)。
 		if _, derr := rc.db.ExecContext(ctx, `DELETE FROM webhook_deliveries WHERE id = ?`, recID); derr != nil {
-			return nil, fmt.Errorf("trigger: create run failed (%v) and rollback claim failed: %w", err, derr)
+			combined := fmt.Errorf("trigger: create run failed (%v) and rollback claim failed: %w", err, derr)
+			inv.Fail(ctx, combined, map[string]any{"errorCode": "internal", "httpStatus": 500, "authMode": mode})
+			return nil, combined
 		}
+		inv.Fail(ctx, err, map[string]any{"errorCode": "internal", "httpStatus": 500, "authMode": mode})
 		return nil, err
 	}
 
@@ -225,7 +262,86 @@ func (rc *Receiver) Handle(ctx context.Context, d Delivery) (*Result, error) {
 	if !rc.backfillRun(ctx, recID, runID) {
 		_ = rc.backfillRun(ctx, recID, runID) // 单次重试(瞬时错误兜底)
 	}
+	response["outcome"] = OutcomeAccepted
+	response["accepted"] = true
+	response["runId"] = runID
+	inv.SetRunID(ctx, runID)
+	inv.Succeed(ctx, response)
 	return &Result{Accepted: true, RunID: runID}, nil
+}
+
+// beginDebug 创建逐次调用记录;已知 webhook secret 同时从原始 Body 调试副本中抹除。
+func (rc *Receiver) beginDebug(ctx context.Context, projectID string, d Delivery, secret []byte) *hookinvocation.Invocation {
+	body := d.RawBody
+	if len(secret) > 0 && len(body) > 0 {
+		body = bytes.ReplaceAll(body, secret, []byte("[MASKED]"))
+	}
+	return hookinvocation.Begin(ctx, rc.recorder, hookinvocation.Input{
+		Type:      hookinvocation.TypeWebhookReceive,
+		ProjectID: projectID,
+		Context: map[string]any{
+			"provider": deliveryActor(d.Actor), "source": d.Source, "remoteAddr": d.RemoteAddr,
+			"deliveryId": d.DeliveryID, "event": d.Event,
+		},
+		Request: map[string]any{
+			"event": d.Event, "deliveryId": d.DeliveryID,
+			"tokenHeaderPresent":   strings.TrimSpace(d.TokenHdr) != "",
+			"bodySignaturePresent": strings.TrimSpace(d.BodySignature) != "",
+			"timestampPresent":     strings.TrimSpace(d.Timestamp) != "",
+		},
+		RawHeaders: d.Headers,
+		RawBody:    body,
+	})
+}
+
+// finishUnauthorized 记录验签失败;超过每 token 每分钟上限时丢弃该条调试记录,不影响 401 响应。
+func (rc *Receiver) finishUnauthorized(ctx context.Context, inv *hookinvocation.Invocation, token string, err error, response map[string]any) {
+	if inv == nil {
+		return
+	}
+	if !rc.failureRecordAllowed(token) {
+		inv.Discard(ctx)
+		return
+	}
+	inv.Fail(ctx, err, response)
+}
+
+const maxUnauthorizedDebugPerMinute = 30
+
+func (rc *Receiver) failureRecordAllowed(token string) bool {
+	rc.debugMu.Lock()
+	defer rc.debugMu.Unlock()
+	now := time.Now()
+	if rc.debugFailures == nil || rc.debugWindow.IsZero() || now.Sub(rc.debugWindow) >= time.Minute {
+		rc.debugFailures = map[string]int{}
+		rc.debugWindow = now
+	}
+	if rc.debugFailures[token] >= maxUnauthorizedDebugPerMinute {
+		return false
+	}
+	rc.debugFailures[token]++
+	return true
+}
+
+func webhookErrorCode(err error) string {
+	if errors.Is(err, ErrUnauthorized) {
+		return "unauthorized"
+	}
+	if errors.Is(err, ErrTokenNotFound) {
+		return "webhook_token_not_found"
+	}
+	return "internal"
+}
+
+func webhookErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrUnauthorized):
+		return 401
+	case errors.Is(err, ErrTokenNotFound):
+		return 404
+	default:
+		return 500
+	}
 }
 
 // backfillRun 回填去重记录的 run_id 与 outcome=accepted;成功返回 true。
@@ -277,28 +393,28 @@ func (rc *Receiver) loadForVerify(ctx context.Context, token string) (*Config, [
 	}
 
 	if err := json.Unmarshal([]byte(eventsJSON), &cfg.Events); err != nil {
-		return nil, nil, fmt.Errorf("trigger: parse events: %w", err)
+		return &cfg, nil, fmt.Errorf("trigger: parse events: %w", err)
 	}
 	cfg.BranchFilters = []string{}
 	if strings.TrimSpace(branchFiltersJSON) != "" {
 		if err := json.Unmarshal([]byte(branchFiltersJSON), &cfg.BranchFilters); err != nil {
-			return nil, nil, fmt.Errorf("trigger: parse branch filters: %w", err)
+			return &cfg, nil, fmt.Errorf("trigger: parse branch filters: %w", err)
 		}
 	}
 	cfg.PathFilters = []string{}
 	if strings.TrimSpace(pathFiltersJSON) != "" {
 		if err := json.Unmarshal([]byte(pathFiltersJSON), &cfg.PathFilters); err != nil {
-			return nil, nil, fmt.Errorf("trigger: parse path filters: %w", err)
+			return &cfg, nil, fmt.Errorf("trigger: parse path filters: %w", err)
 		}
 	}
 
 	if rc.vault == nil {
-		return nil, nil, ErrUnauthorized
+		return &cfg, nil, ErrUnauthorized
 	}
 	plain, err := rc.vault.OpenSecret(sealed)
 	if err != nil {
 		// master key 未配置 / 解密失败:验签不可用,明确拒绝(不泄漏细节,不 panic)。
-		return nil, nil, ErrUnauthorized
+		return &cfg, nil, ErrUnauthorized
 	}
 	return &cfg, plain, nil
 }

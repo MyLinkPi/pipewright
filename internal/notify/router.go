@@ -280,96 +280,126 @@ func (s *service) RouteEventForProject(ctx context.Context, projectID, event str
 	return nil
 }
 
+// RouteDeliveryResult 是一个渠道的真实路由/投递结果,供 Hook 调试记录消费。
+type RouteDeliveryResult struct {
+	ChannelID  string
+	Status     string // success | skipped | failed
+	Reason     string
+	Error      string
+	StartedAt  time.Time
+	FinishedAt time.Time
+	DurationMS int64
+}
+
+// RouteReport 描述一次事件路由的完整结果。
+type RouteReport struct {
+	Scope      string // project | global | ""
+	Deliveries []RouteDeliveryResult
+	RouteError string
+}
+
+// RouteDetailService 是可选增强能力;旧桩/第三方实现无需实现。
+type RouteDetailService interface {
+	RouteEventForProjectDetailed(ctx context.Context, projectID, event string, vars TemplateVars) (*RouteReport, error)
+}
+
+// RouteEventForProjectDetailed 与 RouteEventForProject 行为一致,但保留查询和逐渠道结果。
+func (s *service) RouteEventForProjectDetailed(ctx context.Context, projectID, event string, vars TemplateVars) (*RouteReport, error) {
+	channelIDs, scope, err := s.channelIDsForEventScopedDetailed(ctx, projectID, event)
+	report := &RouteReport{Scope: scope, Deliveries: []RouteDeliveryResult{}}
+	if err != nil {
+		report.RouteError = err.Error()
+		log.Printf("[notify] route event %q(project=%q): 查询路由失败:%v", event, projectID, err)
+		return report, nil
+	}
+	for _, cid := range channelIDs {
+		payload := s.RenderPayload(ctx, event, cid, vars)
+		started := time.Now()
+		result := RouteDeliveryResult{ChannelID: cid, StartedAt: started}
+		status, derr := s.SendViaDetailed(ctx, cid, payload)
+		result.FinishedAt = time.Now()
+		result.DurationMS = result.FinishedAt.Sub(started).Milliseconds()
+		result.Status = status
+		if derr != nil {
+			result.Error = derr.Error()
+		} else if status == "skipped" {
+			result.Reason = "channel_disabled"
+		}
+		report.Deliveries = append(report.Deliveries, result)
+		if derr != nil {
+			log.Printf("[notify] route event %q(project=%q): 渠道 %s 发送失败(已跳过续发):%v", event, projectID, cid, derr)
+		}
+	}
+	return report, nil
+}
+
 // channelIDsForEvent 查该 event 的所有 enabled **全局** route 渠道 id(去重 + 稳定排序;兼容 5-2)。
-// 未配置任何路由 / 查询失败 → 返回空(best-effort,不发不报错;FR-20)。
 func (s *service) channelIDsForEvent(ctx context.Context, event string) []string {
 	return s.channelIDsForEventScoped(ctx, "", event)
 }
 
-// channelIDsForEventScoped 按项目维度查 enabled route 渠道 id(Story 5.4;去重 + 稳定排序)。
-//
-// 整体覆盖:projectID 非空时**先**查该项目级路由,命中(非空)则只用项目级、不回退全局;
-// 项目级为空 → 回退全局(project_id IS NULL)。projectID 空时直接查全局。
-// 未配置任何路由 / 查询失败 → 返回空(best-effort,不发不报错;FR-20)。
 func (s *service) channelIDsForEventScoped(ctx context.Context, projectID, event string) []string {
-	if !validEvent(event) {
-		// 未知事件:防御性忽略(不发、不报错)。
-		log.Printf("[notify] route event 跳过:未知事件 %q", event)
-		return nil
-	}
-
-	projectID = strings.TrimSpace(projectID)
-	if projectID != "" {
-		// 整体覆盖语义(code-review P8):项目级**存在任一路由**(无论 enabled)→ 该项目该事件
-		// **只**用项目级(enabled 子集,可能为空=该项目此事件静音),**不回退全局**。
-		// 此前用 enabled 渠道的存在性同时承担「是否覆盖」与「发哪些」→ 项目级全 disabled 会被
-		// 误判为「无覆盖」而偷偷走全局,违反「继承 or 自定义二选一」。
-		if s.projectHasRoute(ctx, projectID, event) {
-			return s.queryChannelIDs(ctx, projectID, event)
-		}
-	}
-	// 无项目级覆盖 → 继承全局(project_id IS NULL)。
-	return s.queryChannelIDs(ctx, "", event)
+	ids, _, _ := s.channelIDsForEventScopedDetailed(ctx, projectID, event)
+	return ids
 }
 
-// projectHasRoute 报告某项目+事件是否存在**任一**路由(无论 enabled);用于判定是否整体覆盖全局。
-func (s *service) projectHasRoute(ctx context.Context, projectID, event string) bool {
+func (s *service) channelIDsForEventScopedDetailed(ctx context.Context, projectID, event string) ([]string, string, error) {
+	if !validEvent(event) {
+		return nil, "", nil
+	}
+	projectID = strings.TrimSpace(projectID)
+	if projectID != "" {
+		has, err := s.projectHasRouteDetailed(ctx, projectID, event)
+		if err != nil {
+			return nil, "project", err
+		}
+		if has {
+			ids, err := s.queryChannelIDsDetailed(ctx, projectID, event)
+			return ids, "project", err
+		}
+	}
+	ids, err := s.queryChannelIDsDetailed(ctx, "", event)
+	return ids, "global", err
+}
+
+func (s *service) projectHasRouteDetailed(ctx context.Context, projectID, event string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM notification_routes WHERE project_id = ? AND event = ?`,
 		projectID, event,
 	).Scan(&n)
-	if err != nil {
-		log.Printf("[notify] projectHasRoute(project=%q,event=%q): %v", projectID, event, err)
-		return false
-	}
-	return n > 0
+	return n > 0, err
 }
 
-// queryChannelIDs 查指定作用域(projectID 空 = 全局 IS NULL;非空 = 该项目)某 event 的 enabled
-// route 渠道 id(去重 + 稳定排序)。查询/扫描失败 → 返回空(best-effort)。
-func (s *service) queryChannelIDs(ctx context.Context, projectID, event string) []string {
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if projectID == "" {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT channel_id FROM notification_routes
-			 WHERE project_id IS NULL AND event = ? AND enabled = 1`, event,
-		)
-	} else {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT channel_id FROM notification_routes
-			 WHERE project_id = ? AND event = ? AND enabled = 1`, projectID, event,
-		)
+func (s *service) queryChannelIDsDetailed(ctx context.Context, projectID, event string) ([]string, error) {
+	query := `SELECT channel_id FROM notification_routes WHERE project_id IS NULL AND event = ? AND enabled = 1`
+	args := []any{event}
+	if projectID != "" {
+		query = `SELECT channel_id FROM notification_routes WHERE project_id = ? AND event = ? AND enabled = 1`
+		args = []any{projectID, event}
 	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		// 查询失败:best-effort,仅记日志(不阻断调用方)。
-		log.Printf("[notify] route event %q(project=%q): 查询路由失败:%v", event, projectID, err)
-		return nil
+		return nil, err
 	}
-
-	seen := make(map[string]bool)
+	defer func() { _ = rows.Close() }()
+	seen := map[string]bool{}
 	var channelIDs []string
 	for rows.Next() {
 		var cid string
 		if err := rows.Scan(&cid); err != nil {
-			log.Printf("[notify] route event %q(project=%q): 扫描路由失败:%v", event, projectID, err)
-			_ = rows.Close()
-			return nil
+			return nil, err
 		}
-		if seen[cid] {
-			continue // 同事件多条 route 指向同渠道:只发一次。
+		if !seen[cid] {
+			seen[cid] = true
+			channelIDs = append(channelIDs, cid)
 		}
-		seen[cid] = true
-		channelIDs = append(channelIDs, cid)
 	}
-	_ = rows.Close()
-
-	// 稳定顺序(便于日志/测试)。
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	sort.Strings(channelIDs)
-	return channelIDs
+	return channelIDs, nil
 }
 
 // scanRoute 把一行扫描为 Route 视图。

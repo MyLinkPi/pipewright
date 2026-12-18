@@ -91,6 +91,8 @@ var memberAllowlist = []memberAllowedPattern{
 
 	{http.MethodGet, []string{"api", "projects"}},
 	{http.MethodGet, []string{"api", "projects", "*", "parameters"}},
+	{http.MethodGet, []string{"api", "projects", "*", "hooks"}},
+	{http.MethodGet, []string{"api", "projects", "*", "hooks", "*"}},
 	{http.MethodPost, []string{"api", "projects", "*", "runs"}},
 
 	{http.MethodGet, []string{"api", "runs"}},

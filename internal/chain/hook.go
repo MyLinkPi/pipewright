@@ -5,6 +5,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/huangchengsir/pipewright/internal/hookinvocation"
 	"github.com/huangchengsir/pipewright/internal/run"
 )
 
@@ -27,15 +28,32 @@ const hookTimeout = 30 * time.Second
 //
 // best-effort:自带超时;任一下游创建失败仅记日志续建其余;**绝不影响上游 run 终态**。
 // maxDepth ≤ 0 时回落 DefaultMaxDepth。
-func NewHook(chains Service, runs run.Service, maxDepth int) func(ctx context.Context, runID, finalStatus string) {
+func NewHook(chains Service, runs run.Service, maxDepth int, recorders ...hookinvocation.Recorder) func(ctx context.Context, runID, finalStatus string) {
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxDepth
+	}
+	var recorder hookinvocation.Recorder
+	if len(recorders) > 0 {
+		recorder = recorders[0]
 	}
 	return func(ctx context.Context, runID, finalStatus string) {
 		if chains == nil || runs == nil {
 			return
 		}
+		common := hookinvocation.Input{
+			Type: hookinvocation.TypeRunChain, RunID: runID,
+			Context: map[string]any{"finalStatus": finalStatus, "maxDepth": maxDepth},
+		}
 		if finalStatus != run.StatusSuccess {
+			if recorder != nil {
+				if upstream, err := runs.Get(ctx, runID); err == nil {
+					common.ProjectID = upstream.ProjectID
+					common.Context["chainDepth"] = upstream.Trigger.ChainDepth
+				} else {
+					common.Context["lookupError"] = err.Error()
+				}
+				hookinvocation.Skip(ctx, recorder, common, "upstream_not_success")
+			}
 			return // 仅成功触发串联;其余终态不串联。
 		}
 
@@ -45,37 +63,54 @@ func NewHook(chains Service, runs run.Service, maxDepth int) func(ctx context.Co
 		upstream, err := runs.Get(hookCtx, runID)
 		if err != nil {
 			log.Printf("[chain] run %s: 取上游运行失败(跳过串联):%v", runID, err)
+			common.Context["lookupError"] = err.Error()
+			hookinvocation.Skip(ctx, recorder, common, "run_lookup_failed")
 			return
 		}
+		common.ProjectID = upstream.ProjectID
+		common.Context["chainDepth"] = upstream.Trigger.ChainDepth
 
 		nextDepth := upstream.Trigger.ChainDepth + 1
 		if nextDepth > maxDepth {
 			// 深度门:硬性兜底,拒绝继续串联(防无限链 / 配置成环)。
 			log.Printf("[chain] run %s(项目 %s):串联深度达上限 %d,停止串联(环路安全)",
 				runID, upstream.ProjectID, maxDepth)
+			common.Context["nextDepth"] = nextDepth
+			hookinvocation.Skip(ctx, recorder, common, "max_depth_exceeded")
 			return
 		}
 
 		targets, err := chains.ListEnabled(hookCtx, upstream.ProjectID)
 		if err != nil {
 			log.Printf("[chain] 项目 %s:查下游目标失败(跳过串联):%v", upstream.ProjectID, err)
+			hookinvocation.Begin(ctx, recorder, common).Fail(ctx, err, map[string]any{"errorCode": "list_targets_failed"})
 			return
 		}
 		if len(targets) == 0 {
+			hookinvocation.Skip(ctx, recorder, common, "no_enabled_targets")
 			return // 无启用目标:无串联。
 		}
+		common.Context["nextDepth"] = nextDepth
+		common.Request = map[string]any{"targets": targets}
+		inv := hookinvocation.Begin(ctx, recorder, common)
 
 		// 路径门:收集本串联链已出现的祖先项目(含上游自身),沿 chain_source_run_id 上溯。
 		// 用于二次兜底自环 / 互环:即便深度未到上限,也拒绝触发「已在本链路径中」的下游项目。
 		ancestors := ancestorProjects(hookCtx, runs, upstream, maxDepth)
 
+		results := make([]map[string]any, 0, len(targets))
+		created, failed := 0, 0
 		for _, t := range targets {
+			result := map[string]any{"downstreamProjectId": t.DownstreamProjectID, "branch": t.Branch}
+			results = append(results, result)
 			if ancestors[t.DownstreamProjectID] {
 				log.Printf("[chain] run %s:下游项目 %s 已在本串联链路径中,跳过(环路安全)",
 					runID, t.DownstreamProjectID)
+				result["status"] = hookinvocation.StatusSkipped
+				result["reason"] = "project_already_in_chain_path"
 				continue
 			}
-			created, cerr := runs.Create(hookCtx, t.DownstreamProjectID, run.Trigger{
+			createdRun, cerr := runs.Create(hookCtx, t.DownstreamProjectID, run.Trigger{
 				Type:             run.TriggerChain,
 				Branch:           t.Branch,
 				Actor:            "chain",
@@ -85,11 +120,29 @@ func NewHook(chains Service, runs run.Service, maxDepth int) func(ctx context.Co
 			if cerr != nil {
 				log.Printf("[chain] run %s → 下游项目 %s:创建下游运行失败(续建其余):%v",
 					runID, t.DownstreamProjectID, cerr)
+				result["status"] = hookinvocation.StatusFailed
+				result["error"] = cerr.Error()
+				failed++
 				continue
 			}
+			result["status"] = hookinvocation.StatusSuccess
+			result["createdRunId"] = createdRun.ID
+			result["accepted"] = true
+			result["remoteStatus"] = "unknown"
+			created++
 			log.Printf("[chain] run %s(项目 %s)成功 → 串联触发下游运行 %s(项目 %s,深度 %d)",
-				runID, upstream.ProjectID, created.ID, t.DownstreamProjectID, nextDepth)
+				runID, upstream.ProjectID, createdRun.ID, t.DownstreamProjectID, nextDepth)
 		}
+		status := hookinvocation.StatusSuccess
+		switch {
+		case created == 0 && failed > 0:
+			status = hookinvocation.StatusFailed
+		case created == 0:
+			status = hookinvocation.StatusSkipped
+		case failed > 0:
+			status = hookinvocation.StatusPartialFailed
+		}
+		inv.Finish(ctx, status, map[string]any{"targets": results, "createdCount": created, "failedCount": failed}, "")
 	}
 }
 

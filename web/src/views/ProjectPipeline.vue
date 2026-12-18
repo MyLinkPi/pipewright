@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
- * ProjectPipeline — 4-tab pipeline configuration editor.
- * Tabs: 流水线编排 / 构建配置 / 变量与缓存 / 触发设置
- * URL state: ?tab=canvas|build|vars|triggers  (shareable)
+ * ProjectPipeline — 5-tab pipeline configuration editor.
+ * Tabs: 流水线编排 / 构建配置 / 变量与缓存 / 触发设置 / 调用记录
+ * URL state: ?tab=canvas|build|vars|triggers|hooks  (shareable)
  * 两个低频项目级开关(流水线即代码 / PR 状态检查)以紧凑开关常驻 tab 栏右侧,
  * 说明文字走悬浮 tooltip,不再以横条形式占用画布/检视抽屉的纵向空间。
  */
@@ -33,6 +33,7 @@ import { anyDirty, useDirtyGuard } from '../composables/useDirtyGuard'
 import PipelineCanvas from '../components/pipeline/PipelineCanvas.vue'
 import VarsCacheTab from '../components/pipeline/VarsCacheTab.vue'
 import TriggersPanel from '../components/TriggersPanel.vue'
+import HookCallsPanel from '../components/hooks/HookCallsPanel.vue'
 import RunnerPanel from '../components/RunnerPanel.vue'
 import ValidationPanel from '../components/pipeline/ValidationPanel.vue'
 import AIGenerateWizard from '../components/pipeline/AIGenerateWizard.vue'
@@ -54,18 +55,19 @@ const projectId = computed(() => route.params.id as string)
 
 // ─── Tabs ─────────────────────────────────────────────────────────────────────
 
-type TabKey = 'canvas' | 'build' | 'vars' | 'triggers'
+type TabKey = 'canvas' | 'build' | 'vars' | 'triggers' | 'hooks'
 
 const TABS = computed<Array<{ key: TabKey; label: string }>>(() => [
   { key: 'canvas',   label: t('projectPipeline.tabCanvas') },
   { key: 'build',    label: t('projectPipeline.tabBuild') },
   { key: 'vars',     label: t('projectPipeline.tabVars') },
   { key: 'triggers', label: t('projectPipeline.tabTriggers') },
+  { key: 'hooks',    label: t('projectPipeline.tabHooks') },
 ])
 
 const activeTab = computed<TabKey>(() => {
   const q = route.query.tab
-  if (q === 'canvas' || q === 'build' || q === 'vars' || q === 'triggers') return q
+  if (q === 'canvas' || q === 'build' || q === 'vars' || q === 'triggers' || q === 'hooks') return q
   return 'canvas'
 })
 
@@ -933,7 +935,20 @@ async function togglePrStatus(next: boolean): Promise<void> {
           aria-labelledby="tab-triggers"
         >
           <div class="triggers-stack">
-            <TriggersPanel ref="triggersPanelRef" :project-id="projectId" />
+            <TriggersPanel ref="triggersPanelRef" :project-id="projectId" @open-hooks="setTab('hooks')" />
+          </div>
+        </div>
+
+        <!-- 调用记录(Hook 调用历史;面板仅在 tab 激活且页面可见时加载/轮询) -->
+        <div
+          v-show="activeTab === 'hooks'"
+          id="tabpanel-hooks"
+          class="tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-hooks"
+        >
+          <div class="hooks-stack">
+            <HookCallsPanel :project-id="projectId" :active="activeTab === 'hooks'" />
           </div>
         </div>
 
@@ -1431,6 +1446,13 @@ async function togglePrStatus(next: boolean): Promise<void> {
 
 /* 触发设置 tab:触发器面板 + PR 预览环境配置卡纵向堆叠 */
 .triggers-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+/* 调用记录 tab:Hook 列表面板堆叠容器(与触发设置同构) */
+.hooks-stack {
   display: flex;
   flex-direction: column;
   gap: 22px;
