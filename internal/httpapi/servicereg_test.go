@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -348,6 +349,58 @@ func TestAppStoreListAndDeploy(t *testing.T) {
 		t.Fatalf("删内置模板应 400:%d", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// TestAppStoreOptionsParamContract:params.options 白名单下拉契约 —— 内置 postgres 模板
+// 响应带 options(含 pgvector);自定义模板创建请求的 options 落库并原样回显(DTO 双向不断链)。
+func TestAppStoreOptionsParamContract(t *testing.T) {
+	srv, _, _ := setupServiceRegServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	resp := doJSON(t, client, http.MethodGet, srv.URL+"/api/ops/apps", "", "")
+	var list struct {
+		Items []struct {
+			Name   string `json:"name"`
+			Params []struct {
+				Name    string   `json:"name"`
+				Options []string `json:"options"`
+			} `json:"params"`
+		} `json:"items"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&list)
+	resp.Body.Close()
+	var pgOpts []string
+	for _, it := range list.Items {
+		if it.Name == "postgres" {
+			for _, p := range it.Params {
+				if p.Name == "image" {
+					pgOpts = p.Options
+				}
+			}
+		}
+	}
+	if len(pgOpts) == 0 || !slices.Contains(pgOpts, "pgvector/pgvector:pg16") {
+		t.Fatalf("postgres image 参数应带 options 白名单(含 pgvector):%v", pgOpts)
+	}
+
+	// 自定义模板带 options:创建请求 → 落库 → 响应原样回显。
+	body := `{"name":"opt-rt","displayName":"回环","composeYaml":"services:\n  a:\n    image: {{flavor}}\n","params":[{"name":"flavor","type":"string","default":"a","options":["a","b"]}]}`
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/ops/apps", csrf, body)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("创建 options 模板:%d", resp.StatusCode)
+	}
+	var created struct {
+		Params []struct {
+			Name    string   `json:"name"`
+			Options []string `json:"options"`
+		} `json:"params"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if len(created.Params) != 1 || created.Params[0].Name != "flavor" ||
+		!slices.Equal(created.Params[0].Options, []string{"a", "b"}) {
+		t.Fatalf("options 应原样回显:%+v", created.Params)
+	}
 }
 
 // TestAppStoreDeployResourceLimits:部署携带 cpus/memory → 注入 compose 的

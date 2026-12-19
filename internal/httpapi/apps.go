@@ -465,12 +465,13 @@ func writeAppStoreError(w http.ResponseWriter, err error) {
 
 // appParamSpecDTO 是模板参数定义 DTO(与领域 ParamSpec 字段一致)。
 type appParamSpecDTO struct {
-	Name         string `json:"name"`
-	Label        string `json:"label,omitempty"`
-	Type         string `json:"type"`
-	Default      string `json:"default,omitempty"`
-	Required     bool   `json:"required"`
-	AutoGenerate bool   `json:"autoGenerate,omitempty"`
+	Name         string   `json:"name"`
+	Label        string   `json:"label,omitempty"`
+	Type         string   `json:"type"`
+	Default      string   `json:"default,omitempty"`
+	Required     bool     `json:"required"`
+	AutoGenerate bool     `json:"autoGenerate,omitempty"`
+	Options      []string `json:"options,omitempty"` // string 参数的白名单选项:非空时前端渲染下拉框
 }
 
 // appTemplateDTO 是应用模板对外响应体(冻结契约)。
@@ -492,7 +493,7 @@ func toAppTemplateDTO(t appstore.Template) appTemplateDTO {
 	for _, p := range t.Params {
 		params = append(params, appParamSpecDTO{
 			Name: p.Name, Label: p.Label, Type: p.Type, Default: p.Default,
-			Required: p.Required, AutoGenerate: p.AutoGenerate,
+			Required: p.Required, AutoGenerate: p.AutoGenerate, Options: p.Options,
 		})
 	}
 	return appTemplateDTO{
@@ -1648,7 +1649,7 @@ func toParamSpecs(ps []appParamSpecDTO) []appstore.ParamSpec {
 	for _, p := range ps {
 		out = append(out, appstore.ParamSpec{
 			Name: p.Name, Label: p.Label, Type: p.Type, Default: p.Default,
-			Required: p.Required, AutoGenerate: p.AutoGenerate,
+			Required: p.Required, AutoGenerate: p.AutoGenerate, Options: p.Options,
 		})
 	}
 	return out
