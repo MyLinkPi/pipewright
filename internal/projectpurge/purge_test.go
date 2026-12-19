@@ -78,11 +78,15 @@ func (f *fakeRegistry) DeleteService(_ context.Context, id string) error {
 
 // fakeTargets 是目标机的内存替身:记录全部命令,支持按机器注入失败、按容器名决定是否存在。
 type fakeTargets struct {
-	servers    map[string]*target.Server
-	existing   map[string]bool
-	failServer string
-	getErrs    map[string]error // 按机器注入 Get 错误(模拟 DB 瞬时故障,区别于已注销)
-	cmds       []string
+	servers          map[string]*target.Server
+	existing         map[string]bool
+	mounts           map[string]string   // 容器名 → docker inspect .Mounts JSON
+	anonymous        map[string]bool     // 卷名 → 是否带匿名卷标签
+	containerVolumes map[string][]string // 容器名 → 关联卷名(rm -v 时删除)
+	volumes          map[string]bool     // 当前存在的卷名
+	failServer       string
+	getErrs          map[string]error // 按机器注入 Get 错误(模拟 DB 瞬时故障,区别于已注销)
+	cmds             []string
 }
 
 func (f *fakeTargets) Get(_ context.Context, id string) (*target.Server, error) {
@@ -101,18 +105,62 @@ func (f *fakeTargets) Exec(_ context.Context, serverID string, cmd []string) (*t
 	if f.failServer != "" && serverID == f.failServer {
 		return nil, errors.New("ssh 连接失败")
 	}
-	if len(cmd) >= 2 && cmd[0] == "docker" && cmd[1] == "ps" {
-		// 与真实 docker 一致:name filter 按正则匹配容器名。
-		re, rerr := regexp.Compile(strings.TrimPrefix(cmd[len(cmd)-1], "name="))
-		if rerr != nil {
-			return nil, rerr
-		}
-		for name, exists := range f.existing {
-			if exists && re.MatchString(name) {
-				return &target.ExecResult{Stdout: "container-id\n", ExitCode: 0}, nil
+	if len(cmd) >= 2 && cmd[0] == "docker" {
+		switch cmd[1] {
+		case "ps":
+			// 与真实 docker 一致:name filter 按正则匹配容器名。
+			re, rerr := regexp.Compile(strings.TrimPrefix(cmd[len(cmd)-1], "name="))
+			if rerr != nil {
+				return nil, rerr
+			}
+			for name, exists := range f.existing {
+				if exists && re.MatchString(name) {
+					return &target.ExecResult{Stdout: "container-id\n", ExitCode: 0}, nil
+				}
+			}
+			return &target.ExecResult{Stdout: "", ExitCode: 0}, nil
+		case "inspect":
+			name := cmd[len(cmd)-1]
+			if mounts, ok := f.mounts[name]; ok {
+				return &target.ExecResult{Stdout: mounts, ExitCode: 0}, nil
+			}
+			return &target.ExecResult{Stdout: "[]\n", ExitCode: 0}, nil
+		case "rm":
+			name := cmd[len(cmd)-1]
+			removeVolumes := false
+			for _, arg := range cmd[2 : len(cmd)-1] {
+				if arg == "-v" {
+					removeVolumes = true
+				}
+			}
+			f.existing[name] = false
+			if removeVolumes {
+				for _, vol := range f.containerVolumes[name] {
+					delete(f.volumes, vol)
+				}
+			}
+		case "volume":
+			if len(cmd) >= 3 && cmd[2] == "inspect" {
+				lines := []string{}
+				for _, name := range cmd[5:] {
+					if f.anonymous[name] {
+						lines = append(lines, `{"com.docker.volume.anonymous":""}`)
+					} else {
+						lines = append(lines, "{}")
+					}
+				}
+				return &target.ExecResult{Stdout: strings.Join(lines, "\n") + "\n", ExitCode: 0}, nil
+			}
+			if len(cmd) >= 3 && cmd[2] == "ls" {
+				names := []string{}
+				for name, exists := range f.volumes {
+					if exists {
+						names = append(names, name)
+					}
+				}
+				return &target.ExecResult{Stdout: strings.Join(names, "\n") + "\n", ExitCode: 0}, nil
 			}
 		}
-		return &target.ExecResult{Stdout: "", ExitCode: 0}, nil
 	}
 	return &target.ExecResult{Stdout: "", ExitCode: 0}, nil
 }
@@ -391,6 +439,12 @@ func TestExecuteRejectsContainersWithoutServices(t *testing.T) {
 // (只清匿名卷;具名卷由 docker 语义保留),且在结果中标记已清理。
 func TestExecuteAnonymousVolumesAddsRmVolumesFlag(t *testing.T) {
 	f := setup(t)
+	f.tgt.mounts = map[string]string{
+		"web-1": `[{"Type":"volume","Name":"anon-a"},{"Type":"volume","Name":"pw-web-1__data"},{"Type":"bind","Name":"","Source":"/tmp","Destination":"/tmp"}]`,
+	}
+	f.tgt.anonymous = map[string]bool{"anon-a": true}
+	f.tgt.containerVolumes = map[string][]string{"web-1": {"anon-a", "pw-web-1__data"}}
+	f.tgt.volumes = map[string]bool{"anon-a": true, "pw-web-1__data": true}
 	res, err := f.svc.Execute(context.Background(), f.projA, Options{
 		Services: true, Containers: true, AnonymousVolumes: true,
 	})
@@ -401,8 +455,15 @@ func TestExecuteAnonymousVolumesAddsRmVolumesFlag(t *testing.T) {
 	if !strings.Contains(joined, "srv-1 docker rm -f -v web-1") {
 		t.Fatalf("勾选匿名卷清理应执行 docker rm -f -v web-1, cmds = %v", f.tgt.cmds)
 	}
-	if !res.Cleaned.AnonymousVolumesCleaned {
-		t.Fatalf("成功删除容器且勾选匿名卷清理时应标记 AnonymousVolumesCleaned: %+v", res.Cleaned)
+	if !res.Cleaned.AnonymousVolumesCleaned || !res.Cleaned.AnonymousVolumesRequested {
+		t.Fatalf("成功删除容器且勾选匿名卷清理时应标记已清理: %+v", res.Cleaned)
+	}
+	if len(res.Cleaned.AnonymousVolumes) != 1 || res.Cleaned.AnonymousVolumes[0].Volume != "anon-a" || !res.Cleaned.AnonymousVolumes[0].Removed {
+		t.Fatalf("回执应只列出并确认删除匿名卷 anon-a: %+v", res.Cleaned.AnonymousVolumes)
+	}
+	if !strings.Contains(joined, "docker inspect --format {{json .Mounts}} web-1") ||
+		!strings.Contains(joined, "docker volume inspect --format {{json .Labels}} anon-a pw-web-1__data") {
+		t.Fatalf("应先采集容器匿名卷再删除, cmds = %v", f.tgt.cmds)
 	}
 	if n := count(t, f.db, `SELECT COUNT(1) FROM projects WHERE id = ?`, f.projA); n != 0 {
 		t.Fatalf("项目应已删除")
@@ -462,6 +523,41 @@ func TestExecuteAnonymousVolumesContainerAlreadyGoneNotCleaned(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(f.tgt.cmds, "\n"), "docker rm") {
 		t.Fatalf("容器已不存在时不应发删除命令: %v", f.tgt.cmds)
+	}
+	if strings.Contains(strings.Join(f.tgt.cmds, "\n"), "docker inspect") {
+		t.Fatalf("容器已不存在时不应再 inspect 匿名卷: %v", f.tgt.cmds)
+	}
+	if !res.Cleaned.AnonymousVolumesRequested || len(res.Cleaned.AnonymousVolumes) != 0 {
+		t.Fatalf("容器已不存在时回执应为空列表且 Requested=true: %+v", res.Cleaned)
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("容器已不存在、匿名卷无法定位时应给出告警: %+v", res.Warnings)
+	}
+}
+
+// TestExecuteAnonymousVolumesNoneFound 验证容器只有具名卷 / 绑定挂载时,
+// 回执明确说明未发现匿名卷,而不是含糊的「如有」。
+func TestExecuteAnonymousVolumesNoneFound(t *testing.T) {
+	f := setup(t)
+	f.tgt.mounts = map[string]string{
+		"web-1": `[{"Type":"volume","Name":"pw-web-1__data"},{"Type":"bind","Name":"","Source":"/tmp","Destination":"/tmp"}]`,
+	}
+	f.tgt.containerVolumes = map[string][]string{"web-1": {"pw-web-1__data"}}
+	f.tgt.volumes = map[string]bool{"pw-web-1__data": true}
+	res, err := f.svc.Execute(context.Background(), f.projA, Options{
+		Services: true, Containers: true, AnonymousVolumes: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !res.Cleaned.AnonymousVolumesRequested || len(res.Cleaned.AnonymousVolumes) != 0 {
+		t.Fatalf("不应误报匿名卷: %+v", res.Cleaned)
+	}
+	if res.Cleaned.AnonymousVolumesCleaned {
+		t.Fatalf("没有匿名卷时不应标记已清理: %+v", res.Cleaned)
+	}
+	if f.tgt.volumes["pw-web-1__data"] {
+		t.Fatalf("具名卷必须保留: %v", f.tgt.volumes)
 	}
 }
 

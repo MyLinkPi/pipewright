@@ -1445,21 +1445,28 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
       v-if="deleteModalOpen && deletingProject"
       class="modal-scrim"
       role="dialog"
-      :aria-label="t('projects.deleteDialogAria')"
+      :aria-label="purgeResult ? t('projects.deleteDoneDialogAria') : t('projects.deleteDialogAria')"
       aria-modal="true"
       @keydown.esc="closeDeleteModal"
     >
       <div class="modal modal--sm">
         <div class="modal-head">
-          <div class="modal-icon modal-icon--danger" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <div
+            class="modal-icon"
+            :class="purgeResult ? 'modal-icon--done' : 'modal-icon--danger'"
+            aria-hidden="true"
+          >
+            <svg v-if="purgeResult" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M20 6 9 17l-5-5"/>
+            </svg>
+            <svg v-else width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
               <path d="M3 6h18M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
               <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>
             </svg>
           </div>
           <div>
-            <h3 class="modal-title">{{ t('projects.deleteTitle') }}</h3>
-            <p class="modal-sub">{{ t('projects.deleteSub') }}</p>
+            <h3 class="modal-title">{{ purgeResult ? t('projects.deleteDoneTitle') : t('projects.deleteTitle') }}</h3>
+            <p class="modal-sub">{{ purgeResult ? t('projects.deleteDoneSub') : t('projects.deleteSub') }}</p>
           </div>
           <button
             class="modal-close"
@@ -1474,7 +1481,7 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
         </div>
 
         <div class="modal-body">
-          <p class="delete-confirm-text">
+          <p v-if="!purgeResult" class="delete-confirm-text">
             {{ t('projects.deleteConfirmPre') }}
             <strong class="delete-name">{{ deletingProject.name }}</strong>
             {{ t('projects.deleteConfirmPost') }}
@@ -1499,7 +1506,11 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
                 {{ t('projects.purgeCleanedService', { name }) }}
               </li>
               <li v-for="(c, i) in purgeResult.cleaned.containers" :key="`ctn-${i}`">
-                {{ t('projects.purgeCleanedContainer', { container: c.container, server: c.serverName }) }}
+                {{
+                  c.removed
+                    ? t('projects.purgeCleanedContainer', { container: c.container, server: c.serverName })
+                    : t('projects.purgeContainerAlreadyGone', { container: c.container, server: c.serverName })
+                }}
               </li>
               <template v-if="purgeResult.cleaned.routes + purgeResult.cleaned.templates > 0">
                 <li>
@@ -1521,7 +1532,32 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
                   }}
                 </li>
               </template>
-              <li v-if="purgeResult.cleaned.anonymousVolumesCleaned">{{ t('projects.purgeCleanedAnonymousVolumes') }}</li>
+              <template v-if="purgeResult.cleaned.anonymousVolumesRequested">
+                <li>{{ t('projects.purgeAnonymousVolumesTitle') }}</li>
+                <li v-if="purgeResult.cleaned.anonymousVolumes.length === 0" class="purge-result-subitem">
+                  {{ t('projects.purgeAnonymousVolumesNone') }}
+                </li>
+                <li
+                  v-for="(v, i) in purgeResult.cleaned.anonymousVolumes"
+                  :key="`vol-${i}`"
+                  class="purge-result-subitem"
+                  :class="{ 'purge-result-subitem--warn': !v.removed }"
+                >
+                  {{
+                    v.removed
+                      ? t('projects.purgeAnonymousVolumeRemoved', {
+                          volume: v.volume,
+                          container: v.container,
+                          server: v.serverName,
+                        })
+                      : t('projects.purgeAnonymousVolumeKept', {
+                          volume: v.volume,
+                          container: v.container,
+                          server: v.serverName,
+                        })
+                  }}
+                </li>
+              </template>
               <li v-if="purgeResult.cleaned.mirrorRemoved">{{ t('projects.purgeCleanedMirror') }}</li>
               <li v-if="purgeResult.cleaned.gcRemoved > 0">
                 {{ t('projects.purgeCleanedArtifacts', { count: purgeResult.cleaned.gcRemoved }) }}
@@ -2343,6 +2379,11 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
   color: var(--color-red);
 }
 
+.modal-icon--done {
+  background: var(--color-green-soft);
+  color: var(--color-green);
+}
+
 .modal-title {
   font-size: 1rem;
   font-weight: 600;
@@ -2764,6 +2805,10 @@ const STATUS_CONFIG: Record<RunStatus, StatusConfig> = {
 .purge-result-subitem {
   font-size: 0.74rem;
   color: var(--color-dim);
+}
+
+.purge-result-subitem--warn {
+  color: var(--color-amber, #d9a441);
 }
 
 .purge-result-list {

@@ -232,6 +232,16 @@ export interface PurgeResult {
     artifacts: number
     mirrorRemoved: boolean
     gcRemoved: number
+    /** 本次是否勾选了匿名卷清理(用于在没有匿名卷时明确回报)。 */
+    anonymousVolumesRequested: boolean
+    /** 逐个匿名卷及删除结果(删除后经 docker volume ls 复核)。 */
+    anonymousVolumes: Array<{
+      serverId: string
+      serverName: string
+      container: string
+      volume: string
+      removed: boolean
+    }>
     anonymousVolumesCleaned: boolean
   }
   skipped: Array<{

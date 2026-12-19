@@ -49,10 +49,14 @@ func (s *purgeRegistryStub) DeleteService(_ context.Context, id string) error {
 }
 
 type purgeTargetsStub struct {
-	servers  map[string]*target.Server
-	existing map[string]bool
-	fail     bool
-	cmds     []string
+	servers          map[string]*target.Server
+	existing         map[string]bool
+	mounts           map[string]string   // 容器名 → docker inspect .Mounts JSON
+	anonymous        map[string]bool     // 卷名 → 是否带匿名卷标签
+	containerVolumes map[string][]string // 容器名 → 关联卷名(rm -v 时删除)
+	volumes          map[string]bool     // 当前存在的卷名
+	fail             bool
+	cmds             []string
 }
 
 func (s *purgeTargetsStub) Get(_ context.Context, id string) (*target.Server, error) {
@@ -68,10 +72,54 @@ func (s *purgeTargetsStub) Exec(_ context.Context, serverID string, cmd []string
 	if s.fail {
 		return nil, target.ErrUnreachable
 	}
-	if len(cmd) >= 2 && cmd[0] == "docker" && cmd[1] == "ps" {
-		name := strings.TrimSuffix(strings.TrimPrefix(cmd[len(cmd)-1], "name=^"), "$")
-		if s.existing[name] {
-			return &target.ExecResult{Stdout: "cid\n", ExitCode: 0}, nil
+	if len(cmd) >= 2 && cmd[0] == "docker" {
+		switch cmd[1] {
+		case "ps":
+			name := strings.TrimSuffix(strings.TrimPrefix(cmd[len(cmd)-1], "name=^"), "$")
+			if s.existing[name] {
+				return &target.ExecResult{Stdout: "cid\n", ExitCode: 0}, nil
+			}
+		case "inspect":
+			name := cmd[len(cmd)-1]
+			if mounts, ok := s.mounts[name]; ok {
+				return &target.ExecResult{Stdout: mounts, ExitCode: 0}, nil
+			}
+			return &target.ExecResult{Stdout: "[]\n", ExitCode: 0}, nil
+		case "rm":
+			name := cmd[len(cmd)-1]
+			removeVolumes := false
+			for _, arg := range cmd[2 : len(cmd)-1] {
+				if arg == "-v" {
+					removeVolumes = true
+				}
+			}
+			s.existing[name] = false
+			if removeVolumes {
+				for _, vol := range s.containerVolumes[name] {
+					delete(s.volumes, vol)
+				}
+			}
+		case "volume":
+			if len(cmd) >= 3 && cmd[2] == "inspect" {
+				lines := []string{}
+				for _, name := range cmd[5:] {
+					if s.anonymous[name] {
+						lines = append(lines, `{"com.docker.volume.anonymous":""}`)
+					} else {
+						lines = append(lines, "{}")
+					}
+				}
+				return &target.ExecResult{Stdout: strings.Join(lines, "\n") + "\n", ExitCode: 0}, nil
+			}
+			if len(cmd) >= 3 && cmd[2] == "ls" {
+				names := []string{}
+				for name, exists := range s.volumes {
+					if exists {
+						names = append(names, name)
+					}
+				}
+				return &target.ExecResult{Stdout: strings.Join(names, "\n") + "\n", ExitCode: 0}, nil
+			}
 		}
 	}
 	return &target.ExecResult{ExitCode: 0}, nil
@@ -114,6 +162,12 @@ func setupPurgeServer(t *testing.T) *purgeFixture {
 	f.tgt = &purgeTargetsStub{
 		servers:  map[string]*target.Server{"srv-1": {ID: "srv-1", Name: "web-1"}},
 		existing: map[string]bool{"web-1": true},
+		mounts: map[string]string{
+			"web-1": `[{"Type":"volume","Name":"anon-1"},{"Type":"volume","Name":"pw-web-1__data"}]`,
+		},
+		anonymous:        map[string]bool{"anon-1": true},
+		containerVolumes: map[string][]string{"web-1": {"anon-1", "pw-web-1__data"}},
+		volumes:          map[string]bool{"anon-1": true, "pw-web-1__data": true},
 	}
 
 	purge := projectpurge.New(projectpurge.Deps{
@@ -318,6 +372,12 @@ func TestProjectDeletePurgeAnonymousVolumes(t *testing.T) {
 	var res struct {
 		Cleaned struct {
 			AnonymousVolumesCleaned bool `json:"anonymousVolumesCleaned"`
+			AnonymousVolumes        []struct {
+				ServerName string `json:"serverName"`
+				Container  string `json:"container"`
+				Volume     string `json:"volume"`
+				Removed    bool   `json:"removed"`
+			} `json:"anonymousVolumes"`
 		} `json:"cleaned"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
@@ -325,6 +385,10 @@ func TestProjectDeletePurgeAnonymousVolumes(t *testing.T) {
 	}
 	if !res.Cleaned.AnonymousVolumesCleaned {
 		t.Fatalf("结果应标记 anonymousVolumesCleaned=true: %s", raw)
+	}
+	if len(res.Cleaned.AnonymousVolumes) != 1 || res.Cleaned.AnonymousVolumes[0].Volume != "anon-1" ||
+		!res.Cleaned.AnonymousVolumes[0].Removed {
+		t.Fatalf("回执应逐个列出匿名卷及删除结果: %s", raw)
 	}
 	if !strings.Contains(strings.Join(f.tgt.cmds, "\n"), "docker rm -f -v web-1") {
 		t.Fatalf("应执行 docker rm -f -v 清理匿名卷: %v", f.tgt.cmds)

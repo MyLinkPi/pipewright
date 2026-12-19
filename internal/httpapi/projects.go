@@ -512,6 +512,10 @@ func purgeAuditDetail(opt projectpurge.Options, res *projectpurge.Result) map[st
 	for _, c := range res.Cleaned.Containers {
 		containers = append(containers, c.Container+"@"+c.ServerName)
 	}
+	volumes := make([]string, 0, len(res.Cleaned.AnonymousVolumes))
+	for _, v := range res.Cleaned.AnonymousVolumes {
+		volumes = append(volumes, v.Volume+"@"+v.ServerName+":"+v.Container)
+	}
 	skipped := make([]string, 0, len(res.Skipped))
 	for _, sk := range res.Skipped {
 		skipped = append(skipped, sk.Kind+":"+sk.Name+":"+sk.Reason)
@@ -538,6 +542,7 @@ func purgeAuditDetail(opt projectpurge.Options, res *projectpurge.Result) map[st
 		"mirror":                  res.Cleaned.MirrorRemoved,
 		"gcRemoved":               res.Cleaned.GCRemoved,
 		"anonymousVolumesCleaned": res.Cleaned.AnonymousVolumesCleaned,
+		"anonymousVolumes":        volumes,
 		"skipped":                 skipped,
 		"warnings":                len(res.Warnings),
 	}
