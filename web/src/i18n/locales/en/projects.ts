@@ -136,7 +136,7 @@ export default {
   purgeAnonymousVolumesTitle: 'Container anonymous volumes:',
   purgeAnonymousVolumesNone: 'No removable anonymous volumes found.',
   purgeAnonymousVolumeRemoved: 'Anonymous volume {volume} deleted (container {container} · {server})',
-  purgeAnonymousVolumeKept: 'Anonymous volume {volume} not deleted (container {container} · {server}); it may still be in use by another container.',
+  purgeAnonymousVolumeKept: 'Anonymous volume {volume} not confirmed deleted (container {container} · {server}); it may still be in use by another container or need manual cleanup.',
   purgeCleanedNotifications: '{count} project notification entries deleted',
   purgeCleanedNotificationRoute: 'Notification route {event} (channel {channel}, ID {id})',
   purgeCleanedNotificationTemplate: 'Notification template {event} (ID {id})',

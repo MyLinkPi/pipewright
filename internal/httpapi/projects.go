@@ -504,17 +504,27 @@ func makeProjectPurgePreviewHandler(purge *projectpurge.Service) http.HandlerFun
 	}
 }
 
-// purgeAuditDetail 把清理结果压成审计 detail:只含选项、名称与计数,绝无凭据 / 命令输出。
+// purgeAuditDetail 把清理结果压成审计 detail:只含选项、名称、状态与计数,绝无凭据 / 命令输出。
+// 容器条目带 removed(本次删除)/ absent(目标机上本就不存在);匿名卷条目带 removed(复核确认已消失)/
+// unconfirmed(仍存在或复核失败),事后仅凭审计日志也能核对哪些是真的删掉了。
 func purgeAuditDetail(opt projectpurge.Options, res *projectpurge.Result) map[string]any {
 	services := make([]string, 0, len(res.Cleaned.Services))
 	services = append(services, res.Cleaned.Services...)
 	containers := make([]string, 0, len(res.Cleaned.Containers))
 	for _, c := range res.Cleaned.Containers {
-		containers = append(containers, c.Container+"@"+c.ServerName)
+		status := "absent"
+		if c.Removed {
+			status = "removed"
+		}
+		containers = append(containers, c.Container+"@"+c.ServerName+":"+status)
 	}
 	volumes := make([]string, 0, len(res.Cleaned.AnonymousVolumes))
 	for _, v := range res.Cleaned.AnonymousVolumes {
-		volumes = append(volumes, v.Volume+"@"+v.ServerName+":"+v.Container)
+		status := "unconfirmed"
+		if v.Removed {
+			status = "removed"
+		}
+		volumes = append(volumes, v.Volume+"@"+v.ServerName+":"+v.Container+":"+status)
 	}
 	skipped := make([]string, 0, len(res.Skipped))
 	for _, sk := range res.Skipped {

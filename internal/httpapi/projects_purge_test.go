@@ -52,8 +52,9 @@ type purgeTargetsStub struct {
 	servers          map[string]*target.Server
 	existing         map[string]bool
 	mounts           map[string]string   // 容器名 → docker inspect .Mounts JSON
-	anonymous        map[string]bool     // 卷名 → 是否带匿名卷标签
-	containerVolumes map[string][]string // 容器名 → 关联卷名(rm -v 时删除)
+	anonymous        map[string]bool     // 卷名 → 挂载时是否未指定源(即 docker rm -v 会删除的匿名卷)
+	labels           map[string]bool     // 卷名 → docker volume inspect 返回的 Labels 是否带匿名卷标签
+	containerVolumes map[string][]string // 容器名 → 关联卷名(rm -v 时仅删除匿名卷)
 	volumes          map[string]bool     // 当前存在的卷名
 	fail             bool
 	cmds             []string
@@ -96,14 +97,17 @@ func (s *purgeTargetsStub) Exec(_ context.Context, serverID string, cmd []string
 			s.existing[name] = false
 			if removeVolumes {
 				for _, vol := range s.containerVolumes[name] {
-					delete(s.volumes, vol)
+					// 与 docker rm -v 语义一致:只删匿名卷,具名卷保留。
+					if s.anonymous[vol] {
+						delete(s.volumes, vol)
+					}
 				}
 			}
 		case "volume":
 			if len(cmd) >= 3 && cmd[2] == "inspect" {
 				lines := []string{}
 				for _, name := range cmd[5:] {
-					if s.anonymous[name] {
+					if s.labels[name] {
 						lines = append(lines, `{"com.docker.volume.anonymous":""}`)
 					} else {
 						lines = append(lines, "{}")
@@ -166,6 +170,7 @@ func setupPurgeServer(t *testing.T) *purgeFixture {
 			"web-1": `[{"Type":"volume","Name":"anon-1"},{"Type":"volume","Name":"pw-web-1__data"}]`,
 		},
 		anonymous:        map[string]bool{"anon-1": true},
+		labels:           map[string]bool{"anon-1": true},
 		containerVolumes: map[string][]string{"web-1": {"anon-1", "pw-web-1__data"}},
 		volumes:          map[string]bool{"anon-1": true, "pw-web-1__data": true},
 	}
@@ -489,5 +494,35 @@ func TestProjectPurgePreviewForbiddenForMember(t *testing.T) {
 	}
 	if n := f.projectCount(t); n != 1 {
 		t.Fatalf("预览是只读,项目不应被删")
+	}
+}
+
+// TestPurgeAuditDetailMarksRemovalStatus 验证审计明细能区分「本次删除」与「本就不存在 / 未确认删除」,
+// 事后仅凭审计日志也能核对哪些容器和匿名卷是真的删掉了。
+func TestPurgeAuditDetailMarksRemovalStatus(t *testing.T) {
+	detail := purgeAuditDetail(
+		projectpurge.Options{Services: true, Containers: true, AnonymousVolumes: true},
+		&projectpurge.Result{
+			Cleaned: projectpurge.Cleaned{
+				Containers: []projectpurge.ContainerResult{
+					{ServerID: "srv-1", ServerName: "web-1", Container: "web-1", Removed: true},
+					{ServerID: "srv-1", ServerName: "web-1", Container: "old-1", Removed: false},
+				},
+				AnonymousVolumes: []projectpurge.AnonymousVolumeResult{
+					{ServerID: "srv-1", ServerName: "web-1", Container: "web-1", Volume: "vol-a", Removed: true},
+					{ServerID: "srv-1", ServerName: "web-1", Container: "old-1", Volume: "vol-b", Removed: false},
+				},
+			},
+		},
+	)
+	containers, ok := detail["containers"].([]string)
+	if !ok || len(containers) != 2 ||
+		containers[0] != "web-1@web-1:removed" || containers[1] != "old-1@web-1:absent" {
+		t.Fatalf("容器审计条目应带删除状态: %#v", detail["containers"])
+	}
+	volumes, ok := detail["anonymousVolumes"].([]string)
+	if !ok || len(volumes) != 2 ||
+		volumes[0] != "vol-a@web-1:web-1:removed" || volumes[1] != "vol-b@web-1:old-1:unconfirmed" {
+		t.Fatalf("匿名卷审计条目应带删除状态: %#v", detail["anonymousVolumes"])
 	}
 }

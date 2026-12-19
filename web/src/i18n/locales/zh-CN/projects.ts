@@ -136,7 +136,7 @@ export default {
   purgeAnonymousVolumesTitle: '容器匿名卷:',
   purgeAnonymousVolumesNone: '未发现可清理的匿名卷。',
   purgeAnonymousVolumeRemoved: '已删除匿名卷 {volume}(容器 {container} · {server})',
-  purgeAnonymousVolumeKept: '未删除匿名卷 {volume}(容器 {container} · {server}),可能仍被其它容器占用。',
+  purgeAnonymousVolumeKept: '匿名卷 {volume} 未确认已删除(容器 {container} · {server}),可能仍被其它容器占用或需人工确认。',
   purgeCleanedNotifications: '已删除 {count} 条项目级通知配置',
   purgeCleanedNotificationRoute: '通知路由 {event}(渠道 {channel},ID {id})',
   purgeCleanedNotificationTemplate: '通知模板 {event}(ID {id})',

@@ -63,8 +63,13 @@ var containerNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // volumeNameRe 是数据卷名白名单(与容器名同纪律);卷名来自 docker inspect,仍过白名单后才拼入命令参数。
 var volumeNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
-// anonymousVolumeLabel 是 Docker 为匿名卷自动打的标签;显式命名卷(含平台自动生成的 pw-*)没有该标签。
+// anonymousVolumeLabel 是 Docker Engine 23.0+ 为匿名卷自动打的标签;显式命名卷(含平台自动生成的
+// pw-* 卷)没有该标签。
 const anonymousVolumeLabel = "com.docker.volume.anonymous"
+
+// anonymousVolumeIDRe 匹配 Docker 为匿名卷自动生成的卷名(stringid.GenerateRandomID,64 位小写十六进制)。
+// 23.0 之前创建的匿名卷没有 anonymousVolumeLabel 标签,只能靠这一形态识别。
+var anonymousVolumeIDRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Options 是本次删除要额外执行的清理项(全 false = 只删平台数据)。
 type Options struct {
@@ -198,7 +203,7 @@ type AnonymousVolumeResult struct {
 	ServerName string `json:"serverName"`
 	Container  string `json:"container"`
 	Volume     string `json:"volume"`
-	// Removed=false 表示删除容器后该卷仍存在(通常被其它容器占用,或删除命令未能清理)。
+	// Removed=false 表示删除容器后该卷仍存在或无法确认(仍被其它容器占用、删除命令未清理,或复核失败)。
 	Removed bool `json:"removed"`
 }
 
@@ -532,7 +537,9 @@ func (s *Service) loadServices(ctx context.Context, projectID string, snap *snap
 type containerCleanupPlan struct {
 	target     ContainerImpact
 	serverName string
-	volumes    []string // 仅匿名卷;removeAnonymousVolumes=false 时为空
+	// exists 是阶段一确认的「目标机上是否仍存在」;阶段二不再重复探测,直接据此决定是否发删除命令。
+	exists  bool
+	volumes []string // 仅匿名卷;removeAnonymousVolumes=false 时为空
 }
 
 // anonymousVolumeRef 是待复核的匿名卷引用(容器删除后按服务器批量核对是否真的消失)。
@@ -545,7 +552,8 @@ type anonymousVolumeRef struct {
 
 // removeContainers 删除目标机容器;返回 (容器结果, 匿名卷结果, 跳过项, 警告, 失败摘要)。
 // 幂等:目标机上已不存在的容器视为已清理。任一失败即返回错误(调用方中止后续删除)。
-// 勾选匿名卷清理时:先对全部容器做 docker inspect / docker volume inspect 采集匿名卷名,
+// 全部只读探测(存在性 / docker inspect / docker volume inspect)都发生在任何删除之前:任一探测失败
+// 时目标机毫发无损。勾选匿名卷清理时:先对全部容器采集匿名卷名,
 // 再开始删除,最后用 docker volume ls 复核每个卷是否真的消失 —— 回执里逐个列出卷名与结果。
 func (s *Service) removeContainers(ctx context.Context, snap *snapshot, removeAnonymousVolumes bool) ([]ContainerResult, []AnonymousVolumeResult, []Skipped, []string, error) {
 	if s.deps.Targets == nil {
@@ -582,43 +590,59 @@ func (s *Service) removeContainers(ctx context.Context, snap *snapshot, removeAn
 		if name == "" {
 			name = c.ServerID
 		}
+		// 存在性探测放在阶段一:后续的只读探测与删除都以它为准,探测失败时还没有任何容器被删。
+		exists, eerr := s.containerExists(ctx, c.ServerID, c.Container)
+		if eerr != nil {
+			failures = append(failures, fmt.Sprintf("%s@%s: %v", c.Container, name, eerr))
+			continue
+		}
 		var volumes []string
 		if removeAnonymousVolumes {
-			// 容器已不存在时无需 inspect(幂等语义);inspect 失败不能掩盖「已删除」这一正常状态。
-			exists, eerr := s.containerExists(ctx, c.ServerID, c.Container)
-			if eerr != nil {
-				failures = append(failures, fmt.Sprintf("%s@%s: %v", c.Container, name, eerr))
-				continue
-			}
 			if exists {
-				volumes, gerr = s.anonymousVolumesOf(ctx, c.ServerID, c.Container)
-				if gerr != nil {
-					failures = append(failures, fmt.Sprintf("%s@%s: 读取匿名卷失败: %v", c.Container, name, gerr))
+				// 容器仍在才能 inspect 出匿名卷;此时 inspect 失败会阻断整次删除,不会留下「删了却没记录」。
+				vols, verr := s.anonymousVolumesOf(ctx, c.ServerID, c.Container)
+				if verr != nil {
+					failures = append(failures, fmt.Sprintf("%s@%s: 读取匿名卷失败: %v", c.Container, name, verr))
 					continue
 				}
+				volumes = vols
 			} else {
 				// 容器已不存在:其匿名卷可能仍悬空,但已无法定位;如实告警,交给人工确认。
 				warnings = append(warnings,
 					fmt.Sprintf("容器 %s 在目标机 %s 上已不存在,无法定位并清理其匿名卷,需手工确认", c.Container, name))
 			}
 		}
-		plans = append(plans, containerCleanupPlan{target: c, serverName: name, volumes: volumes})
+		plans = append(plans, containerCleanupPlan{target: c, serverName: name, exists: exists, volumes: volumes})
 	}
 	if len(failures) > 0 {
 		return nil, nil, skipped, nil, errors.New(strings.Join(failures, "; "))
 	}
 
-	// 阶段二:删除容器(勾选匿名卷清理时带 -v)。
+	// 阶段二:删除容器(勾选匿名卷清理时带 -v)。阶段一确认不存在的不再发命令,直接记为幂等通过。
 	out := make([]ContainerResult, 0, len(plans))
 	for _, p := range plans {
-		removed, err := s.removeOneContainer(ctx, p.target.ServerID, p.target.Container, removeAnonymousVolumes)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s@%s: %v", p.target.Container, p.serverName, err))
+		if !p.exists {
+			out = append(out, ContainerResult{
+				ServerID: p.target.ServerID, ServerName: p.serverName,
+				Container: p.target.Container, Removed: false,
+			})
 			continue
+		}
+		rmErr := s.removeExistingContainer(ctx, p.target.ServerID, p.target.Container, removeAnonymousVolumes)
+		if rmErr != nil {
+			// 阶段一之后容器恰好消失(如 --rm 容器退出、外部删除)时 rm 会报 No such container:
+			// 复核一次,确认已不存在即幂等通过并如实告警;仍存在或无法确认则按失败阻断整次删除。
+			still, cerr := s.containerExists(ctx, p.target.ServerID, p.target.Container)
+			if cerr != nil || still {
+				failures = append(failures, fmt.Sprintf("%s@%s: %v", p.target.Container, p.serverName, rmErr))
+				continue
+			}
+			warnings = append(warnings,
+				fmt.Sprintf("容器 %s 已不在目标机 %s 上(删除命令返回:%v)", p.target.Container, p.serverName, rmErr))
 		}
 		out = append(out, ContainerResult{
 			ServerID: p.target.ServerID, ServerName: p.serverName,
-			Container: p.target.Container, Removed: removed,
+			Container: p.target.Container, Removed: rmErr == nil,
 		})
 	}
 	if len(failures) > 0 {
@@ -637,7 +661,9 @@ func (s *Service) removeContainers(ctx context.Context, snap *snapshot, removeAn
 				})
 			}
 		}
-		volumeResults, warnings = s.verifyAnonymousVolumes(ctx, refs)
+		var verifyWarnings []string
+		volumeResults, verifyWarnings = s.verifyAnonymousVolumes(ctx, refs)
+		warnings = append(warnings, verifyWarnings...)
 	}
 	return out, volumeResults, skipped, warnings, nil
 }
@@ -649,9 +675,18 @@ type dockerMount struct {
 }
 
 // anonymousVolumesOf 返回某容器当前挂载的匿名卷名(空 = 没有匿名卷)。
-// 判定:Mounts 中 Type=volume 的卷,再经 docker volume inspect 确认带
-// com.docker.volume.anonymous 标签;显式命名卷与宿主目录绑定都不会入选。
+//
+// Mounts 中 Type=volume 的卷,满足其一即视为匿名卷:
+//   - 卷名是 Docker 自动生成的 64 位十六进制 ID;或
+//   - docker volume inspect 显示带 com.docker.volume.anonymous 标签(Engine 23.0+ 创建时写入)。
+//
+// docker rm -v 的真实判据是「挂载时未指定源」,标签只是它的可观测代理,且 23.0 之前创建的匿名卷
+// 没有标签 —— 只认标签会漏报:卷被 rm -v 实际删除,回执却写「未发现匿名卷」。
+// 误判方向是安全的:用户手工起的 64 位十六进制卷名会被列出,但 rm -v 不会删它,复核后如实标为未删除。
+// 显式命名卷(非该形态且无标签)与宿主目录绑定都不会入选。
 func (s *Service) anonymousVolumesOf(ctx context.Context, serverID, container string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, containerExecTimeout)
+	defer cancel()
 	out, err := s.exec(ctx, serverID, []string{"docker", "inspect", "--format", "{{json .Mounts}}", container})
 	if err != nil {
 		return nil, err
@@ -676,25 +711,37 @@ func (s *Service) anonymousVolumesOf(ctx context.Context, serverID, container st
 		return nil, nil
 	}
 
+	anonymous := []string{}
+	named := []string{} // 不是自动生成 ID 形态的卷,再查标签确认
+	for _, name := range names {
+		if anonymousVolumeIDRe.MatchString(name) {
+			anonymous = append(anonymous, name)
+			continue
+		}
+		named = append(named, name)
+	}
+	if len(named) == 0 {
+		return anonymous, nil
+	}
+
 	// 多个卷一次 inspect;--format 每个对象输出一行 JSON,顺序与参数一致。
 	args := []string{"docker", "volume", "inspect", "--format", "{{json .Labels}}"}
-	args = append(args, names...)
+	args = append(args, named...)
 	labelsOut, err := s.exec(ctx, serverID, args)
 	if err != nil {
 		return nil, err
 	}
 	lines := strings.Split(strings.TrimSpace(labelsOut), "\n")
-	if len(lines) != len(names) {
-		return nil, fmt.Errorf("docker volume inspect 返回 %d 行,期望 %d 行", len(lines), len(names))
+	if len(lines) != len(named) {
+		return nil, fmt.Errorf("docker volume inspect 返回 %d 行,期望 %d 行", len(lines), len(named))
 	}
-	anonymous := []string{}
 	for i, line := range lines {
 		var labels map[string]string
 		if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &labels); err != nil {
 			return nil, fmt.Errorf("解析卷标签失败: %v", err)
 		}
 		if _, ok := labels[anonymousVolumeLabel]; ok {
-			anonymous = append(anonymous, names[i])
+			anonymous = append(anonymous, named[i])
 		}
 	}
 	return anonymous, nil
@@ -758,6 +805,8 @@ func (s *Service) existingVolumes(ctx context.Context, serverID string, names []
 	if len(names) == 0 {
 		return existing, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, containerExecTimeout)
+	defer cancel()
 	quoted := make([]string, 0, len(names))
 	for _, n := range names {
 		if !volumeNameRe.MatchString(n) {
@@ -782,6 +831,8 @@ func (s *Service) existingVolumes(ctx context.Context, serverID string, names []
 // docker 的 name filter 是正则匹配:容器名里的 "." 等元字符必须转义,否则形近容器
 // (appXv1 vs app.v1)会让 ps 误判存在,rm 精确名又报 No such container,破坏幂等。
 func (s *Service) containerExists(ctx context.Context, serverID, container string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, containerExecTimeout)
+	defer cancel()
 	ids, err := s.exec(ctx, serverID, []string{"docker", "ps", "-aq", "--filter", "name=^" + regexp.QuoteMeta(container) + "$"})
 	if err != nil {
 		return false, err
@@ -789,31 +840,19 @@ func (s *Service) containerExists(ctx context.Context, serverID, container strin
 	return strings.TrimSpace(ids) != "", nil
 }
 
-// removeOneContainer 在一台目标机上删除一个容器;返回是否真的删掉了(不存在 → false,nil)。
+// removeExistingContainer 删除一个阶段一确认仍存在的容器(调用方负责幂等:已不存在的不传进来)。
 // 命令一律 array 化经 target.Exec(不拼 shell);容器名已过白名单。
 // removeAnonymousVolumes=true 时带 -v:只清理容器关联的匿名卷,具名卷与宿主目录绑定不会被删。
-func (s *Service) removeOneContainer(ctx context.Context, serverID, container string, removeAnonymousVolumes bool) (bool, error) {
-	cctx, cancel := context.WithTimeout(ctx, containerExecTimeout)
+func (s *Service) removeExistingContainer(ctx context.Context, serverID, container string, removeAnonymousVolumes bool) error {
+	ctx, cancel := context.WithTimeout(ctx, containerExecTimeout)
 	defer cancel()
-
-	// docker 的 name filter 是正则匹配:容器名里的 "." 等元字符必须转义,否则形近容器
-	// (appXv1 vs app.v1)会让 ps 误判存在,rm 精确名又报 No such container,破坏幂等。
-	exists, err := s.containerExists(cctx, serverID, container)
-	if err != nil {
-		return false, err
-	}
-	if !exists {
-		return false, nil // 已不存在:幂等通过
-	}
 	rmCmd := []string{"docker", "rm", "-f"}
 	if removeAnonymousVolumes {
 		rmCmd = append(rmCmd, "-v")
 	}
 	rmCmd = append(rmCmd, container)
-	if _, err := s.exec(cctx, serverID, rmCmd); err != nil {
-		return false, err
-	}
-	return true, nil
+	_, err := s.exec(ctx, serverID, rmCmd)
+	return err
 }
 
 // exec 执行一条 array 化命令;非零退出码视为失败(摘要取 stderr,截断防撑爆响应)。

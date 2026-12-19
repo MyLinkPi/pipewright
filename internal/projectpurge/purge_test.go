@@ -81,9 +81,12 @@ type fakeTargets struct {
 	servers          map[string]*target.Server
 	existing         map[string]bool
 	mounts           map[string]string   // 容器名 → docker inspect .Mounts JSON
-	anonymous        map[string]bool     // 卷名 → 是否带匿名卷标签
-	containerVolumes map[string][]string // 容器名 → 关联卷名(rm -v 时删除)
+	anonymous        map[string]bool     // 卷名 → 挂载时是否未指定源(即 docker rm -v 会删除的匿名卷)
+	labels           map[string]bool     // 卷名 → docker volume inspect 返回的 Labels 是否带匿名卷标签
+	containerVolumes map[string][]string // 容器名 → 关联卷名(rm -v 时仅删除匿名卷)
 	volumes          map[string]bool     // 当前存在的卷名
+	vanishOnRm       map[string]bool     // 容器名 → rm 报错且容器恰好消失(模拟阶段一之后被外部删除)
+	rmFails          map[string]bool     // 容器名 → rm 报错但容器仍在
 	failServer       string
 	getErrs          map[string]error // 按机器注入 Get 错误(模拟 DB 瞬时故障,区别于已注销)
 	cmds             []string
@@ -127,6 +130,18 @@ func (f *fakeTargets) Exec(_ context.Context, serverID string, cmd []string) (*t
 			return &target.ExecResult{Stdout: "[]\n", ExitCode: 0}, nil
 		case "rm":
 			name := cmd[len(cmd)-1]
+			if f.vanishOnRm[name] {
+				// 与真实 docker 一致:容器不存在时 rm 以非零退出并报 No such container。
+				f.existing[name] = false
+				return &target.ExecResult{
+					Stderr: "Error response from daemon: No such container: " + name, ExitCode: 1,
+				}, nil
+			}
+			if f.rmFails[name] {
+				return &target.ExecResult{
+					Stderr: "Error response from daemon: removal of container " + name + " is already in progress", ExitCode: 1,
+				}, nil
+			}
 			removeVolumes := false
 			for _, arg := range cmd[2 : len(cmd)-1] {
 				if arg == "-v" {
@@ -136,14 +151,17 @@ func (f *fakeTargets) Exec(_ context.Context, serverID string, cmd []string) (*t
 			f.existing[name] = false
 			if removeVolumes {
 				for _, vol := range f.containerVolumes[name] {
-					delete(f.volumes, vol)
+					// 与 docker rm -v 语义一致:只删匿名卷,具名卷保留。
+					if f.anonymous[vol] {
+						delete(f.volumes, vol)
+					}
 				}
 			}
 		case "volume":
 			if len(cmd) >= 3 && cmd[2] == "inspect" {
 				lines := []string{}
 				for _, name := range cmd[5:] {
-					if f.anonymous[name] {
+					if f.labels[name] {
 						lines = append(lines, `{"com.docker.volume.anonymous":""}`)
 					} else {
 						lines = append(lines, "{}")
@@ -443,6 +461,7 @@ func TestExecuteAnonymousVolumesAddsRmVolumesFlag(t *testing.T) {
 		"web-1": `[{"Type":"volume","Name":"anon-a"},{"Type":"volume","Name":"pw-web-1__data"},{"Type":"bind","Name":"","Source":"/tmp","Destination":"/tmp"}]`,
 	}
 	f.tgt.anonymous = map[string]bool{"anon-a": true}
+	f.tgt.labels = map[string]bool{"anon-a": true}
 	f.tgt.containerVolumes = map[string][]string{"web-1": {"anon-a", "pw-web-1__data"}}
 	f.tgt.volumes = map[string]bool{"anon-a": true, "pw-web-1__data": true}
 	res, err := f.svc.Execute(context.Background(), f.projA, Options{
@@ -455,11 +474,18 @@ func TestExecuteAnonymousVolumesAddsRmVolumesFlag(t *testing.T) {
 	if !strings.Contains(joined, "srv-1 docker rm -f -v web-1") {
 		t.Fatalf("勾选匿名卷清理应执行 docker rm -f -v web-1, cmds = %v", f.tgt.cmds)
 	}
+	// 存在性只在阶段一探测一次:阶段二直接据此删除,不再重复 docker ps。
+	if n := strings.Count(joined, "srv-1 docker ps -aq"); n != 1 {
+		t.Fatalf("每个容器应只探测一次存在性, got %d 次, cmds = %v", n, f.tgt.cmds)
+	}
 	if !res.Cleaned.AnonymousVolumesCleaned || !res.Cleaned.AnonymousVolumesRequested {
 		t.Fatalf("成功删除容器且勾选匿名卷清理时应标记已清理: %+v", res.Cleaned)
 	}
 	if len(res.Cleaned.AnonymousVolumes) != 1 || res.Cleaned.AnonymousVolumes[0].Volume != "anon-a" || !res.Cleaned.AnonymousVolumes[0].Removed {
 		t.Fatalf("回执应只列出并确认删除匿名卷 anon-a: %+v", res.Cleaned.AnonymousVolumes)
+	}
+	if !f.tgt.volumes["pw-web-1__data"] {
+		t.Fatalf("具名卷必须保留: %v", f.tgt.volumes)
 	}
 	if !strings.Contains(joined, "docker inspect --format {{json .Mounts}} web-1") ||
 		!strings.Contains(joined, "docker volume inspect --format {{json .Labels}} anon-a pw-web-1__data") {
@@ -530,8 +556,15 @@ func TestExecuteAnonymousVolumesContainerAlreadyGoneNotCleaned(t *testing.T) {
 	if !res.Cleaned.AnonymousVolumesRequested || len(res.Cleaned.AnonymousVolumes) != 0 {
 		t.Fatalf("容器已不存在时回执应为空列表且 Requested=true: %+v", res.Cleaned)
 	}
-	if len(res.Warnings) == 0 {
-		t.Fatalf("容器已不存在、匿名卷无法定位时应给出告警: %+v", res.Warnings)
+	goneWarned := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "web-1") && strings.Contains(w, "已不存在") {
+			goneWarned = true
+			break
+		}
+	}
+	if !goneWarned {
+		t.Fatalf("容器已不存在、匿名卷无法定位时应给出明确告警: %+v", res.Warnings)
 	}
 }
 
@@ -556,8 +589,98 @@ func TestExecuteAnonymousVolumesNoneFound(t *testing.T) {
 	if res.Cleaned.AnonymousVolumesCleaned {
 		t.Fatalf("没有匿名卷时不应标记已清理: %+v", res.Cleaned)
 	}
-	if f.tgt.volumes["pw-web-1__data"] {
+	if !f.tgt.volumes["pw-web-1__data"] {
 		t.Fatalf("具名卷必须保留: %v", f.tgt.volumes)
+	}
+}
+
+// TestExecuteAnonymousVolumesDetectsLegacyUnlabeledVolumes 验证 Engine 23.0 之前创建、没有匿名卷标签的
+// 匿名卷也能靠「Docker 自动生成的 64 位十六进制 ID」识别,不再漏报(docker rm -v 照样会删它);
+// 同时验证误判方向是安全的:用户手工起的 64 位十六进制卷名虽会被列出,但 rm -v 不会删它,复核后如实标为未删除。
+func TestExecuteAnonymousVolumesDetectsLegacyUnlabeledVolumes(t *testing.T) {
+	f := setup(t)
+	legacyID := strings.Repeat("ab", 32)                 // 旧引擎创建的匿名卷:64 位十六进制 ID,无标签
+	userNamedID := strings.Repeat("0123456789abcdef", 4) // 恰好也是 64 位十六进制的用户命名卷
+	f.tgt.mounts = map[string]string{
+		"web-1": `[{"Type":"volume","Name":"` + legacyID + `"},{"Type":"volume","Name":"` + userNamedID + `"}]`,
+	}
+	f.tgt.anonymous = map[string]bool{legacyID: true} // 没有设置 labels:模拟无标签的旧匿名卷
+	f.tgt.containerVolumes = map[string][]string{"web-1": {legacyID, userNamedID}}
+	f.tgt.volumes = map[string]bool{legacyID: true, userNamedID: true}
+
+	res, err := f.svc.Execute(context.Background(), f.projA, Options{
+		Services: true, Containers: true, AnonymousVolumes: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Cleaned.AnonymousVolumes) != 2 {
+		t.Fatalf("无标签的旧匿名卷与 64 位十六进制命名卷都应列入回执: %+v", res.Cleaned.AnonymousVolumes)
+	}
+	removed := map[string]bool{}
+	for _, v := range res.Cleaned.AnonymousVolumes {
+		removed[v.Volume] = v.Removed
+	}
+	if !removed[legacyID] {
+		t.Fatalf("无标签的旧匿名卷应被识别并确认删除: %+v", res.Cleaned.AnonymousVolumes)
+	}
+	if removed[userNamedID] || !f.tgt.volumes[userNamedID] {
+		t.Fatalf("用户命名的卷不会被 rm -v 删除,复核应标为未删除且卷仍在: %+v volumes=%v", res.Cleaned.AnonymousVolumes, f.tgt.volumes)
+	}
+	if f.tgt.volumes[legacyID] {
+		t.Fatalf("无标签的旧匿名卷应已被 rm -v 删除: %v", f.tgt.volumes)
+	}
+	if strings.Contains(strings.Join(f.tgt.cmds, "\n"), "docker volume inspect") {
+		t.Fatalf("两个卷都是自动生成 ID 形态,无需再查标签: %v", f.tgt.cmds)
+	}
+}
+
+// TestExecuteContainerVanishesBeforeRemovalIsIdempotent 验证阶段一确认存在、删除前恰好消失的容器
+// (--rm 容器退出 / 外部删除)按幂等通过:不阻断项目删除,回执如实标注「已不存在」并附告警。
+func TestExecuteContainerVanishesBeforeRemovalIsIdempotent(t *testing.T) {
+	f := setup(t)
+	f.tgt.vanishOnRm = map[string]bool{"web-1": true}
+
+	res, err := f.svc.Execute(context.Background(), f.projA, Options{Services: true, Containers: true})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Cleaned.Containers) != 1 || res.Cleaned.Containers[0].Removed {
+		t.Fatalf("容器在删除前消失应记 Removed=false(不是本次删掉的): %+v", res.Cleaned.Containers)
+	}
+	vanishWarned := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "web-1") && strings.Contains(w, "已不在目标机") {
+			vanishWarned = true
+			break
+		}
+	}
+	if !vanishWarned {
+		t.Fatalf("容器在删除前消失应给出告警: %+v", res.Warnings)
+	}
+	if n := count(t, f.db, `SELECT COUNT(1) FROM projects WHERE id = ?`, f.projA); n != 0 {
+		t.Fatalf("容器已消失不应阻断项目删除")
+	}
+	if len(f.reg.deleted) != 1 || f.reg.deleted[0] != "svc-1" {
+		t.Fatalf("容器已消失不应阻断服务清理: %v", f.reg.deleted)
+	}
+}
+
+// TestExecuteAbortsWhenContainerRemovalFails 验证 rm 报错且容器仍在时阻断整次删除
+// (平台数据与服务都不动,可重试),不会被误当成「容器已消失」放行。
+func TestExecuteAbortsWhenContainerRemovalFails(t *testing.T) {
+	f := setup(t)
+	f.tgt.rmFails = map[string]bool{"web-1": true}
+
+	_, err := f.svc.Execute(context.Background(), f.projA, Options{Services: true, Containers: true})
+	if !errors.Is(err, ErrContainerCleanupFailed) {
+		t.Fatalf("err = %v, want ErrContainerCleanupFailed", err)
+	}
+	if n := count(t, f.db, `SELECT COUNT(1) FROM projects WHERE id = ?`, f.projA); n != 1 {
+		t.Fatalf("容器删除失败时项目必须仍在")
+	}
+	if len(f.reg.deleted) != 0 {
+		t.Fatalf("容器删除失败时不应删服务: %v", f.reg.deleted)
 	}
 }
 
