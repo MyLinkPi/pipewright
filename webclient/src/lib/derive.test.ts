@@ -146,4 +146,30 @@ describe('routeRows', () => {
     expect(rows[0]).toMatchObject({ cidr: '10.0.0.0/8', gateway: 'gw-a(10.126.14.2)', backups: 1, enabled: true })
     expect(rows[1]).toMatchObject({ cidr: '192.168.1.0/24', gateway: '—', backups: 0, enabled: false })
   })
+
+  it('裸 IP 主机路由补全为 /32、去重,并与配置里的网段对齐启用状态', () => {
+    const snap = snapshot({
+      routes: ['192.168.69.6/32'],
+      easytier: {
+        ok: true,
+        err: '',
+        selfIp: '10.126.14.9',
+        hostname: 'host-a',
+        version: '',
+        links: [],
+        proxyCidrs: ['192.168.64.0/21', '192.168.69.6', '192.168.69.6/32'],
+        proxyRoutes: [
+          {
+            cidr: '192.168.69.6',
+            viaIp: '10.126.14.3',
+            viaName: 'gw-b',
+            vias: [{ ip: '10.126.14.3', name: 'gw-b', relay: false, relayVia: '' }],
+          },
+        ],
+      },
+    })
+    const rows = routeRows(snap)
+    expect(rows.map((r) => r.cidr)).toEqual(['192.168.64.0/21', '192.168.69.6/32'])
+    expect(rows[1]).toMatchObject({ gateway: 'gw-b(10.126.14.3)', backups: 0, enabled: true })
+  })
 })

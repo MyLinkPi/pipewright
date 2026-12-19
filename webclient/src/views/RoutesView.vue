@@ -5,7 +5,7 @@ import { useConfigStore } from '../stores/config'
 import { useStatusStore } from '../stores/status'
 import { routeRows } from '../lib/derive'
 import { buildRoutesPatch } from '../lib/configDraft'
-import { validateRoutes } from '../lib/validate'
+import { routeConflict, validateRoutes } from '../lib/validate'
 
 const config = useConfigStore()
 const status = useStatusStore()
@@ -32,16 +32,28 @@ onMounted(async () => {
 })
 
 const available = computed(() => routeRows(status.snapshot))
+
+// 可用行按当前草稿派生:selected 决定开关状态,conflict 是与其它已选网段重叠的对端
+// (重叠的两个网段不能同时启用 —— 未选中的冲突行开关禁用,行内标出冲突对象)。
+const rows = computed(() =>
+  available.value.map((row) => ({
+    ...row,
+    selected: draft.value.includes(row.cidr),
+    conflict: routeConflict(row.cidr, draft.value),
+  })),
+)
+
 const dirty = computed(
   () => JSON.stringify(cleaned(draft.value)) !== JSON.stringify(cleaned(baseline.value)),
 )
 
-function isEnabled(cidr: string): boolean {
-  return draft.value.includes(cidr)
-}
-
 function toggle(cidr: string, on: boolean): void {
   if (on) {
+    const hit = routeConflict(cidr, draft.value)
+    if (hit !== null) {
+      message.warning(`网段「${cidr}」与已选的「${hit}」重叠，不能同时启用`)
+      return
+    }
     if (!draft.value.includes(cidr)) draft.value = [...draft.value, cidr]
   } else {
     draft.value = draft.value.filter((v) => v !== cidr)
@@ -58,6 +70,11 @@ function addManual(): void {
   }
   if (draft.value.includes(cidr)) {
     message.info('该网段已在列表中')
+    return
+  }
+  const hit = routeConflict(cidr, draft.value)
+  if (hit !== null) {
+    message.warning(`网段「${cidr}」与已选的「${hit}」重叠，不能同时启用`)
     return
   }
   draft.value = [...draft.value, cidr]
@@ -94,12 +111,17 @@ async function save(): Promise<void> {
       <template #header-extra>
         <span class="faint">勾选 = 本机经集群隧道路由该网段</span>
       </template>
-      <div v-if="available.length > 0" class="rows">
-        <div v-for="row in available" :key="row.cidr" class="row">
+      <div v-if="rows.length > 0" class="rows">
+        <div v-for="row in rows" :key="row.cidr" class="row">
           <span class="mono cidr">{{ row.cidr }}</span>
           <span class="faint gateway">网关 {{ row.gateway }}</span>
           <n-tag v-if="row.backups > 0" size="small" type="info">+{{ row.backups }} 备</n-tag>
-          <n-switch :value="isEnabled(row.cidr)" @update:value="(v: boolean) => toggle(row.cidr, v)" />
+          <n-tag v-if="row.conflict" size="small" type="warning">与 {{ row.conflict }} 重叠</n-tag>
+          <n-switch
+            :value="row.selected"
+            :disabled="!row.selected && row.conflict !== null"
+            @update:value="(v: boolean) => toggle(row.cidr, v)"
+          />
         </div>
       </div>
       <n-empty v-else description="集群尚未通告任何网段" />

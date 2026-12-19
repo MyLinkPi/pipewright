@@ -101,6 +101,21 @@ test('网段路由:保存后轮询不回写表单', async ({ page }) => {
   await expect(page.getByText('有未保存修改')).toHaveCount(0)
 })
 
+test('网段路由:重叠网段不允许同时启用', async ({ page }) => {
+  await openApp(page)
+  await page.getByRole('link', { name: '网段路由' }).click()
+  const input = page.getByPlaceholder('手动添加 CIDR，如 192.168.30.0/24')
+  // 大网段加入后,再添加落在其中的 /24:应被重叠校验拦下,不进入列表。
+  await input.fill('172.20.0.0/16')
+  await page.getByRole('button', { name: '添加' }).click()
+  await expect(page.locator('.content').getByText('172.20.0.0/16').first()).toBeVisible()
+
+  await input.fill('172.20.1.0/24')
+  await page.getByRole('button', { name: '添加' }).click()
+  await expect(page.getByText('不能同时启用', { exact: false })).toBeVisible()
+  await expect(page.locator('.content').getByText('172.20.1.0/24', { exact: true })).toHaveCount(0)
+})
+
 test('安全组:空行保存给出三段校验提示', async ({ page }) => {
   await openApp(page)
   await page.getByRole('link', { name: '阿里云安全组' }).click()

@@ -25,6 +25,100 @@ export function isCIDR(value: string): boolean {
   return Number.isInteger(n) && n >= 0 && n <= max
 }
 
+// RouteNet 是网段解析结果:同族(bits 相同)才能比较,start/end 为闭区间地址值。
+interface RouteNet {
+  bits: 32 | 128
+  start: bigint
+  end: bigint
+}
+
+function ipv4ToBigInt(value: string): bigint | null {
+  const parts = value.split('.')
+  if (parts.length !== 4) return null
+  let num = 0n
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const octet = Number(part)
+    if (octet > 255) return null
+    num = (num << 8n) | BigInt(octet)
+  }
+  return num
+}
+
+function ipv6ToBigInt(value: string): bigint | null {
+  let v = value.trim()
+  if (!/^[0-9a-fA-F:.]+$/.test(v)) return null
+  if (v.includes('.')) {
+    // 内嵌 IPv4(如 ::ffff:192.168.0.1):换算成最后两组十六进制。
+    const idx = v.lastIndexOf(':')
+    const v4 = idx >= 0 ? ipv4ToBigInt(v.slice(idx + 1)) : null
+    if (v4 === null) return null
+    const high = ((v4 >> 16n) & 0xffffn).toString(16)
+    const low = (v4 & 0xffffn).toString(16)
+    v = `${v.slice(0, idx + 1)}${high}:${low}`
+  }
+  const halves = v.split('::')
+  if (halves.length > 2) return null
+  const parseGroups = (part: string): string[] | null => {
+    if (part === '') return []
+    const groups = part.split(':')
+    return groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g)) ? groups : null
+  }
+  const left = parseGroups(halves[0])
+  const right = halves.length === 2 ? parseGroups(halves[1]) : []
+  if (left === null || right === null) return null
+  const given = left.length + right.length
+  // 「::」至少压缩一组;无「::」时须恰好 8 组。
+  if (halves.length === 2 ? given > 7 : given !== 8) return null
+  const groups = [...left, ...new Array<string>(8 - given).fill('0'), ...right]
+  let num = 0n
+  for (const g of groups) num = (num << 16n) | BigInt(parseInt(g, 16))
+  return num
+}
+
+function parseRouteNet(value: string): RouteNet | null {
+  const v = value.trim()
+  const pieces = v.split('/')
+  if (pieces.length !== 2) return null
+  const [addr, bitText] = pieces
+  if (!/^\d{1,3}$/.test(bitText)) return null
+  const bits = Number(bitText)
+  const maxBits = addr.includes(':') ? 128 : 32
+  if (bits > maxBits) return null
+  const num = maxBits === 128 ? ipv6ToBigInt(addr) : ipv4ToBigInt(addr)
+  if (num === null) return null
+  const hostMask = (1n << BigInt(maxBits - bits)) - 1n
+  const mask = ((1n << BigInt(maxBits)) - 1n) ^ hostMask
+  const start = num & mask
+  return { bits: maxBits, start, end: start | hostMask }
+}
+
+// normalizeCIDR 归一化网段写法:裸 IP 补全为 /32(IPv6 为 /128),已是合法 CIDR 时
+// 原样返回;非法返回 null。EasyTier 路由表把 /32 主机路由输出成裸 IP(如 192.168.69.6),
+// 直接存入 routes 会被后端 Normalize 判成非法 CIDR。
+export function normalizeCIDR(value: string): string | null {
+  const v = value.trim()
+  if (v === '') return null
+  const cidr = v.includes('/') ? v : `${v}/${v.includes(':') ? 128 : 32}`
+  return parseRouteNet(cidr) === null ? null : cidr
+}
+
+// routeConflict 返回 selected 中与 candidate 重叠的第一个网段(归一化后比较;自身不计)。
+// 重叠 = 同族且地址区间相交 —— 同时启用会让同一段地址经两个前缀路由,须二选一。
+export function routeConflict(candidate: string, selected: string[]): string | null {
+  const normalized = normalizeCIDR(candidate)
+  const a = normalized === null ? null : parseRouteNet(normalized)
+  if (a === null) return null
+  for (const raw of selected) {
+    const other = normalizeCIDR(raw)
+    if (other === null || other === normalized) continue
+    const b = parseRouteNet(other)
+    if (b === null || b.bits !== a.bits) continue
+    if (a.start <= b.end && b.start <= a.end) return other
+  }
+  return null
+}
+
 // isPeerAddress 接受 EasyTier 的 peer 形式(tcp://host:port、udp://、ws://、wss://、quic://)
 // 或裸 host:port。
 export function isPeerAddress(value: string): boolean {

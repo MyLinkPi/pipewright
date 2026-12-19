@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { isCIDR, isIP, isPeerAddress, validateGroups, validateProxies, validateRoutes, validateSecGroups, validateVirtualIP } from './validate'
+import {
+  isCIDR,
+  isIP,
+  isPeerAddress,
+  normalizeCIDR,
+  routeConflict,
+  validateGroups,
+  validateProxies,
+  validateRoutes,
+  validateSecGroups,
+  validateVirtualIP,
+} from './validate'
 
 describe('isIP', () => {
   it('接受合法 IPv4 与 IPv6', () => {
@@ -57,6 +68,48 @@ describe('validateRoutes', () => {
     expect(validateRoutes(['', '  '])).toBeNull()
     expect(validateRoutes(['10.0.0.0/8'])).toBeNull()
     expect(validateRoutes(['10.0.0.0/8', 'bad'])).toContain('bad')
+  })
+})
+
+describe('normalizeCIDR', () => {
+  it('裸 IP 补全为 /32(IPv6 为 /128),CIDR 原样返回', () => {
+    expect(normalizeCIDR('192.168.69.6')).toBe('192.168.69.6/32')
+    expect(normalizeCIDR(' fd00::1 ')).toBe('fd00::1/128')
+    expect(normalizeCIDR('192.168.30.0/24')).toBe('192.168.30.0/24')
+    expect(normalizeCIDR('fd00::/64')).toBe('fd00::/64')
+  })
+
+  it('非法值返回 null', () => {
+    expect(normalizeCIDR('')).toBeNull()
+    expect(normalizeCIDR('bad')).toBeNull()
+    expect(normalizeCIDR('192.168.30.0/33')).toBeNull()
+    expect(normalizeCIDR('300.1.0.0/16')).toBeNull()
+  })
+})
+
+describe('routeConflict', () => {
+  it('包含关系(大网段覆盖小网段/主机路由)判为重叠', () => {
+    expect(routeConflict('192.168.69.6', ['192.168.64.0/21'])).toBe('192.168.64.0/21')
+    expect(routeConflict('192.168.64.0/21', ['192.168.69.6/32'])).toBe('192.168.69.6/32')
+    expect(routeConflict('10.0.0.0/8', ['10.1.0.0/16'])).toBe('10.1.0.0/16')
+  })
+
+  it('相邻/不相交网段不重叠', () => {
+    expect(routeConflict('192.168.63.0/24', ['192.168.64.0/21'])).toBeNull()
+    expect(routeConflict('192.168.72.0/24', ['192.168.64.0/21'])).toBeNull()
+    expect(routeConflict('192.168.1.0/24', ['192.168.2.0/24'])).toBeNull()
+  })
+
+  it('同一网段自身不计;不同地址族不比较;非法输入不误判', () => {
+    expect(routeConflict('10.0.0.0/8', ['10.0.0.0/8'])).toBeNull()
+    expect(routeConflict('10.0.0.0/8', ['fd00::/64'])).toBeNull()
+    expect(routeConflict('bad', ['10.0.0.0/8'])).toBeNull()
+    expect(routeConflict('10.0.0.0/8', ['bad'])).toBeNull()
+  })
+
+  it('IPv6 重叠同样识别', () => {
+    expect(routeConflict('fd00::1', ['fd00::/64'])).toBe('fd00::/64')
+    expect(routeConflict('fd00:1::/64', ['fd00::/64'])).toBeNull()
   })
 })
 

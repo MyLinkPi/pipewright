@@ -5,6 +5,7 @@ import type {
   StatusSnapshot,
 } from '../api/types'
 import { latency, orDash } from './format'
+import { normalizeCIDR } from './validate'
 
 export type ConnectionState =
   | 'service-down'
@@ -127,24 +128,30 @@ export interface RouteRow {
 }
 
 export function routeRows(snap: StatusSnapshot | null): RouteRow[] {
-  const cidrs = snap?.easytier?.proxyCidrs ?? []
-  const enabled = new Set(snap?.routes ?? [])
+  const enabled = new Set((snap?.routes ?? []).map((cidr) => normalizeCIDR(cidr) ?? cidr.trim()))
   const byCIDR = new Map<string, ProxyRoute>()
   for (const route of snap?.easytier?.proxyRoutes ?? []) {
-    byCIDR.set(route.cidr, route)
+    byCIDR.set(normalizeCIDR(route.cidr) ?? route.cidr, route)
   }
-  return cidrs.map((cidr) => {
+  const rows: RouteRow[] = []
+  const seen = new Set<string>()
+  for (const raw of snap?.easytier?.proxyCidrs ?? []) {
+    // EasyTier 把 /32 主机路由输出成裸 IP:补全成 CIDR,否则勾选后保存会被判非法。
+    const cidr = normalizeCIDR(raw) ?? raw
+    if (seen.has(cidr)) continue
+    seen.add(cidr)
     const route = byCIDR.get(cidr)
     const label = route
       ? `${orDash(route.viaName)}(${orDash(route.viaIp)})`
       : '—'
-    return {
+    rows.push({
       cidr,
       gateway: label,
       backups: route && route.vias.length > 1 ? route.vias.length - 1 : 0,
       enabled: enabled.has(cidr),
-    }
-  })
+    })
+  }
+  return rows
 }
 
 export function enabledRouteSet(snap: StatusSnapshot | null): Set<string> {
