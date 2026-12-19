@@ -227,6 +227,31 @@ func TestRenderParams(t *testing.T) {
 		if _, err := svc.Render(ctx, pwTpl.ID, map[string]string{"port": "70000"}); !errors.Is(err, ErrInvalidValue) {
 			t.Fatalf("playwright 端口越界应 ErrInvalidValue,得 %v", err)
 		}
+
+		// 8) postgres:镜像参数走 options 白名单 —— 默认 16-alpine;选 pgvector 渲染 pgvector 镜像
+		//    (建库联动的 password/port 参数不受影响);白名单外的镜像名拒绝。
+		var pg *Template
+		for i := range list {
+			if list[i].Name == "postgres" {
+				pg = &list[i]
+			}
+		}
+		if pg == nil {
+			t.Fatal("缺 postgres 内置模板")
+		}
+		res, err = svc.Render(ctx, pg.ID, map[string]string{})
+		if err != nil || !strings.Contains(res.Compose, "image: postgres:16-alpine") || strings.Contains(res.Compose, "{{") {
+			t.Fatalf("postgres 默认渲染:%v\n%s", err, res.Compose)
+		}
+		res, err = svc.Render(ctx, pg.ID, map[string]string{"image": "pgvector/pgvector:pg16", "port": "15432"})
+		if err != nil || !strings.Contains(res.Compose, "image: pgvector/pgvector:pg16") || !strings.Contains(res.Compose, "15432:5432") {
+			t.Fatalf("pgvector 镜像渲染:%v\n%s", err, res.Compose)
+		}
+		for _, bad := range []string{"postgres:99", "evil:1\nx: y"} {
+			if _, err := svc.Render(ctx, pg.ID, map[string]string{"image": bad}); !errors.Is(err, ErrInvalidValue) {
+				t.Fatalf("白名单外镜像 %q 应 ErrInvalidValue,得 %v", bad, err)
+			}
+		}
 	})
 }
 
@@ -254,6 +279,41 @@ func TestCustomTemplateCRUD(t *testing.T) {
 		bad2 := CreateInput{Name: "ok-name", ComposeYAML: "services:\n  a:\n    image: x:{{bad name}}\n", Params: []ParamSpec{{Name: "bad name"}}}
 		if _, err := svc.Create(ctx, bad2); !errors.Is(err, ErrInvalidParam) {
 			t.Fatalf("非法参数名应 ErrInvalidParam,得 %v", err)
+		}
+
+		// options 白名单 schema 校验:非 string 类型拒绝;默认值不在选项内拒绝;选项非法值拒绝。
+		badOptType := CreateInput{Name: "opt-type", ComposeYAML: "services:\n  a:\n    image: x\n",
+			Params: []ParamSpec{{Name: "flavor", Type: ParamTypeSecret, Options: []string{"a", "b"}}}}
+		if _, err := svc.Create(ctx, badOptType); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("secret 带 options 应 ErrInvalidParam,得 %v", err)
+		}
+		badOptDef := CreateInput{Name: "opt-def", ComposeYAML: "services:\n  a:\n    image: x\n",
+			Params: []ParamSpec{{Name: "flavor", Type: ParamTypeString, Default: "c", Options: []string{"a", "b"}}}}
+		if _, err := svc.Create(ctx, badOptDef); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("默认值不在选项内应 ErrInvalidParam,得 %v", err)
+		}
+		badOptVal := CreateInput{Name: "opt-val", ComposeYAML: "services:\n  a:\n    image: x\n",
+			Params: []ParamSpec{{Name: "flavor", Type: ParamTypeString, Options: []string{"a", "b\nc"}}}}
+		if _, err := svc.Create(ctx, badOptVal); !errors.Is(err, ErrInvalidParam) {
+			t.Fatalf("非法选项值应 ErrInvalidParam,得 %v", err)
+		}
+		// 合法 options 模板:渲染值必须在选项内。
+		opt, err := svc.Create(ctx, CreateInput{
+			Name:        "opt-ok",
+			ComposeYAML: "services:\n  a:\n    image: {{flavor}}\n",
+			Params:      []ParamSpec{{Name: "flavor", Type: ParamTypeString, Default: "a", Options: []string{"a", "b"}}},
+		})
+		if err != nil {
+			t.Fatalf("创建 options 模板:%v", err)
+		}
+		if res, err := svc.Render(ctx, opt.ID, map[string]string{"flavor": "b"}); err != nil || !strings.Contains(res.Compose, "image: b") {
+			t.Fatalf("选项内值渲染:%v\n%s", err, res.Compose)
+		}
+		if _, err := svc.Render(ctx, opt.ID, map[string]string{"flavor": "c"}); !errors.Is(err, ErrInvalidValue) {
+			t.Fatalf("选项外值应 ErrInvalidValue,得 %v", err)
+		}
+		if res, err := svc.Render(ctx, opt.ID, map[string]string{}); err != nil || !strings.Contains(res.Compose, "image: a") {
+			t.Fatalf("选项默认值渲染:%v\n%s", err, res.Compose)
 		}
 
 		// 更新 + 渲染联动。

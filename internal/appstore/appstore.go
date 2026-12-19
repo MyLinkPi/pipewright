@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,12 +74,13 @@ var (
 
 // ParamSpec 是一个模板参数的定义(前端据此渲染表单)。
 type ParamSpec struct {
-	Name         string `json:"name"`
-	Label        string `json:"label,omitempty"`
-	Type         string `json:"type"` // string | int | secret
-	Default      string `json:"default,omitempty"`
-	Required     bool   `json:"required"`
-	AutoGenerate bool   `json:"autoGenerate,omitempty"` // 仅 secret:空缺时自动生成
+	Name         string   `json:"name"`
+	Label        string   `json:"label,omitempty"`
+	Type         string   `json:"type"` // string | int | secret
+	Default      string   `json:"default,omitempty"`
+	Required     bool     `json:"required"`
+	AutoGenerate bool     `json:"autoGenerate,omitempty"` // 仅 secret:空缺时自动生成
+	Options      []string `json:"options,omitempty"`      // string 参数的白名单选项:非空时前端渲染下拉框,值必须 ∈ Options
 }
 
 // Template 是一个应用模板。
@@ -274,8 +276,11 @@ func sameBuiltin(a, b *Template) bool {
 		a.Icon != b.Icon || a.ComposeYAML != b.ComposeYAML || len(a.Params) != len(b.Params) {
 		return false
 	}
+	// ParamSpec 含 Options 切片不可用 ==,逐字段比。
 	for i := range a.Params {
-		if a.Params[i] != b.Params[i] {
+		x, y := a.Params[i], b.Params[i]
+		if x.Name != y.Name || x.Label != y.Label || x.Type != y.Type || x.Default != y.Default ||
+			x.Required != y.Required || x.AutoGenerate != y.AutoGenerate || !slices.Equal(x.Options, y.Options) {
 			return false
 		}
 	}
@@ -321,6 +326,10 @@ func (s *service) Render(ctx context.Context, id string, params map[string]strin
 		if err := validateValue(p, raw); err != nil {
 			return nil, err
 		}
+		// options 白名单:渲染值必须 ∈ Options(下拉框防手滑/防注入的双保险)。
+		if len(p.Options) > 0 && !slices.Contains(p.Options, raw) {
+			return nil, fmt.Errorf("%w:%s(须为给定选项之一)", ErrInvalidValue, p.Name)
+		}
 		used[p.Name] = raw
 	}
 
@@ -362,6 +371,22 @@ func validateParams(ps []ParamSpec) error {
 		case ParamTypeString, ParamTypeInt, ParamTypeSecret:
 		default:
 			return ErrInvalidParam
+		}
+		// options 白名单:仅 string 参数可带(下拉框);选项逐个过值校验,默认值必须在选项内。
+		if len(p.Options) > 0 {
+			if p.Type != ParamTypeString {
+				return ErrInvalidParam
+			}
+			seenOpt := map[string]bool{}
+			for _, o := range p.Options {
+				if o == "" || seenOpt[o] || !valueRe.MatchString(o) {
+					return ErrInvalidParam
+				}
+				seenOpt[o] = true
+			}
+			if p.Default != "" && !seenOpt[p.Default] {
+				return ErrInvalidParam
+			}
 		}
 		if p.Default != "" {
 			if err := validateValue(p, p.Default); err != nil {

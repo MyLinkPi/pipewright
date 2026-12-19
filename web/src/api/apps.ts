@@ -26,6 +26,8 @@ export interface AppParamSpec {
   default?: string
   required: boolean
   autoGenerate?: boolean
+  /** string 参数的白名单选项:非空时部署表单渲染为下拉框(后端强校验值必须 ∈ options)。 */
+  options?: string[]
 }
 
 export interface AppTemplate {

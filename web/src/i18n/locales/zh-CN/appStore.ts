@@ -30,7 +30,7 @@ export default {
     description: '描述',
     compose: 'compose YAML(用 {\'{{param}}\'} 占位)',
     params: '参数(每行一条)',
-    paramsHint: '每行一条,格式为 名称:类型:默认值;名称前加 * 表示必填;类型可选 string|int|secret(secret 留空时自动生成)。',
+    paramsHint: '每行一条,格式为 名称:类型:默认值;名称前加 * 表示必填;类型可选 string|int|secret(secret 留空时自动生成);类型写 select 时该段用 | 分隔选项(第一项即默认值,也是第一个下拉选项),渲染为下拉框。',
   },
   templateCreated: '模板已创建',
   templateCreateFail: '创建模板失败',

@@ -201,7 +201,8 @@ async function prefillLegacy(): Promise<void> {
     if (ctx.legacy) {
       for (const p of deploying.value.params) {
         const v = ctx.params[p.name]
-        if (v) paramValues.value[p.name] = v
+        // 反推值不在 options 候选表(旧版本已下架)时收敛,防「显示第一项、提交旧值」错位。
+        if (v) paramValues.value[p.name] = convergeOptions(p, v)
       }
       // 反推到的 secret 默认明文展示(与升级模式同姿态),可隐藏。
       const show: Record<string, boolean> = {}
@@ -336,6 +337,14 @@ function onDeployServer(v: string): void {
   if (deploying.value) prefillHostParams(deploying.value, v)
 }
 
+// convergeOptions options 参数的值收敛到选项内:现值不在候选表(如模板改版换了候选值/旧部署
+// 用的版本已下架)时回落默认值,默认值也不在候选则回落第一项。保证「下拉框显示的 = 实际提交
+// 的」—— select 绑定的值不在选项内时会显示第一项、提交的却是原值,后端会以「值非法」硬拒绝。
+function convergeOptions(p: AppParamSpec, cur: string): string {
+  if (!p.options?.length || p.options.includes(cur)) return cur
+  return p.default && p.options.includes(p.default) ? p.default : (p.options[0] ?? '')
+}
+
 function openDeploy(tpl: AppTemplate): void {
   deploying.value = tpl
   deployResult.value = null
@@ -350,7 +359,7 @@ function openDeploy(tpl: AppTemplate): void {
   showSecret.value = {}
   deployServer.value = servers.value.length === 1 ? servers.value[0].id : ''
   const vals: Record<string, string> = {}
-  for (const p of tpl.params) vals[p.name] = p.default ?? ''
+  for (const p of tpl.params) vals[p.name] = convergeOptions(p, p.default ?? '')
   paramValues.value = vals
   if (deployServer.value) {
     prefillHostParams(tpl, deployServer.value)
@@ -374,7 +383,7 @@ async function enterUpgradeMode(): Promise<void> {
     upgradeSecrets.value = Object.keys(ctx.secrets ?? {})
     const vals: Record<string, string> = {}
     for (const p of deploying.value.params) {
-      vals[p.name] = ctx.params[p.name] ?? (ctx.secrets?.[p.name] ?? '')
+      vals[p.name] = convergeOptions(p, ctx.params[p.name] ?? (ctx.secrets?.[p.name] ?? ''))
     }
     paramValues.value = vals
     // secret 默认明文:现值已预填在表单里,打码只是视觉障碍;需要遮挡再点「隐藏」。
@@ -559,21 +568,31 @@ const customBusy = ref(false)
 async function submitCustom(): Promise<void> {
   customBusy.value = true
   try {
-    // params 用简洁行式语法:name:type:default(required 标 *;secret 空缺自动生成)。
+    // params 用简洁行式语法:name:type:default(required 标 *;secret 空缺自动生成;
+    // 类型写 select 时该段用 | 分隔选项,首段为默认值,如
+    // image:select:postgres:16-alpine|pgvector/pgvector:pg16 → 渲染为下拉框)。
     const params: AppParamSpec[] = []
     for (const line of customForm.value.paramsText.split('\n')) {
       const raw = line.trim()
       if (!raw) continue
       const required = raw.startsWith('*')
       const body = required ? raw.slice(1).trim() : raw
-      const [name, type = 'string', def = ''] = body.split(':').map((x) => x.trim())
-      params.push({
-        name,
-        type: type === 'int' || type === 'secret' ? type : 'string',
-        default: def,
-        required,
-        autoGenerate: type === 'secret',
-      })
+      const [name, type = 'string', ...rest] = body.split(':').map((x) => x.trim())
+      // 默认值自身可含冒号(镜像 tag 等),取冒号后的全部余段拼接。
+      const def = rest.join(':')
+      if (type === 'select') {
+        const [d = '', ...opts] = def.split('|').map((x) => x.trim())
+        // 首段既是默认值,也必须是第一个选项:后端要求 default ∈ options、渲染值 ∈ options。
+        params.push({ name, type: 'string', default: d, required, options: [d, ...opts].filter(Boolean) })
+      } else {
+        params.push({
+          name,
+          type: type === 'int' || type === 'secret' ? type : 'string',
+          default: def,
+          required,
+          autoGenerate: type === 'secret',
+        })
+      }
     }
     await createAppTemplate({
       name: customForm.value.name,
@@ -822,9 +841,13 @@ async function removeCustom(tpl: AppTemplate): Promise<void> {
               <span v-if="p.autoGenerate && deployMode === 'deploy'" class="apps__hint">· {{ t('appStore.deploy.autogen') }}</span>
               <span v-if="deployMode === 'upgrade' && upgradeSecrets.includes(p.name)" class="apps__hint">· {{ t('appStore.upgrade.hasSecret') }}</span>
             </span>
+            <!-- options 白名单参数:下拉框(后端强校验值 ∈ options,防手滑/防注入) -->
+            <select v-if="p.options?.length" v-model="paramValues[p.name]" class="field__in">
+              <option v-for="o in p.options" :key="o" :value="o">{{ o }}</option>
+            </select>
             <!-- secret:有预填现值(升级模式边车值 / 部署模式 legacy 反推值)→ 明文行可改;
                  部署模式且无预填 → 自动生成占位 -->
-            <template v-if="p.type === 'secret' && (deployMode === 'upgrade' || paramValues[p.name])">
+            <template v-else-if="p.type === 'secret' && (deployMode === 'upgrade' || paramValues[p.name])">
               <div class="apps__secret-row">
                 <input
                   v-model="paramValues[p.name]"

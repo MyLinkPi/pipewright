@@ -684,3 +684,155 @@ describe('AppStore 卸载', () => {
     expect(w.text()).toContain('确认卸载') // 弹窗仍在,可重试
   })
 })
+
+describe('AppStore 参数 options 白名单下拉', () => {
+  const pgTpl: AppTemplate = {
+    id: 't9',
+    name: 'postgres',
+    displayName: 'PostgreSQL',
+    description: '',
+    icon: '🐘',
+    composeYaml: '',
+    builtin: true,
+    createdAt: '',
+    updatedAt: '',
+    params: [
+      {
+        name: 'image',
+        label: '镜像版本',
+        type: 'string',
+        default: 'postgres:16-alpine',
+        required: false,
+        options: ['postgres:16-alpine', 'postgres:17-alpine', 'pgvector/pgvector:pg16'],
+      },
+      { name: 'password', label: 'postgres 密码', type: 'secret', required: true, autoGenerate: true },
+    ],
+  }
+
+  it('带 options 的参数渲染下拉框:选项齐全、默认选中;选 pgvector 随部署提交', async () => {
+    h.listAppTemplates.mockResolvedValue({ items: [pgTpl] })
+    h.deployApp.mockResolvedValue({
+      serverId: 's1', name: 'postgres', ok: true, output: '', error: '',
+      params: { image: 'pgvector/pgvector:pg16', password: 'gen-pw' },
+    })
+    const w = mount(AppStore)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('部署'))!.trigger('click')
+    await nextTick()
+    await selectServer(w, 's1')
+    await flushPromises()
+
+    // 下拉框渲染:选项齐全,默认值为默认镜像;非 options 参数仍是输入框。
+    const label = w.findAll('label.field').find((l) => l.text().includes('镜像版本'))!
+    const sel = label.find('select')
+    expect(sel.exists()).toBe(true)
+    const opts = sel.findAll('option').map((o) => o.element.value)
+    expect(opts).toEqual(['postgres:16-alpine', 'postgres:17-alpine', 'pgvector/pgvector:pg16'])
+    expect((sel.element as HTMLSelectElement).value).toBe('postgres:16-alpine')
+
+    // 选中 pgvector → 提交时 image 参数取下拉选中值。
+    await sel.setValue('pgvector/pgvector:pg16')
+    await w.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(h.deployApp).toHaveBeenCalledTimes(1)
+    expect(h.deployApp.mock.calls[0][1]).toBe('t9')
+    expect(h.deployApp.mock.calls[0][2]).toMatchObject({ image: 'pgvector/pgvector:pg16' })
+  })
+
+  it('自定义模板 paramsText 支持 select 语法:name:select:默认|选项… 解析为 options', async () => {
+    h.listAppTemplates.mockResolvedValue({ items: [] })
+    h.createAppTemplate.mockResolvedValue({ id: 't-new', name: 'my-app', params: [] })
+    const w = mount(AppStore)
+    await flushPromises()
+
+    // 打开「新建模板」表单(页头入口按钮)。
+    await w.findAll('button').find((b) => b.text().includes('新建模板'))!.trigger('click')
+    await nextTick()
+    const form = w.find('form')
+    const inputs = form.findAll('input')
+    await inputs[0].setValue('my-app') // 名称
+    await inputs[1].setValue('我的应用') // 显示名
+    const tas = form.findAll('textarea')
+    await tas[0].setValue('services:\n  a:\n    image: {{flavor}}\n') // compose
+    await tas[1].setValue('flavor:select:postgres:16-alpine|pgvector/pgvector:pg16') // 参数
+    await form.trigger('submit')
+    await flushPromises()
+
+    expect(h.createAppTemplate).toHaveBeenCalledTimes(1)
+    const sent = h.createAppTemplate.mock.calls[0][0]
+    // 首段既是默认值也是第一个选项 —— 后端要求 default ∈ options,否则创建直接被拒。
+    expect(sent.params).toEqual([
+      { name: 'flavor', type: 'string', default: 'postgres:16-alpine', required: false, options: ['postgres:16-alpine', 'pgvector/pgvector:pg16'] },
+    ])
+  })
+
+  it('升级模式:边车现值不在选项内时收敛为默认值(下拉显示 = 实际提交值)', async () => {
+    h.listAppTemplates.mockResolvedValue({ items: [pgTpl] })
+    h.listAppInstances.mockResolvedValue({
+      items: [mkInstance({ templateId: 't9', templateName: 'postgres', displayName: 'PostgreSQL', icon: '🐘', stackName: 'postgres', instance: '' })],
+    })
+    // 旧部署选了已不在候选表里的镜像版本(如模板改版下线了该版本)。
+    h.getAppUpgradeContext.mockResolvedValue({
+      found: true,
+      stackName: 'postgres',
+      params: { image: 'postgres:15-alpine' },
+      secrets: {},
+      cpus: '',
+      memory: '',
+    })
+    h.upgradeApp.mockResolvedValue({ serverId: 's2', name: 'postgres', ok: true, output: '', error: '' })
+
+    const w = mount(AppStore)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('升级'))!.trigger('click')
+    await flushPromises()
+
+    const label = w.findAll('label.field').find((l) => l.text().includes('镜像版本'))!
+    const sel = label.find('select')
+    expect(sel.exists()).toBe(true)
+    const shown = (sel.element as HTMLSelectElement).value
+    expect(shown).toBe('postgres:16-alpine')
+
+    await w.find('form').trigger('submit')
+    await flushPromises()
+    expect(h.upgradeApp).toHaveBeenCalledTimes(1)
+    // 提交值与下拉显示一致,不会出现「看着是 16、提交的是 15」。
+    expect(h.upgradeApp.mock.calls[0][2]).toMatchObject({ image: shown })
+  })
+
+  it('legacy 重新部署:反推值不在选项内时收敛为默认值(下拉显示 = 实际提交值)', async () => {
+    h.listAppTemplates.mockResolvedValue({ items: [pgTpl] })
+    h.listAppInstances.mockResolvedValue({
+      items: [mkInstance({
+        legacy: true, templateId: 't9', templateName: 'postgres', displayName: 'PostgreSQL', icon: '🐘', stackName: 'postgres', instance: '', deployedAt: '',
+      })],
+    })
+    // 旧 compose 反推出的镜像版本已不在模板候选表(如模板改版下架了 15)。
+    h.getAppUpgradeContext.mockResolvedValue({
+      found: false,
+      legacy: true,
+      stackName: 'postgres',
+      params: { image: 'postgres:15-alpine' },
+      secrets: {},
+      cpus: '',
+      memory: '',
+    })
+    h.deployApp.mockResolvedValue({ serverId: 's2', name: 'postgres', ok: true, output: '', error: '' })
+
+    const w = mount(AppStore)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('重新部署'))!.trigger('click')
+    await flushPromises()
+
+    const sel = w.findAll('label.field').find((l) => l.text().includes('镜像版本'))!.find('select')
+    expect(sel.exists()).toBe(true)
+    const shown = (sel.element as HTMLSelectElement).value
+    expect(shown).toBe('postgres:16-alpine')
+
+    await w.find('form').trigger('submit')
+    await flushPromises()
+    expect(h.deployApp).toHaveBeenCalledTimes(1)
+    expect(h.deployApp.mock.calls[0][2]).toMatchObject({ image: shown })
+  })
+})

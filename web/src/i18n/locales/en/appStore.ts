@@ -27,7 +27,7 @@ export default {
     description: "Description",
     compose: "Compose YAML (use {'{{param}}'} placeholders)",
     params: "Params (one per line)",
-    paramsHint: "One entry per line, formatted as name:type:default; prefix the name with * to mark it required; type is string|int|secret (a blank secret is generated automatically).",
+    paramsHint: "One entry per line, formatted as name:type:default; prefix the name with * to mark it required; type is string|int|secret (a blank secret is generated automatically); with type select, split that segment into options with | (the first one is the default and the first option) to render a dropdown.",
   },
   templateCreated: "Template created",
   templateCreateFail: "Failed to create template",

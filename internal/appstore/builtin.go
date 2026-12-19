@@ -56,11 +56,11 @@ volumes:
 	{
 		Name:        "postgres",
 		DisplayName: "PostgreSQL",
-		Description: "关系型数据库;数据落具名卷 postgres-data。部署成功后自动登记到「设置 → 数据库」,可在「数据库」页在线管理。",
+		Description: "关系型数据库;数据落具名卷 postgres-data。部署成功后自动登记到「设置 → 数据库」,可在「数据库」页在线管理。镜像版本可选 pgvector 向量检索版(pgvector/pgvector:pgNN,含 PG 全量内核 + pgvector 扩展,建扩展:CREATE EXTENSION vector)。",
 		Icon:        "🐘",
 		ComposeYAML: `services:
   postgres:
-    image: postgres:{{version}}
+    image: {{image}}
     restart: unless-stopped
     environment:
       POSTGRES_PASSWORD: {{password}}
@@ -72,7 +72,10 @@ volumes:
   postgres-data:
 `,
 		Params: []ParamSpec{
-			{Name: "version", Label: "镜像版本", Type: ParamTypeString, Default: "16-alpine"},
+			{
+				Name: "image", Label: "镜像版本", Type: ParamTypeString, Default: "postgres:16-alpine",
+				Options: []string{"postgres:16-alpine", "postgres:17-alpine", "pgvector/pgvector:pg16", "pgvector/pgvector:pg17"},
+			},
 			{Name: "password", Label: "postgres 密码", Type: ParamTypeSecret, Required: true, AutoGenerate: true},
 			{Name: "port", Label: "宿主端口", Type: ParamTypeInt, Default: "5432"},
 		},
