@@ -104,6 +104,7 @@ const builtinCategory: Record<string, string> = {
   'trivy-server': 'security',
   'nuclei-runner': 'security',
   safeline: 'security',
+  clamav: 'security',
 }
 const categoryOrder = ['db', 'mq', 'storage', 'web', 'security', 'custom'] as const
 type CategoryKey = (typeof categoryOrder)[number]
@@ -918,6 +919,11 @@ async function removeCustom(tpl: AppTemplate): Promise<void> {
             {{ t('appStore.deploy.redisAutoRegistered') }}<template v-if="deployResult.redisNote"> · {{ deployResult.redisNote }}</template>
           </p>
           <p v-else-if="deployResult.redisNote" class="apps__reg-warn">{{ deployResult.redisNote }}</p>
+          <!-- 扫描器联动(trivy/nuclei/safeline/clamav):部署成功后自动登记安全中心的结果 -->
+          <p v-if="deployResult.scannerRegistered" class="apps__reg-ok">
+            {{ t('appStore.deploy.scannerAutoRegistered') }}<template v-if="deployResult.scannerNote"> · {{ deployResult.scannerNote }}</template>
+          </p>
+          <p v-else-if="deployResult.scannerNote" class="apps__reg-warn">{{ deployResult.scannerNote }}</p>
           <div v-if="deployResult.ok && deployResult.params" class="apps__params">
             <h4>{{ t('appStore.deploy.generated') }}</h4>
             <ul>

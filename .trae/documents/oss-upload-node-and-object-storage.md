@@ -234,3 +234,30 @@ bucket.IsObjectExist("") / GetBucketInfo() // VerifyBucket 触网探测
 前端新增：`web/src/api/objectStores.ts(+_test)`、`web/src/views/settings/SettingsObjectStorage.vue`、`web/src/i18n/locales/*/settingsObjectStorage.ts`（8 份）。
 
 前端修改：`web/src/components/pipeline/jobConfigSchema.ts(|_test)`、`JobDrawer.vue`、`PipelineCanvas.vue`、`JobTypeIcon.vue`、`web/src/views/ProjectPipeline.vue`、`web/src/router/index.ts`、`web/src/views/Settings.vue`、`web/src/api/credentials.ts`、`web/src/i18n/locales/*/settingsHub.ts`（8 份）、`web/src/i18n/locales/*/pipelineJob.ts`（8 份）。
+
+## 后续迭代：浏览页「实例 → 桶」两级选择（2026-12-19）
+
+**问题**：浏览页原单下拉绑定的是「对象存储配置」而不是桶，选项文案为 `名称 · 桶`。而一条配置 = 账户接入 + 一个默认桶 + pathPrefix，三者绑死；「新建桶」又默认把展示名取成桶名，于是出现 `sigma-tax · sigma-tax` 的重复文案。用户在账户下的其他桶无法被浏览，想换桶只能再登记配置或先「新建桶」，浏览入口被「开通/登记」绑住。
+
+**调整**：
+
+1. **前端**：顶部拆成两个带可见标签的下拉。
+   - 实例：按 `type + endpoint + useSSL + accessKeyId` 去重（同一账户的多份配置不再重复出现），显示 `类型 · endpoint`。
+   - 桶：调用 `GET /api/object-stores/{id}/buckets` 列举账户全部桶（上限 500，超出截断）；已登记桶在选项后附 ` /pathPrefix`，未登记桶按桶根浏览。
+   - 列桶失败时回退到「已登记配置的桶」并给出可重试提示；选中未登记桶时提示「仅可浏览，流水线上传需在设置中登记」。
+2. **浏览接口**：`GET /api/object-stores/{id}/objects` 新增可选 `bucket` 参数；`Service.Browse(ctx, id, bucket, prefix, marker, maxKeys)`。`bucket` 为空 = 配置自己的桶；非空 = 用该实例账户凭据浏览指定桶，且 **配置级 pathPrefix 不生效**（前缀属于原配置的桶，浏览根即桶根）。桶名统一小写、去空白。
+3. **新建桶**：`POST /api/object-stores/{id}/buckets` 改为 **只建桶、不登记配置**，响应 `{ ok, bucket }`；移除 `ErrDuplicateBucket` 与 409 语义、移除展示名字段。建桶后前端刷新桶列表并直接选中新桶。流水线可用配置仍在设置页显式注册（`POST /api/object-stores`），避免浏览页隐式产生配置与凭据。
+4. **测试**：
+   - 领域层 `TestBrowseBucketOverride`（桶覆盖透传 dial、非配置桶不套 pathPrefix）；`TestBrowse*` 全部适配新签名。
+   - 领域层 `TestCreateBucket*` 改为断言「恰好建桶一次、不新增配置、不写 vault」；删除重复桶用例。
+   - HTTP 层 `TestObjectStoreCreateBucketValidation` 改为非法桶名 400 / 配置不存在 404。
+   - 前端 `objectStores.test.ts` 覆盖 `browseObjectStore` 的 bucket 序列化与 `createObjectStoreBucket` 的 `{ ok, bucket }` 响应。
+   - 前端 `ObjectStorage.test.ts` 覆盖实例折叠、桶合并与 pathPrefix 展示、已登记桶不带 bucket 覆盖、未登记桶带 bucket 覆盖、列桶失败回退。
+
+**Review 修复（2026-12-19）**：
+
+- **请求竞态**：实例/桶两级选择后切换更频繁。桶列表请求与当前浏览页请求各加请求序号，仅认最后一次；`resetBrowse` 递增浏览序号，避免旧实例的桶列表或旧目录内容覆盖新选择。
+- **重复提示**：列桶失败且无兜底桶时，错误行与空态不再各展示一次错误与重试按钮（错误行仅在已有兜底桶时展示）。
+- **刷新防重入**：`refresh` 同时受 `loadingStores` 约束，避免重拉配置期间重复发起。
+
+**权衡**：新建桶不再自动生成流水线配置。若要在 `oss_upload` 节点使用新桶，需要到设置页登记（重新输入 AccessKeySecret）。这是把「浏览」与「开通」解耦的代价；若后续希望免重复输入，可在设置页增加「复用既有实例凭据」的登记入口。

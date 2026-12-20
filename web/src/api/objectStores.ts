@@ -12,8 +12,9 @@
  * PUT    /api/object-stores/{id}                 → ObjectStore           (needs CSRF)
  * DELETE /api/object-stores/{id}                 → { ok: true }          (needs CSRF)
  * POST   /api/object-stores/{id}/test            → TestObjectStoreResult (needs CSRF)
- * GET    /api/object-stores/{id}/objects         → BrowseObjectStoreResult（marker 游标单页浏览）
+ * GET    /api/object-stores/{id}/objects         → BrowseObjectStoreResult（marker 游标单页浏览；bucket 可选覆盖）
  * GET    /api/object-stores/{id}/buckets         → BucketListResult     （账户下桶候选下拉）
+ * POST   /api/object-stores/{id}/buckets         → { ok, bucket }       （浏览页新建桶，只建桶不登记配置）
  * POST   /api/object-stores/buckets/probe        → BucketListResult     (needs CSRF；未落库直连探测)
  *
  * 写操作走共享 `http` 封装（自动 CSRF + locale）。绝不返回 Secret。
@@ -133,8 +134,10 @@ export interface BrowseObjectStoreResult {
   truncated: boolean
 }
 
-/** 浏览入参：`prefix` 相对配置级 pathPrefix（空 = 前缀根）；`marker` 为空 = 第一页。 */
+/** 浏览入参：`bucket` 为空 = 配置自己的桶；非空 = 用同一实例账户凭据浏览指定桶。 */
 export interface BrowseObjectStoreParams {
+  /** 可选桶覆盖：浏览页「实例→桶」选择未登记为配置的桶时传；缺省用配置的默认桶。 */
+  bucket?: string
   prefix?: string
   marker?: string
   maxKeys?: number
@@ -146,6 +149,7 @@ export async function browseObjectStore(
   params: BrowseObjectStoreParams = {},
 ): Promise<BrowseObjectStoreResult> {
   const qs = new URLSearchParams()
+  if (params.bucket !== undefined) qs.set('bucket', params.bucket)
   if (params.prefix !== undefined) qs.set('prefix', params.prefix)
   if (params.marker !== undefined) qs.set('marker', params.marker)
   if (params.maxKeys !== undefined) qs.set('maxKeys', String(params.maxKeys))
@@ -155,22 +159,27 @@ export async function browseObjectStore(
   )
 }
 
-/** 新建桶入参：`name` 为新配置展示名，缺省用桶名。 */
+/** 新建桶入参。 */
 export interface CreateBucketInput {
   /** 桶名：3-63 位小写字母/数字/连字符，两端为字母或数字（服务端同规则校验）。 */
   bucket: string
-  name?: string
+}
+
+/** 新建桶结果：服务端归一化后的桶名（小写、去空白）。 */
+export interface CreateBucketResult {
+  ok: boolean
+  bucket: string
 }
 
 /**
- * 在指定配置的账户下新建桶，并自动登记为一份新的对象存储配置（服务端重封独立凭据）。
- * 返回新配置（前端可据此切换下拉到新桶）。同账户同桶已登记 → 409；桶名非法 → 400。
+ * 在指定配置的账户下新建桶（浏览页「新建桶」）。只建桶、不登记配置——流水线可用配置
+ * 仍在设置页显式注册。桶名非法 → 400；凭据无建桶权限/名被占用 → 502。
  */
-export async function createObjectStoreBucket(id: string, input: CreateBucketInput): Promise<ObjectStore> {
-  return http.post<ObjectStore>(`/api/object-stores/${encodeURIComponent(id)}/buckets`, input)
+export async function createObjectStoreBucket(id: string, input: CreateBucketInput): Promise<CreateBucketResult> {
+  return http.post<CreateBucketResult>(`/api/object-stores/${encodeURIComponent(id)}/buckets`, input)
 }
 
-/** 账户下一个桶的候选条目（设置页 Bucket 字段的下拉建议）。 */
+/** 账户下一个桶的候选条目（设置页 Bucket 字段 + 浏览页桶下拉的建议来源）。 */
 export interface ObjectStoreBucket {
   name: string
   createdAt: string
@@ -182,7 +191,7 @@ export interface BucketListResult {
   truncated: boolean
 }
 
-/** 列举既有配置账户下的桶（设置页编辑弹窗的候选下拉）。凭据在服务端解密，绝不回传。 */
+/** 列举既有配置账户下的桶（设置页编辑弹窗 + 浏览页实例→桶选择）。凭据在服务端解密，绝不回传。 */
 export async function listObjectStoreBuckets(id: string): Promise<BucketListResult> {
   return http.get<BucketListResult>(`/api/object-stores/${encodeURIComponent(id)}/buckets`)
 }

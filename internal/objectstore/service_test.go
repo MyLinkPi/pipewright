@@ -489,12 +489,12 @@ func TestMetadataOpsTimeout(t *testing.T) {
 	await("ListBuckets", func() { _, err = svc.ListBuckets(ctx, p.ID) })
 	assertTimeout("ListBuckets", ErrListBucketsFailed, err)
 
-	await("Browse", func() { _, err = svc.Browse(ctx, p.ID, "", "", 100) })
+	await("Browse", func() { _, err = svc.Browse(ctx, p.ID, "", "", "", 100) })
 	assertTimeout("Browse", ErrBrowseFailed, err)
 
 	// 建桶超时不得登记配置,也不得遗留已密封的凭据(半程失败回滚语义)。
 	secretsBefore := len(fv.secrets)
-	await("CreateBucket", func() { _, err = svc.CreateBucket(ctx, p.ID, "new-bucket", "") })
+	await("CreateBucket", func() { err = svc.CreateBucket(ctx, p.ID, "new-bucket") })
 	assertTimeout("CreateBucket", ErrBucketCreateFailed, err)
 	if len(fv.secrets) != secretsBefore {
 		t.Fatalf("建桶超时后不应遗留凭据: before=%d after=%d", secretsBefore, len(fv.secrets))
@@ -662,7 +662,7 @@ func TestBrowse(t *testing.T) {
 	svc := newTestService(t, fv, fc)
 	p, _ := svc.Create(ctx, sampleInput())
 
-	res, err := svc.Browse(ctx, p.ID, "releases/", "", 100)
+	res, err := svc.Browse(ctx, p.ID, "", "releases/", "", 100)
 	if err != nil {
 		t.Fatalf("Browse: %v", err)
 	}
@@ -674,7 +674,7 @@ func TestBrowse(t *testing.T) {
 	}
 
 	// 根目录(prefix 空)→ 列举前缀为空串。
-	if _, err := svc.Browse(ctx, p.ID, "", "", 100); err != nil {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "", 100); err != nil {
 		t.Fatalf("Browse(根): %v", err)
 	}
 	if got := fc.listCalls[len(fc.listCalls)-1].Prefix; got != "" {
@@ -693,7 +693,7 @@ func TestBrowseAppliesPathPrefix(t *testing.T) {
 	in.PathPrefix = "/ci/prod/"
 	p, _ := svc.Create(ctx, in)
 
-	if _, err := svc.Browse(ctx, p.ID, "", "", 100); err != nil {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "", 100); err != nil {
 		t.Fatalf("Browse(前缀根): %v", err)
 	}
 	if got := fc.listCalls[0].Prefix; got != "ci/prod/" {
@@ -701,11 +701,56 @@ func TestBrowseAppliesPathPrefix(t *testing.T) {
 	}
 
 	// 子目录拼在前缀之后;入参不规范(首尾斜杠)也应归一。
-	if _, err := svc.Browse(ctx, p.ID, "/releases", "", 100); err != nil {
+	if _, err := svc.Browse(ctx, p.ID, "", "/releases", "", 100); err != nil {
 		t.Fatalf("Browse(子目录): %v", err)
 	}
 	if got := fc.listCalls[1].Prefix; got != "ci/prod/releases/" {
 		t.Fatalf("子目录前缀不符: %q", got)
+	}
+}
+
+// TestBrowseBucketOverride 浏览配置之外的桶(浏览页「实例→桶」两级选择):桶名透传给 dial,
+// 且配置级 PathPrefix 不生效(前缀属于原配置自己的桶,浏览根即桶根);显式传配置自己的桶
+// (含空白/大小写归一)仍套用 PathPrefix。
+func TestBrowseBucketOverride(t *testing.T) {
+	ctx := context.Background()
+	fv := &fakeVault{configured: true, secrets: map[string]string{"cred-1": "secret-value"}}
+	fc := &fakeClient{}
+	var dialed []dialRecord
+	svc := newRecordingTestService(t, fv, fc, &dialed)
+	in := sampleInput()
+	in.PathPrefix = "/ci/prod/"
+	p, _ := svc.Create(ctx, in)
+
+	if _, err := svc.Browse(ctx, p.ID, "other-bucket", "", "", 100); err != nil {
+		t.Fatalf("Browse(指定桶): %v", err)
+	}
+	if got := dialed[len(dialed)-1].bucket; got != "other-bucket" {
+		t.Fatalf("dial 应使用指定桶, got %q", got)
+	}
+	if got := fc.listCalls[0].Prefix; got != "" {
+		t.Fatalf("非配置桶不应套用 PathPrefix, got %q", got)
+	}
+
+	if _, err := svc.Browse(ctx, p.ID, " My-Bucket ", "", "", 100); err != nil {
+		t.Fatalf("Browse(配置桶): %v", err)
+	}
+	if got := dialed[len(dialed)-1].bucket; got != "my-bucket" {
+		t.Fatalf("桶名应小写去空白后透传, got %q", got)
+	}
+	if got := fc.listCalls[1].Prefix; got != "ci/prod/" {
+		t.Fatalf("配置桶应套用 PathPrefix, got %q", got)
+	}
+
+	// 显式桶名非法 → ErrInvalidBucket,且校验先于触网(不再 dial / 列举)。
+	dialedBefore := len(dialed)
+	for _, bad := range []string{"Bad_Name", "ab", "-abc", strings.Repeat("a", 64)} {
+		if _, err := svc.Browse(ctx, p.ID, bad, "", "", 100); !errors.Is(err, ErrInvalidBucket) {
+			t.Fatalf("非法桶名 %q 应 ErrInvalidBucket, got %v", bad, err)
+		}
+	}
+	if len(dialed) != dialedBefore {
+		t.Fatalf("非法桶名不应触网, dial 次数 %d → %d", dialedBefore, len(dialed))
 	}
 }
 
@@ -718,7 +763,7 @@ func TestBrowsePagination(t *testing.T) {
 	svc := newTestService(t, fv, fc)
 	p, _ := svc.Create(ctx, sampleInput())
 
-	if _, err := svc.Browse(ctx, p.ID, "", "releases/obj-0100", 50); err != nil {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "releases/obj-0100", 50); err != nil {
 		t.Fatalf("Browse(page2): %v", err)
 	}
 	call := fc.listCalls[0]
@@ -729,14 +774,14 @@ func TestBrowsePagination(t *testing.T) {
 		t.Fatalf("maxKeys 应透传: %d", call.MaxKeys)
 	}
 
-	if _, err := svc.Browse(ctx, p.ID, "", "", 0); err != nil {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "", 0); err != nil {
 		t.Fatalf("Browse(maxKeys=0): %v", err)
 	}
 	if got := fc.listCalls[1].MaxKeys; got != DefaultBrowsePageSize {
 		t.Fatalf("maxKeys<=0 应取默认 %d, got %d", DefaultBrowsePageSize, got)
 	}
 
-	if _, err := svc.Browse(ctx, p.ID, "", "", 99999); err != nil {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "", 99999); err != nil {
 		t.Fatalf("Browse(maxKeys 超上限): %v", err)
 	}
 	if got := fc.listCalls[2].MaxKeys; got != MaxBrowsePageSize {
@@ -751,7 +796,7 @@ func TestBrowseFailed(t *testing.T) {
 	svc := newTestService(t, fv, &fakeClient{listErr: errors.New("AccessDenied")})
 	p, _ := svc.Create(ctx, sampleInput())
 
-	if _, err := svc.Browse(ctx, p.ID, "", "", 100); !errors.Is(err, ErrBrowseFailed) {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "", 100); !errors.Is(err, ErrBrowseFailed) {
 		t.Fatalf("列举失败应 ErrBrowseFailed, got %v", err)
 	}
 }
@@ -767,10 +812,10 @@ func TestBrowseWithoutVaultAndNotFound(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	if _, err := svc.Browse(ctx, p.ID, "", "", 100); !errors.Is(err, ErrVaultUnconfigured) {
+	if _, err := svc.Browse(ctx, p.ID, "", "", "", 100); !errors.Is(err, ErrVaultUnconfigured) {
 		t.Fatalf("vault 未配时 Browse 应 ErrVaultUnconfigured, got %v", err)
 	}
-	if _, err := svc.Browse(ctx, "no-such-id", "", "", 100); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.Browse(ctx, "no-such-id", "", "", "", 100); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("配置不存在应 ErrNotFound, got %v", err)
 	}
 }
@@ -857,45 +902,29 @@ func TestUpdatePathPrefix(t *testing.T) {
 	}
 }
 
-// ---------- CreateBucket(浏览页「新建桶」:建桶 + 自动登记新配置)----------
+// ---------- CreateBucket(浏览页「新建桶」:只建桶,不登记配置)----------
 
-// TestCreateBucket 覆盖成功链路:服务端建桶 → 凭据独立重封 → 登记新配置(同账户接入参数,
-// 新桶、空前缀);展示名缺省取桶名;源配置凭据不受影响。
+// TestCreateBucket 覆盖成功链路:服务端恰好建桶一次(桶名小写去空白);不产生新配置、
+// 不写 vault —— 注册流水线可用配置仍在设置页显式完成。
 func TestCreateBucket(t *testing.T) {
 	ctx := context.Background()
-	// nextID: 1 让重封凭据从 cred-2 起,不与预置的 cred-1 撞号(便于断言凭据独立)。
-	fv := &fakeVault{configured: true, nextID: 1, secrets: map[string]string{"cred-1": "secret-value"}}
+	fv := &fakeVault{configured: true, secrets: map[string]string{"cred-1": "secret-value"}}
 	fc := &fakeClient{}
 	svc := newTestService(t, fv, fc)
 	p, _ := svc.Create(ctx, sampleInput())
 
-	np, err := svc.CreateBucket(ctx, p.ID, "brand-new-bucket", "展示名")
-	if err != nil {
+	if err := svc.CreateBucket(ctx, p.ID, "  Brand-New-Bucket  "); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}
 	if !reflect.DeepEqual(fc.createdBuckets, []string{"brand-new-bucket"}) {
-		t.Fatalf("应恰好建桶一次: %v", fc.createdBuckets)
-	}
-	if np.Type != TypeAliyunOSS || np.Endpoint != p.Endpoint || np.Bucket != "brand-new-bucket" ||
-		np.AccessKeyID != p.AccessKeyID || np.Name != "展示名" || np.PathPrefix != "" {
-		t.Fatalf("新配置字段不符: %+v", np)
-	}
-	// 凭据独立:新配置持自己的 credentialId,vault 里两条凭据同 secret 不同 id。
-	if np.CredentialID == p.CredentialID {
-		t.Fatalf("凭据应独立重封,不应共享 credentialId")
-	}
-	if got := fv.secrets[np.CredentialID]; got != "secret-value" {
-		t.Fatalf("新凭据应可解出同源 secret: %q", got)
+		t.Fatalf("应恰好建桶一次(桶名小写去空白): %v", fc.createdBuckets)
 	}
 	list, _ := svc.List(ctx)
-	if len(list) != 2 {
-		t.Fatalf("应恰有 2 条配置, got %d", len(list))
+	if len(list) != 1 {
+		t.Fatalf("建桶不应登记新配置, got %d 条", len(list))
 	}
-
-	// 展示名缺省 → 桶名。
-	np2, err := svc.CreateBucket(ctx, p.ID, "another-bucket", "")
-	if err != nil || np2.Name != "another-bucket" {
-		t.Fatalf("空展示名应取桶名: %v %+v", err, np2)
+	if len(fv.secrets) != 1 {
+		t.Fatalf("建桶不应写入 vault 凭据, got %d 条", len(fv.secrets))
 	}
 }
 
@@ -904,40 +933,29 @@ func TestCreateBucket(t *testing.T) {
 func TestCreateBucketValidation(t *testing.T) {
 	ctx := context.Background()
 	fv := &fakeVault{configured: true, secrets: map[string]string{"cred-1": "secret-value"}}
-	svc := newTestService(t, fv, &fakeClient{})
+	fc := &fakeClient{}
+	svc := newTestService(t, fv, fc)
 	p, _ := svc.Create(ctx, sampleInput())
 
 	for _, bad := range []string{"", "ab", "-abc", "abc-", "a_b", "a.b.c", strings.Repeat("a", 64), "has Upper"} {
-		if _, err := svc.CreateBucket(ctx, p.ID, bad, ""); !errors.Is(err, ErrInvalidBucket) {
+		if err := svc.CreateBucket(ctx, p.ID, bad); !errors.Is(err, ErrInvalidBucket) {
 			t.Fatalf("桶名 %q 应 ErrInvalidBucket, got %v", bad, err)
 		}
 	}
-	// 合法名 + 前后空白 → 归一化通过。
-	np, err := svc.CreateBucket(ctx, p.ID, "  Good-Bucket-2  ", "")
-	if err != nil || np.Bucket != "good-bucket-2" {
-		t.Fatalf("大写/空白应归一化: %v %+v", err, np)
-	}
-}
-
-// TestCreateBucketDuplicate 同账户同桶已有配置 → ErrDuplicateBucket(校验先于触网,
-// createErr 不会被触发)。
-func TestCreateBucketDuplicate(t *testing.T) {
-	ctx := context.Background()
-	fv := &fakeVault{configured: true, secrets: map[string]string{"cred-1": "secret-value"}}
-	fc := &fakeClient{}
-	svc := newTestService(t, fv, fc)
-	p, _ := svc.Create(ctx, sampleInput()) // bucket = my-bucket
-
-	if _, err := svc.CreateBucket(ctx, p.ID, "my-bucket", ""); !errors.Is(err, ErrDuplicateBucket) {
-		t.Fatalf("重复桶应 ErrDuplicateBucket, got %v", err)
-	}
 	if len(fc.createdBuckets) != 0 {
-		t.Fatalf("重复检查应在触网前拒绝, got %v", fc.createdBuckets)
+		t.Fatalf("非法桶名应在触网前拒绝, got %v", fc.createdBuckets)
+	}
+	// 合法名 + 前后空白/大写 → 归一化后触网建桶。
+	if err := svc.CreateBucket(ctx, p.ID, "  Good-Bucket-2  "); err != nil {
+		t.Fatalf("大写/空白应归一化: %v", err)
+	}
+	if !reflect.DeepEqual(fc.createdBuckets, []string{"good-bucket-2"}) {
+		t.Fatalf("归一化桶名不符: %v", fc.createdBuckets)
 	}
 }
 
 // TestCreateBucketFailureOrphanRecovery 建桶失败的两种恢复/报错路径:
-//   - 「已存在」但凭据可访问(半程失败孤儿桶) → 校验通过视为成功,照常登记;
+//   - 「已存在」但凭据可访问(半程失败孤儿桶) → 校验通过视为成功;
 //   - 「已存在」且无权访问(名被他人占用) → ErrBucketCreateFailed;
 //   - 服务端明示 BucketAlreadyOwnedByYou → 直接视为成功。
 func TestCreateBucketFailureOrphanRecovery(t *testing.T) {
@@ -947,8 +965,8 @@ func TestCreateBucketFailureOrphanRecovery(t *testing.T) {
 	// 孤儿桶接续:建桶报已存在,但 VerifyBucket 通过。
 	svc := newTestService(t, fv, &fakeClient{createErr: minio.ErrorResponse{Code: "BucketAlreadyExists"}})
 	p, _ := svc.Create(ctx, sampleInput())
-	if np, err := svc.CreateBucket(ctx, p.ID, "orphan-bucket", ""); err != nil || np.Bucket != "orphan-bucket" {
-		t.Fatalf("孤儿桶应接续登记成功: %v %+v", err, np)
+	if err := svc.CreateBucket(ctx, p.ID, "orphan-bucket"); err != nil {
+		t.Fatalf("孤儿桶应接续成功: %v", err)
 	}
 
 	// 名被他人占用:建桶报已存在且无权访问。
@@ -957,7 +975,7 @@ func TestCreateBucketFailureOrphanRecovery(t *testing.T) {
 		verifyErr: errors.New("AccessDenied"),
 	})
 	p2, _ := svc2.Create(ctx, sampleInput())
-	if _, err := svc2.CreateBucket(ctx, p2.ID, "taken-bucket", ""); !errors.Is(err, ErrBucketCreateFailed) {
+	if err := svc2.CreateBucket(ctx, p2.ID, "taken-bucket"); !errors.Is(err, ErrBucketCreateFailed) {
 		t.Fatalf("他人占用应 ErrBucketCreateFailed, got %v", err)
 	}
 
@@ -967,7 +985,7 @@ func TestCreateBucketFailureOrphanRecovery(t *testing.T) {
 		verifyErr: errors.New("AccessDenied"), // 不应走到校验
 	})
 	p3, _ := svc3.Create(ctx, sampleInput())
-	if _, err := svc3.CreateBucket(ctx, p3.ID, "mine-bucket", ""); err != nil {
+	if err := svc3.CreateBucket(ctx, p3.ID, "mine-bucket"); err != nil {
 		t.Fatalf("BucketAlreadyOwnedByYou 应视为成功: %v", err)
 	}
 }
@@ -983,10 +1001,10 @@ func TestCreateBucketWithoutVaultAndNotFound(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	if _, err := svc.CreateBucket(ctx, p.ID, "some-bucket", ""); !errors.Is(err, ErrVaultUnconfigured) {
+	if err := svc.CreateBucket(ctx, p.ID, "some-bucket"); !errors.Is(err, ErrVaultUnconfigured) {
 		t.Fatalf("vault 未配时应 ErrVaultUnconfigured, got %v", err)
 	}
-	if _, err := svc.CreateBucket(ctx, "no-such-id", "some-bucket", ""); !errors.Is(err, ErrNotFound) {
+	if err := svc.CreateBucket(ctx, "no-such-id", "some-bucket"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("配置不存在应 ErrNotFound, got %v", err)
 	}
 }

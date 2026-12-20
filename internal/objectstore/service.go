@@ -192,15 +192,26 @@ const (
 )
 
 // Browse 取该配置凭据 → 单页列举 prefix 目录(delimiter="/",marker 游标分页)。
+// bucket 为空 = 浏览配置自己的桶;非空 = 用同一实例账户的凭据浏览指定桶(浏览页「实例→桶」),
+// 桶名按新建桶同一规则校验(非法 → ErrInvalidBucket,先于触网)。
 // prefix 为相对 PathPrefix 的路径(浏览根锚定在配置前缀之下,与 Upload 写入位置一致);
+// 浏览配置之外的桶时 PathPrefix 不生效(前缀属于原配置的桶,浏览根即桶根)。
 // marker 为空 = 第一页。Secret 用完即弃,绝不外泄。
-func (s *service) Browse(ctx context.Context, id, prefix, marker string, maxKeys int) (*ListPageResult, error) {
+func (s *service) Browse(ctx context.Context, id, bucket, prefix, marker string, maxKeys int) (*ListPageResult, error) {
 	p, err := s.store.get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if s.vault == nil {
 		return nil, ErrVaultUnconfigured
+	}
+	bucket = strings.ToLower(strings.TrimSpace(bucket))
+	if bucket == "" {
+		bucket = p.Bucket
+	} else if !bucketNameRe.MatchString(bucket) {
+		// 显式覆盖的桶名先校验(校验先于触网):非法名不产生上游请求,直接 400。
+		// 空值走配置自己的桶(历史配置可能不合规,不在此拦)。
+		return nil, ErrInvalidBucket
 	}
 	if maxKeys <= 0 {
 		maxKeys = DefaultBrowsePageSize
@@ -214,12 +225,17 @@ func (s *service) Browse(ctx context.Context, id, prefix, marker string, maxKeys
 	}
 	ctx, cancel := withMetaTimeout(ctx)
 	defer cancel()
-	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, p.Bucket)
+	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, bucket)
 	if err != nil {
 		return nil, wrapMetaError(ctx, ErrBrowseFailed, err)
 	}
+	// 配置级 PathPrefix 只属于该配置自己的桶;浏览账户下其他桶时以桶根为浏览根。
+	prefixBase := p.PathPrefix
+	if bucket != p.Bucket {
+		prefixBase = ""
+	}
 	// 拼配置级 PathPrefix 并规范成目录前缀形态(以 / 结尾;根目录为空串)。
-	full := strings.Trim(joinPrefixKey(p.PathPrefix, prefix), "/")
+	full := strings.Trim(joinPrefixKey(prefixBase, prefix), "/")
 	if full != "" {
 		full += "/"
 	}
@@ -302,47 +318,35 @@ func capBucketList(buckets []BucketEntry) *BucketListResult {
 	return &BucketListResult{Buckets: buckets}
 }
 
-// CreateBucket 在 sourceID 配置的账户下新建 bucket 并登记为一份新配置(浏览页「新建桶」)。
-// 校验(桶名/重复配置)先于触网;凭据从源配置取出后经 vault 独立重封(不共享 credentialId:
-// 删除配置的级联删凭据会误伤同账户其他配置)。半程失败在服务端留下的孤儿桶(桶已建成但
-// 配置没登记)在重试时经归属校验自动接续,不阻断登记。
-func (s *service) CreateBucket(ctx context.Context, sourceID, bucket, name string) (*Provider, error) {
+// CreateBucket 在 sourceID 配置的账户下新建 bucket(浏览页「新建桶」)。
+// 只建桶、不登记配置:浏览页不隐式产生流水线可用配置,注册仍在设置页完成。
+// 桶名校验先于触网;触网调用受整体时间上界约束。建桶请求超时可能在服务端留下孤儿桶,
+// 重试时经归属校验自动接续(桶已存在且当前账户可访问 → 视为成功)。
+func (s *service) CreateBucket(ctx context.Context, sourceID, bucket string) error {
 	p, err := s.store.get(ctx, sourceID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	bucket = strings.ToLower(strings.TrimSpace(bucket))
 	if !bucketNameRe.MatchString(bucket) {
-		return nil, ErrInvalidBucket
+		return ErrInvalidBucket
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = bucket
-	}
-	// 同账户已登记过该桶 → 直接拒绝(不产生重复条目;想浏览旧桶在设置页即可管理)。
-	if existing, err := s.findByTypeEndpointBucket(ctx, p.Type, p.Endpoint, bucket); err != nil {
-		return nil, err
-	} else if existing != nil {
-		return nil, ErrDuplicateBucket
-	}
-	if s.vault == nil || s.vaultW == nil {
-		return nil, ErrVaultUnconfigured
+	if s.vault == nil {
+		return ErrVaultUnconfigured
 	}
 	secret, err := s.vault.Reveal(p.CredentialID)
 	if err != nil {
-		return nil, mapVaultErr(err)
+		return mapVaultErr(err)
 	}
-	// 触网调用受整体时间上界约束;之后的凭据密封与落库回到调用方 ctx,不被网络超时牵连。
-	// 建桶请求超时可能在服务端留下孤儿桶,重试时经下方归属校验自动接续。
 	netCtx, cancel := withMetaTimeout(ctx)
 	defer cancel()
 	client, err := s.dial(p.Type, p.Endpoint, p.UseSSL, p.AccessKeyID, secret, p.Bucket)
 	if err != nil {
-		return nil, wrapMetaError(netCtx, ErrBucketCreateFailed, err)
+		return wrapMetaError(netCtx, ErrBucketCreateFailed, err)
 	}
 	creator, ok := client.(bucketCreator)
 	if !ok {
-		return nil, fmt.Errorf("%w:%s", ErrBucketCreateFailed, "该存储类型不支持新建桶")
+		return fmt.Errorf("%w:%s", ErrBucketCreateFailed, "该存储类型不支持新建桶")
 	}
 	cerr := creator.CreateBucket(netCtx, bucket)
 	if cerr != nil {
@@ -358,28 +362,9 @@ func (s *service) CreateBucket(ctx context.Context, sourceID, bucket, name strin
 		}
 	}
 	if cerr != nil {
-		return nil, wrapMetaError(netCtx, ErrBucketCreateFailed, cerr)
+		return wrapMetaError(netCtx, ErrBucketCreateFailed, cerr)
 	}
-	// 凭据独立重封:同账户多份配置各持各的 credentialId,删除级联互不影响。
-	cred, err := s.vaultW.Create(vault.CreateInput{
-		Name:   "对象存储 · " + name,
-		Type:   vault.TypeObjectStoreSecret,
-		Secret: secret,
-	})
-	if err != nil {
-		return nil, mapVaultErr(err)
-	}
-	useSSL := p.UseSSL
-	np, err := s.Create(ctx, CreateInput{
-		Type: p.Type, Name: name, Endpoint: p.Endpoint, UseSSL: &useSSL, Bucket: bucket,
-		AccessKeyID: p.AccessKeyID, CredentialID: cred.ID,
-	})
-	if err != nil {
-		// 登记失败 → 回滚刚存的凭据,避免悬挂。
-		_ = s.vaultW.Delete(cred.ID)
-		return nil, err
-	}
-	return np, nil
+	return nil
 }
 
 // registerBucketRetryDelay 是自动登记建桶的重试间隔(部署后容器可能尚未就绪);包级变量便于测试置零。
@@ -475,21 +460,6 @@ func (s *service) findByEndpoint(ctx context.Context, providerType, endpoint str
 	}
 	for i := range list {
 		if list[i].Type == providerType && list[i].Endpoint == endpoint {
-			return &list[i], nil
-		}
-	}
-	return nil, nil
-}
-
-// findByTypeEndpointBucket 按 type+endpoint+bucket 找既有配置(无 → nil):新建桶的
-// 重复登记检查锚点,同账户同桶只允许存在一份配置。
-func (s *service) findByTypeEndpointBucket(ctx context.Context, providerType, endpoint, bucket string) (*Provider, error) {
-	list, err := s.store.list(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for i := range list {
-		if list[i].Type == providerType && list[i].Endpoint == endpoint && list[i].Bucket == bucket {
 			return &list[i], nil
 		}
 	}

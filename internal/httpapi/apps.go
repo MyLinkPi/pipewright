@@ -46,12 +46,14 @@ const (
 // appAutoRegisterTemplates 是「部署成功后联动自动登记」的内置模板名集合:
 // rustfs → 登记为对象存储配置;mysql / postgres → 登记为数据库管理实例;redis → 登记为
 // Redis 管理实例;trivy-server → 登记为安全中心扫描器;nuclei-runner → 登记为安全中心
-// 常驻执行容器(Nuclei 扫描经它执行,目标机无需 docker)。
+// 常驻执行容器(Nuclei 扫描经它执行,目标机无需 docker);clamav → 登记为 clamd 扫描
+// 服务(安全中心上传文件扫描的后端)。
 const appAutoRegisterObjectStoreTemplate = "rustfs"
 const appAutoRegisterRedisTemplate = "redis"
 const appAutoRegisterScannerTemplate = "trivy-server"
 const appAutoRegisterNucleiRunnerTemplate = "nuclei-runner"
 const appAutoRegisterSafelineTemplate = "safeline"
+const appAutoRegisterClamavTemplate = "clamav"
 
 var appAutoRegisterDBTemplates = map[string]bool{
 	"mysql":    true,
@@ -386,6 +388,57 @@ func registerSafelineInstance(ctx context.Context, secScans secscan.Service, aud
 		Actor: auditActor, Action: auditActionSecScannerReg, TargetType: auditTargetSecurity,
 		TargetID: targetID,
 		Detail:   map[string]any{"kind": secscan.KindSafeline, "host": srv.Host, "port": port, "source": "appstore", "ok": true, "updated": res.Updated}, IP: clientIP(r),
+	})
+	return true, note
+}
+
+// registerClamavInstance 是应用商店部署 clamav 成功后的联动登记(尽力而为,绝不影响
+// 部署结果):登记 kind=clamav 的 clamd 扫描服务(接入地址 = 宿主:生效端口参数)。
+// 不做连接测试——clamd 首启要下载特征库并加载引擎(可达数分钟),连通性由「安全中心」
+// 的测试按钮兜底。幂等语义同 registerScannerInstance。
+func registerClamavInstance(ctx context.Context, secScans secscan.Service, aud audit.Recorder, r *http.Request, srv target.Server, stackName string, used map[string]string, instance string) (bool, string) {
+	if secScans == nil {
+		return false, ""
+	}
+	portParam := used["port"]
+	if portParam == "" {
+		return false, "生效参数缺少 port,未自动登记 clamd 扫描服务"
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(portParam))
+	if err != nil || port < 1 || port > 65535 {
+		return false, "生效端口参数非法,未自动登记 clamd 扫描服务"
+	}
+	name := "ClamAV · " + srv.Name
+	if strings.TrimSpace(name) == "ClamAV ·" {
+		name = "ClamAV · " + srv.Host
+	}
+	if instance != "" {
+		name += " · " + instance
+	}
+	res, err := secScans.Register(ctx, secscan.RegisterInput{
+		Kind: secscan.KindClamav, Name: name, Host: srv.Host, Port: port,
+		ServerID: srv.ID, StackName: stackName,
+	})
+	if err != nil {
+		msg := "自动登记 clamd 扫描服务失败:" + err.Error()
+		recordAudit(r.Context(), aud, audit.Entry{
+			Actor: auditActor, Action: auditActionSecScannerReg, TargetType: auditTargetSecurity,
+			Detail: map[string]any{"kind": secscan.KindClamav, "host": srv.Host, "port": port, "source": "appstore", "ok": false, "error": msg}, IP: clientIP(r),
+		})
+		return false, msg
+	}
+	note := "已自动登记到「安全中心」,可在安全中心上传文件扫描"
+	if res.Updated {
+		note = "已更新既有 ClamAV 登记(同地址原地刷新)"
+	}
+	targetID := ""
+	if res.Instance != nil {
+		targetID = res.Instance.ID
+	}
+	recordAudit(r.Context(), aud, audit.Entry{
+		Actor: auditActor, Action: auditActionSecScannerReg, TargetType: auditTargetSecurity,
+		TargetID: targetID,
+		Detail:   map[string]any{"kind": secscan.KindClamav, "host": srv.Host, "port": port, "source": "appstore", "ok": true, "updated": res.Updated}, IP: clientIP(r),
 	})
 	return true, note
 }
@@ -778,6 +831,13 @@ func makeDeployAppHandler(apps appstore.Service, servers target.Service, aud aud
 			out.ScannerRegistered, out.ScannerNote = registerSafelineInstance(rctx, secScans, aud, r, *srv, stackName, rendered.Used, req.Instance)
 			rcancel()
 		}
+		// clamav 联动:部署成功后自动登记为安全中心 clamd 扫描服务(尽力而为,独立超时;
+		// 连通性由「安全中心」的测试按钮兜底,首启加载引擎期间端口不通属预期)。
+		if out.OK && tpl.Name == appAutoRegisterClamavTemplate {
+			rctx, rcancel := context.WithTimeout(r.Context(), appRegisterTimeout)
+			out.ScannerRegistered, out.ScannerNote = registerClamavInstance(rctx, secScans, aud, r, *srv, stackName, rendered.Used, req.Instance)
+			rcancel()
+		}
 
 		detail := map[string]any{"template": tpl.Name, "ok": out.OK}
 		if req.Instance != "" {
@@ -868,7 +928,8 @@ type appDeployResponse struct {
 	// Redis 联动登记结果(仅 redis 模板且部署成功时出现;尽力而为,失败不影响 OK)。
 	RedisRegistered bool   `json:"redisRegistered,omitempty"`
 	RedisNote       string `json:"redisNote,omitempty"`
-	// 扫描器联动登记结果(仅 trivy-server 模板且部署成功时出现;尽力而为,失败不影响 OK)。
+	// 扫描器联动登记结果(trivy-server / nuclei-runner / safeline / clamav 模板且部署成功时
+	// 出现;尽力而为,失败不影响 OK)。
 	ScannerRegistered bool   `json:"scannerRegistered,omitempty"`
 	ScannerNote       string `json:"scannerNote,omitempty"`
 }
@@ -1365,6 +1426,7 @@ var appVersionProbes = map[string]string{
 	"gitea":         "gitea --version || /app/gitea/gitea --version",
 	"trivy-server":  "trivy --version",
 	"nuclei-runner": "nuclei --version",
+	"clamav":        "clamd --version",
 	"nginx-web":     "nginx -v",
 	"redpanda":      "rpk version",
 	"rabbitmq":      "rabbitmqctl version",

@@ -15,8 +15,8 @@ import (
 	"github.com/huangchengsir/pipewright/internal/secscan"
 )
 
-// 安全中心(Trivy/Nuclei 漏洞与暴露面扫描)。挂载 /api/security/*(admin 组:
-// auth + CSRF + 审计)。扫描经 SSH 在目标机 docker run 扫描器容器,run 异步执行;
+// 安全中心(Trivy/Nuclei 漏洞与暴露面扫描 + ClamAV 上传文件扫描)。挂载 /api/security/*
+// (admin 组:auth + CSRF + 审计)。扫描经 SSH 在目标机 docker run 扫描器容器,run 异步执行;
 // HTML 审计报告 GET 下载(cookie 鉴权,免 CSRF,与构建产物下载同姿态)。
 //
 // 审计 action:security.*;detail 绝无 token(token 经 vault 密封,仅记接入参数)。
@@ -33,6 +33,7 @@ const (
 	auditActionSecScheduleSave  = "security.schedule.update"
 	auditActionSecReportExport  = "security.report.export"
 	auditActionSecExplain       = "security.finding.explain"
+	auditActionSecFileScan      = "security.filescan" // 上传文件扫描(仅发现威胁时记录,不建历史列表)
 	auditTargetSecurity         = "security"
 )
 
@@ -181,6 +182,7 @@ func mountSecurity(ar chi.Router, svc secscan.Service, aud audit.Recorder, expla
 	ar.Post("/security/scanners/{id}/test", makeTestSecScannerHandler(svc, aud))
 	ar.Get("/security/scanners/{id}/lib", makeScannerLibInfoHandler(svc))
 	ar.Post("/security/scanners/{id}/lib/update", makeScannerLibUpdateHandler(svc, aud))
+	ar.Post("/security/scanners/{id}/scan-file", makeSecScanFileHandler(svc, aud))
 	ar.Post("/security/scans", makeStartScanHandler(svc, aud))
 	ar.Post("/security/scans/fleet", makeStartFleetScanHandler(svc, aud))
 	ar.Get("/security/scans", makeListSecRunsHandler(svc))
@@ -683,7 +685,8 @@ func makeScannerLibInfoHandler(svc secscan.Service) http.HandlerFunc {
 }
 
 // makeScannerLibUpdateHandler 返回 POST /api/security/scanners/{id}/lib/update(手动更新:
-// trivy-server 重启容器拉最新库;nuclei-runner 容器内更新模板;safeline 由其控制台自管理)。
+// trivy-server 重启容器拉最新库;nuclei-runner 容器内更新模板;clamav 容器内 freshclam;
+// safeline 由其控制台自管理)。
 func makeScannerLibUpdateHandler(svc secscan.Service, aud audit.Recorder) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
@@ -697,5 +700,85 @@ func makeScannerLibUpdateHandler(svc secscan.Service, aud audit.Recorder) http.H
 			TargetID: id, Detail: map[string]any{"kind": info.Kind, "ok": true}, IP: clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, info)
+	}
+}
+
+// ---------- 上传文件扫描(ClamAV;见 secscan/clamd.go) ----------
+
+// secFileScanMaxBytes 是单文件扫描上限(对齐 clamd 默认 StreamMaxLength=100MB)。包级变量
+// 供测试调小。
+var secFileScanMaxBytes = int64(100) << 20
+
+// secFileScanTimeout 是上传扫描端点的读超时:全局 ReadTimeout 只有 30s,装不下 100MB 慢链路
+// 上传;放宽到 10 分钟(仅本路由),保留有限期限防连接悬挂。
+const secFileScanTimeout = 10 * time.Minute
+
+// makeSecScanFileHandler 返回 POST /api/security/scanners/{id}/scan-file(multipart,字段
+// file)→ {clean, signatures, engineVersion, dbVersion, durationMs}。面板不经手文件内容
+// 语义(multipart 缓冲为 Go 标准内存/临时文件,扫描流式转发 clamd,不落业务存储);
+// 文件名只用于回显与审计。审计:仅发现威胁时记录一条(不建历史列表),安全文件不记。
+func makeSecScanFileHandler(svc secscan.Service, aud audit.Recorder) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		// 仅本路由放宽全局 30s ReadTimeout,保留有限期限与流式字节上限。
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(secFileScanTimeout))
+		r.Body = http.MaxBytesReader(w, r.Body, secFileScanMaxBytes+64<<10) // +64KiB 容纳 multipart 边界开销
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "security_file_too_large",
+					fmt.Sprintf("文件超过 %d MB 上限", secFileScanMaxBytes>>20))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "bad_request", "请求须为 multipart/form-data")
+			return
+		}
+		file, fh, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "缺少文件字段 file")
+			return
+		}
+		defer func() { _ = file.Close() }()
+		// 尺寸先判(FileHeader.Size 对内存/临时文件均有效),超限不转发 clamd → 413。
+		if fh.Size > secFileScanMaxBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "security_file_too_large",
+				fmt.Sprintf("文件超过 %d MB 上限", secFileScanMaxBytes>>20))
+			return
+		}
+		// 文件名清洗:控制字符 → 空格、截断 256 字符(回显/审计用)。
+		fileName := strings.Map(func(rr rune) rune {
+			if rr == '\n' || rr == '\r' || rr == '\t' {
+				return ' '
+			}
+			return rr
+		}, fh.Filename)
+		if len([]rune(fileName)) > 256 {
+			fileName = string([]rune(fileName)[:256])
+		}
+		res, err := svc.ScanUpload(r.Context(), id, file)
+		if err != nil {
+			// 领域错误(不存在/非 clamav 实例)走既有契约映射;其余为连接/协议错误 → 502
+			// 带人话原因(领域层出人话,绝无内部细节)。
+			if errors.Is(err, secscan.ErrNotFound) || errors.Is(err, secscan.ErrInvalidInput) {
+				writeSecurityError(w, err)
+				return
+			}
+			writeError(w, http.StatusBadGateway, "security_scan_failed", err.Error())
+			return
+		}
+		if !res.Clean {
+			recordAudit(r.Context(), aud, audit.Entry{
+				Actor: auditActor, Action: auditActionSecFileScan, TargetType: auditTargetSecurity,
+				TargetID: id,
+				Detail:   map[string]any{"instance": id, "file": fileName, "size": fh.Size, "signatures": res.Signatures}, IP: clientIP(r),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"clean":         res.Clean,
+			"signatures":    res.Signatures,
+			"engineVersion": res.EngineVersion,
+			"dbVersion":     res.DBVersion,
+			"durationMs":    res.DurationMs,
+		})
 	}
 }

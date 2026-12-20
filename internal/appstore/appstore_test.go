@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/huangchengsir/pipewright/internal/composeops"
 	"github.com/huangchengsir/pipewright/internal/store"
 	"github.com/huangchengsir/pipewright/internal/storetest"
 	"gopkg.in/yaml.v3"
@@ -250,6 +251,79 @@ func TestRenderParams(t *testing.T) {
 		for _, bad := range []string{"postgres:99", "evil:1\nx: y"} {
 			if _, err := svc.Render(ctx, pg.ID, map[string]string{"image": bad}); !errors.Is(err, ErrInvalidValue) {
 				t.Fatalf("白名单外镜像 %q 应 ErrInvalidValue,得 %v", bad, err)
+			}
+		}
+
+		// 9) clamav:镜像/检查次数走 options 白名单 —— 默认渲染出 clamd 服务形态;entrypoint
+		//    里的 shell $$ 变量在资源上限注入(composeops.InjectLimits)后保持双 $ 不被破坏
+		//    (渲染结果必须是合法 YAML)。
+		var clam *Template
+		for i := range list {
+			if list[i].Name == "clamav" {
+				clam = &list[i]
+			}
+		}
+		if clam == nil {
+			t.Fatal("缺 clamav 内置模板")
+		}
+		res, err = svc.Render(ctx, clam.ID, map[string]string{})
+		if err != nil || strings.Contains(res.Compose, "{{") {
+			t.Fatalf("clamav 默认渲染:%v\n%s", err, res.Compose)
+		}
+		for _, want := range []string{
+			"image: clamav/clamav:1.4",
+			`FRESHCLAM_CHECKS: "6"`,
+			`DB_MIRROR: "database.clamav.net"`,
+			`PROXY: ""`,
+			`"3310:3310"`,
+			"clamav-db:/var/lib/clamav",
+			// shell 变量必须写 $$()(compose 会对 entrypoint 值插值,单 $ 会被抹空);
+			// 探活守护按 PING/PONG 判定 clamd 存活,死亡即退出交给 restart 策略。
+			`$${DB_MIRROR}`,
+			`$${PROXY%:*}`,
+			"INIT_PID=$$!",
+			// PING 带 -w 读超时:clamd 接受连接却不应答时守护循环不得永久阻塞。
+			"nc -w 5 127.0.0.1 3310",
+			`grep -q '^PONG'`,
+			"clamd unresponsive, exiting",
+		} {
+			if !strings.Contains(res.Compose, want) {
+				t.Fatalf("clamav 默认渲染缺 %q:\n%s", want, res.Compose)
+			}
+		}
+		var clamDoc struct {
+			Services map[string]struct {
+				Entrypoint []string `yaml:"entrypoint"`
+				Ports      []string `yaml:"ports"`
+			} `yaml:"services"`
+		}
+		if yerr := yaml.Unmarshal([]byte(res.Compose), &clamDoc); yerr != nil {
+			t.Fatalf("clamav 渲染结果应为合法 compose:%v\n%s", yerr, res.Compose)
+		}
+		// 资源上限注入后 $$ 转义仍保持(Compose 注入只动 deploy.resources,但序列化
+		// 重写不得把 entrypoint 块里的 shell 变量改坏)。
+		limited, lerr := composeops.InjectLimits(res.Compose, "2", "4g")
+		if lerr != nil {
+			t.Fatalf("InjectLimits: %v", lerr)
+		}
+		for _, want := range []string{"$${DB_MIRROR}", "INIT_PID=$$!", "nc -w 5 127.0.0.1 3310", `grep -q '^PONG'`} {
+			if !strings.Contains(limited, want) {
+				t.Fatalf("注入资源上限后 $$ 转义应保持,缺 %q:\n%s", want, limited)
+			}
+		}
+		// 选项白名单:image / checks 都必须 ∈ options;白名单外与越界值拒绝。
+		res, err = svc.Render(ctx, clam.ID, map[string]string{"image": "clamav/clamav-debian:1.5", "checks": "12", "port": "13310"})
+		if err != nil || !strings.Contains(res.Compose, "image: clamav/clamav-debian:1.5") ||
+			!strings.Contains(res.Compose, `FRESHCLAM_CHECKS: "12"`) || !strings.Contains(res.Compose, "13310:3310") {
+			t.Fatalf("clamav 显式参数未生效:%v\n%s", err, res.Compose)
+		}
+		for _, bad := range []map[string]string{
+			{"image": "evil:1"},
+			{"checks": "48"}, // 超过官方 CDN 限速上限的值不收
+			{"port": "70000"},
+		} {
+			if _, err := svc.Render(ctx, clam.ID, bad); !errors.Is(err, ErrInvalidValue) {
+				t.Fatalf("白名单外参数 %v 应 ErrInvalidValue,得 %v", bad, err)
 			}
 		}
 	})

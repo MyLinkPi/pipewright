@@ -67,6 +67,10 @@ export interface AppDeployResult {
   redisRegistered?: boolean
   /** redis 联动登记的人话备注(成功说明或失败原因;未触发时缺省)。 */
   redisNote?: string
+  /** 扫描器联动(trivy-server/nuclei-runner/safeline/clamav):部署成功后是否已自动登记到安全中心。 */
+  scannerRegistered?: boolean
+  /** 扫描器联动登记的人话备注(成功说明或失败原因;未触发时缺省)。 */
+  scannerNote?: string
 }
 
 export interface AppTemplateInput {

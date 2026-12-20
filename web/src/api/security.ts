@@ -17,6 +17,7 @@
  * GET    /api/security/scans?serverId&scanType&limit → { items: SecRun[] }
  * GET    /api/security/scans/{id}/findings?severity&source&q&offset&limit → FindingsPage
  * GET    /api/security/scans/{id}/logs              → RunLogView           (执行日志)
+ * POST   /api/security/scanners/{id}/scan-file      → UploadScanResult     (CSRF;ClamAV 上传文件扫描)
  * GET    /api/security/schedule                    → Schedule
  * PUT    /api/security/schedule                    → Schedule              (CSRF)
  * GET    /api/security/report?serverId&format=html → HTML 文件下载
@@ -159,9 +160,31 @@ export interface ScannerLibInfo {
 export const getScannerLib = (id: string): Promise<ScannerLibInfo> =>
   http.get(`/api/security/scanners/${encodeURIComponent(id)}/lib`)
 
-/** updateScannerLib:手动更新规则库(trivy 重启拉库 / nuclei 更新模板)。 */
+/** updateScannerLib:手动更新规则库(trivy 重启拉库 / nuclei 更新模板 / clamav 容器内 freshclam)。 */
 export const updateScannerLib = (id: string): Promise<ScannerLibInfo> =>
   http.post(`/api/security/scanners/${encodeURIComponent(id)}/lib/update`, {})
+
+// ---------- 上传文件扫描(ClamAV) ----------
+
+/** UploadScanResult 是一次上传文件扫描的结果(clean=false 时 signatures 为命中特征名列表)。 */
+export interface UploadScanResult {
+  clean: boolean
+  signatures: string[]
+  engineVersion?: string
+  dbVersion?: string
+  /** 扫描耗时(毫秒;含转发与特征匹配)。 */
+  durationMs: number
+}
+
+/**
+ * scanUploadFile 把单个文件经 multipart 交给面板后端,由其经 clamd INSTREAM 转发扫描
+ * (文件不落盘;≤100 MB,对齐 clamd 默认 StreamMaxLength)。signal 供「扫描中取消」。
+ */
+export const scanUploadFile = (id: string, file: File, signal?: AbortSignal): Promise<UploadScanResult> => {
+  const form = new FormData()
+  form.append('file', file)
+  return http.postForm(`/api/security/scanners/${encodeURIComponent(id)}/scan-file`, form, { signal })
+}
 
 // ---------- 扫描 ----------
 

@@ -54,6 +54,7 @@ export default {
     autoRegistered: "Auto-registered as an object storage config",
     dbAutoRegistered: "Auto-registered as a database instance",
     redisAutoRegistered: "Auto-registered as a Redis instance",
+    scannerAutoRegistered: "Auto-registered with the Security Center",
     close: "Close",
     retry: "Retry",
 

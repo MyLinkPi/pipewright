@@ -4,7 +4,8 @@
   五区:
     1. KPI 概览(全员严重度合计 / 覆盖台数 / 最近扫描);
     2. 定时扫描规则(开关 + 预设/自定义 cron + 扫描类型;后端 internal/cron 校验);
-    3. 扫描器(trivy-server 列表:测试/删除 + 手动登记外部实例;空态引导去应用市场部署);
+    3. 扫描器(trivy-server/nuclei-runner/safeline/clamav 列表:测试/删除 + 手动登记外部实例;
+       clamav 行另有「上传文件扫描」弹窗,经 clamd INSTREAM 即时出结果);
     4. 服务器表(每机最新 Trivy/Nuclei 结果徽标 + 单机扫描 + 查看明细);
     5. 扫描历史(含 running 轮询刷新)。
   漏洞明细:弹窗抽屉(严重度/来源/关键词过滤 + 分页,数据 GET /scans/{id}/findings)。
@@ -17,7 +18,7 @@ import { useI18n } from 'vue-i18n'
 import {
   getOverview, getSchedule, saveSchedule,
   listScanners, createScanner, deleteScanner, testScanner, testScannerDirect,
-  getScannerLib, updateScannerLib, type ScannerLibInfo,
+  getScannerLib, updateScannerLib, scanUploadFile, type ScannerLibInfo, type UploadScanResult,
   startScan, startFleetScan, listRuns, getFindings, getRunLogs, downloadSecurityReport, explainFinding,
   getWafOverview, type WafInstanceStatus,
   type SecurityOverview, type Schedule, type ScannerInstance, type SecRun,
@@ -186,6 +187,75 @@ async function loadScanners(): Promise<void> {
   } catch {
     /* 静默:概览错误态已兜底 */
   }
+}
+
+// ─── 上传文件扫描(ClamAV;弹窗照导出/明细弹窗的内联写法)─────────────────────
+const scanFileTarget = ref<ScannerInstance | null>(null)
+const fileInputEl = ref<HTMLInputElement | null>(null)
+const pickedFile = ref<File | null>(null)
+const uploadScanBusy = ref(false)
+const uploadScanResult = ref<UploadScanResult | null>(null)
+let uploadScanAbort: AbortController | null = null
+
+function openUploadScan(sc: ScannerInstance): void {
+  scanFileTarget.value = sc
+  pickedFile.value = null
+  uploadScanResult.value = null
+}
+
+function closeUploadScan(): void {
+  uploadScanAbort?.abort() // 扫描中直接关闭弹窗 = 取消
+  uploadScanAbort = null
+  scanFileTarget.value = null
+  pickedFile.value = null
+  uploadScanResult.value = null
+}
+
+function onFilePicked(e: Event): void {
+  const input = e.target as HTMLInputElement
+  pickedFile.value = input.files?.[0] ?? null
+  uploadScanResult.value = null
+}
+
+async function startUploadScan(): Promise<void> {
+  const target = scanFileTarget.value
+  const file = pickedFile.value
+  if (!target || !file || uploadScanBusy.value) return
+  uploadScanBusy.value = true
+  uploadScanResult.value = null
+  uploadScanAbort = new AbortController()
+  try {
+    uploadScanResult.value = await scanUploadFile(target.id, file, uploadScanAbort.signal)
+    if (!uploadScanResult.value.clean) toast.warn(t('securityCenter.fileScanThreat'))
+  } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') {
+      toast.info(t('securityCenter.fileScanCancelled'))
+    } else {
+      toast.error(t('securityCenter.fileScanFail'), { detail: errMsg(e, t('securityCenter.errNetwork')) })
+    }
+    uploadScanResult.value = null
+  } finally {
+    uploadScanBusy.value = false
+    uploadScanAbort = null
+  }
+}
+
+function cancelUploadScan(): void {
+  uploadScanAbort?.abort()
+}
+
+// fmtBytes 字节数人话展示(上传扫描结果的文件大小回显)。
+const fmtBytes = (n: number): string => {
+  if (!Number.isFinite(n) || n < 0) return '—'
+  if (n < 1024) return `${n} B`
+  const units = ['KB', 'MB', 'GB']
+  let v = n
+  let i = -1
+  do {
+    v /= 1024
+    i++
+  } while (v >= 1024 && i < units.length - 1)
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
 }
 
 async function submitScanner(): Promise<void> {
@@ -618,10 +688,14 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
                   <span class="hint">{{ t('securityCenter.libConsoleManaged') }}</span>
                 </template>
                 <template v-else>
-                  <div class="hint" :title="libInfo[sc.id]?.note">{{ libInfo[sc.id]?.updatedAt ? fmtTime(libInfo[sc.id]!.updatedAt) : '—' }}</div>
+                  <!-- updatedAt 可解析时显示时间;否则显示 note(如 clamav 特征库版本原文) -->
+                  <div class="hint" :title="libInfo[sc.id]?.note">
+                    {{ libInfo[sc.id]?.updatedAt ? fmtTime(libInfo[sc.id]!.updatedAt) : (libInfo[sc.id]?.note || '—') }}
+                  </div>
                 </template>
               </td>
               <td class="row-actions">
+                <AppButton v-if="sc.kind === 'clamav'" variant="default" @click="openUploadScan(sc)">{{ t('securityCenter.fileScanBtn') }}</AppButton>
                 <AppButton v-if="sc.kind !== 'safeline'" variant="default" :loading="libUpdating === sc.id" @click="libUpdate(sc)">{{ t('securityCenter.libUpdateBtn') }}</AppButton>
                 <AppButton variant="default" :loading="testingId === sc.id" @click="testOne(sc.id)">{{ t('securityCenter.scannerTest') }}</AppButton>
                 <AppButton variant="danger" @click="removeScanner(sc)">{{ t('securityCenter.scannerDelete') }}</AppButton>
@@ -870,6 +944,46 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
         </div>
       </div>
     </div>
+
+    <!-- 上传文件扫描弹窗(ClamAV;文件经面板后端转发 clamd,≤100 MB,不落盘) -->
+    <div v-if="scanFileTarget" class="modal-overlay" @click.self="closeUploadScan()">
+      <div class="modal modal--upload" role="dialog" aria-modal="true">
+        <div class="modal__head">
+          <h3>{{ t('securityCenter.fileScanTitle', { name: scanFileTarget.name }) }}</h3>
+          <AppButton variant="default" @click="closeUploadScan()">{{ t('securityCenter.findingsClose') }}</AppButton>
+        </div>
+        <p class="hint">{{ t('securityCenter.fileScanHint') }}</p>
+        <div class="upload-picker">
+          <input ref="fileInputEl" type="file" class="upload-input" aria-hidden="true" tabindex="-1" @change="onFilePicked" />
+          <AppButton variant="default" :disabled="uploadScanBusy" @click="fileInputEl?.click()">{{ t('securityCenter.fileScanPick') }}</AppButton>
+          <span v-if="pickedFile" class="hint">{{ pickedFile.name }} · {{ fmtBytes(pickedFile.size) }}</span>
+        </div>
+        <p class="hint">{{ t('securityCenter.fileScanSizeHint') }}</p>
+        <div class="upload-actions">
+          <template v-if="uploadScanBusy">
+            <span class="hint">{{ t('securityCenter.fileScanScanning') }}</span>
+            <AppButton variant="danger" @click="cancelUploadScan()">{{ t('securityCenter.fileScanCancel') }}</AppButton>
+          </template>
+          <AppButton v-else variant="primary" :disabled="!pickedFile" @click="startUploadScan()">{{ t('securityCenter.fileScanStart') }}</AppButton>
+        </div>
+        <template v-if="uploadScanResult">
+          <div v-if="uploadScanResult.clean" class="filescan-line">
+            <span class="badge badge--ok">{{ t('securityCenter.fileScanClean') }}</span>
+          </div>
+          <div v-else class="filescan-line">
+            <span class="badge badge--failed">{{ t('securityCenter.fileScanThreat') }}</span>
+            <ul class="filescan-sigs">
+              <li v-for="sig in uploadScanResult.signatures" :key="sig"><code>{{ sig }}</code></li>
+            </ul>
+          </div>
+          <p class="hint">
+            {{ t('securityCenter.fileScanMeta', { size: pickedFile ? fmtBytes(pickedFile.size) : '—', ms: uploadScanResult.durationMs }) }}
+            <template v-if="uploadScanResult.engineVersion"> · {{ t('securityCenter.fileScanEngine') }} {{ uploadScanResult.engineVersion }}</template>
+            <template v-if="uploadScanResult.dbVersion"> · {{ t('securityCenter.fileScanDb') }} {{ uploadScanResult.dbVersion }}</template>
+          </p>
+        </template>
+      </div>
+    </div>
   </template>
 </template>
 
@@ -941,6 +1055,14 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .modal__pager { display: flex; align-items: center; gap: 12px; justify-content: flex-end; }
 .explain-row > td { background: var(--pw-bg-subtle, #f6f7fa); }
 .modal--export { max-width: 560px; }
+
+/* 上传文件扫描弹窗:隐藏的原生 file input + 选择按钮;结果徽标与特征名列表。 */
+.modal--upload { max-width: 560px; }
+.upload-picker { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.upload-input { display: none; }
+.upload-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.filescan-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.filescan-sigs { margin: 0; padding-left: 18px; font-size: 13px; word-break: break-all; }
 
 /* 执行日志弹窗:按步骤折叠,stdout/stderr 等宽字体块。 */
 .logs-list { display: flex; flex-direction: column; gap: 10px; overflow: auto; max-height: 62vh; }

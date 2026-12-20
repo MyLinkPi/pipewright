@@ -1,4 +1,5 @@
-// Package secscan 是「安全中心」的领域层(Trivy 主机/镜像 CVE 扫描 + Nuclei 暴露面检测)。
+// Package secscan 是「安全中心」的领域层(Trivy 主机/镜像 CVE 扫描 + Nuclei 暴露面检测
+// + ClamAV 文件扫描)。
 //
 // 三块职责:
 //   - 扫描器登记:中心 trivy-server 接入点(host:port + 可选 token,vault 密封;
@@ -19,6 +20,7 @@ package secscan
 import (
 	"context"
 	"database/sql"
+	"io"
 	"strings"
 	"time"
 )
@@ -33,6 +35,9 @@ const (
 	// KindSafeline 是雷池 SafeLine WAF 管理面(host:port + API Token;防护态势与
 	// 证书自动同步的接入点,见 safeline.go)。
 	KindSafeline = "safeline"
+	// KindClamav 是 ClamAV clamd 扫描服务(host:port,TCP 明文无鉴权;探活/特征库状态
+	// /上传文件扫描的接入点,见 clamd.go)。
+	KindClamav = "clamav"
 )
 
 // 扫描类型枚举。
@@ -55,7 +60,8 @@ const (
 	TriggerScheduled = "scheduled" // 定时规则触发
 )
 
-// 来源枚举:manual = 安全中心手工登记;appstore = 应用市场部署 trivy-server 自动登记。
+// 来源枚举:manual = 安全中心手工登记;appstore = 应用市场部署联动自动登记
+// (trivy-server / nuclei-runner / safeline / clamav)。
 const (
 	SourceManual   = "manual"
 	SourceAppStore = "appstore"
@@ -109,7 +115,7 @@ func (e *domainError) Error() string { return e.msg }
 // 永不出包边界;对外仅暴露 TokenConfigured(扫描行时由密文存在性计算)。
 type Instance struct {
 	ID              string
-	Kind            string // trivy-server
+	Kind            string // trivy-server | nuclei-runner | safeline | clamav
 	Name            string
 	Host            string
 	Port            int
@@ -169,6 +175,16 @@ type TestResult struct {
 	LatencyMs int64
 	Detail    string // 人话描述(如 "Trivy 服务健康检查通过")或错误摘要
 	Err       error
+}
+
+// UploadScanResult 是一次上传文件扫描的结果(浏览器手动上传单文件,见 clamd.go)。
+// Clean=false 时 Signatures 为 clamd 命中的特征名列表;版本字段尽力而为(查询失败为空)。
+type UploadScanResult struct {
+	Clean         bool
+	Signatures    []string
+	EngineVersion string
+	DBVersion     string
+	DurationMs    int64
 }
 
 // Summary 是一次扫描的计数聚合(存 run 行的 JSON)。
@@ -383,8 +399,11 @@ type Service interface {
 	Register(ctx context.Context, in RegisterInput) (*RegisterResult, error)
 	// ScannerLibInfo 查询实例规则库状态(漏洞库/特征模板;见 lib.go)。
 	ScannerLibInfo(ctx context.Context, instanceID string) (*ScannerLibInfo, error)
-	// ScannerLibUpdate 手动触发规则库更新(trivy 重启容器 / nuclei 更新模板;safeline 拒绝)。
+	// ScannerLibUpdate 手动触发规则库更新(trivy 重启容器 / nuclei 更新模板 / clamav 容器内
+	// freshclam;safeline 拒绝)。
 	ScannerLibUpdate(ctx context.Context, instanceID string) (*ScannerLibInfo, error)
+	// ScanUpload 把上传的文件流转发给 clamd INSTREAM 扫描(仅 clamav 实例;见 clamd.go)。
+	ScanUpload(ctx context.Context, instanceID string, r io.Reader) (*UploadScanResult, error)
 
 	// ---- 定时规则 ----
 	GetSchedule(ctx context.Context) (*Schedule, error)

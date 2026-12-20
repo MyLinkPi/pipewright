@@ -22,7 +22,7 @@ type vaultService interface {
 
 // validKind 报告扫描器类型枚举是否受支持。
 func validKind(k string) bool {
-	return k == KindTrivyServer || k == KindNucleiRunner || k == KindSafeline
+	return k == KindTrivyServer || k == KindNucleiRunner || k == KindSafeline || k == KindClamav
 }
 
 // insecureTLS 是内网自签服务的统一 TLS 配置(与 Stacks 明文/自签接入同姿态)。
@@ -234,18 +234,19 @@ func (s *service) DeleteScanner(ctx context.Context, id string) error {
 }
 
 // Register 应用市场联动登记:同 kind+host+port 已有条目 → 原地轮换 token(未提供则清除),
-// 否则新建 source=appstore 条目。trivy-server 须带服务端口;nuclei-runner 无服务端口
-// (Port 固定 0,按 kind+host 唯一)。
+// 否则新建 source=appstore 条目。trivy-server / safeline / clamav 须带服务端口;nuclei-runner
+// 无服务端口(Port 固定 0,按 kind+host 唯一)。
 func (s *service) Register(ctx context.Context, in RegisterInput) (*RegisterResult, error) {
 	in.Host = strings.TrimSpace(in.Host)
 	if !validKind(in.Kind) {
 		return nil, ErrInvalidKind
 	}
+	needsPort := in.Kind != KindNucleiRunner
 	if in.Kind == KindNucleiRunner {
 		in.Port = 0
-	} // safeline 与 trivy-server 同为 host:port 服务形态,走下方端口校验
+	} // 其余类型同为 host:port 服务形态,走下方端口校验
 	if in.Host == "" || strings.TrimSpace(in.Name) == "" ||
-		(in.Kind == KindTrivyServer && (in.Port < 1 || in.Port > 65535)) {
+		(needsPort && (in.Port < 1 || in.Port > 65535)) {
 		return nil, fmt.Errorf("%w: register fields", ErrInvalidInput)
 	}
 	sealed, err := s.sealToken(in.Token)
@@ -323,6 +324,10 @@ func (s *service) TestScanner(ctx context.Context, id string) (*TestResult, erro
 			return &TestResult{Detail: "接入点解析失败:" + eerr.Error()}, nil
 		}
 		return s.waf.Ping(ctx, ep), nil
+	}
+	// clamav:clamd 协议 PING 探活(在回落 trivy HTTP 探活之前分流,否则会被当 HTTP 服务)。
+	if inst.Kind == KindClamav {
+		return probeClamd(ctx, inst.Host, inst.Port), nil
 	}
 	return probeTrivyServer(ctx, inst.Host, inst.Port, token), nil
 }

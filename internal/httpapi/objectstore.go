@@ -88,8 +88,6 @@ func writeObjectStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadGateway, "object_store_browse_failed", "浏览失败:请确认凭据有该桶的读权限")
 	case errors.Is(err, objectstore.ErrInvalidBucket):
 		writeError(w, http.StatusBadRequest, "invalid_object_store", "桶名需为 3-63 位小写字母/数字/连字符,且以字母或数字开头结尾")
-	case errors.Is(err, objectstore.ErrDuplicateBucket):
-		writeError(w, http.StatusConflict, "object_store_duplicate", "该桶已在对象存储配置中")
 	case errors.Is(err, objectstore.ErrBucketCreateFailed):
 		writeError(w, http.StatusBadGateway, "object_store_bucket_create_failed", "建桶失败:桶名已被占用或凭据无建桶权限")
 	case errors.Is(err, objectstore.ErrListBucketsFailed):
@@ -360,8 +358,9 @@ type browseObjectStoreDTO struct {
 	Truncated  bool             `json:"truncated"`
 }
 
-// makeBrowseObjectStoreHandler 返回 GET /api/object-stores/{id}/objects?prefix=&marker=&maxKeys=
-// (只读,无审计)。桶内对象可能巨多:marker 游标单页列举,绝不聚合全量。
+// makeBrowseObjectStoreHandler 返回 GET /api/object-stores/{id}/objects?bucket=&prefix=&marker=&maxKeys=
+// (只读,无审计)。bucket 缺省 = 配置自己的桶;非空 = 用该实例账户凭据浏览指定桶(实例→桶两级
+// 选择,桶不必已登记)。桶内对象可能巨多:marker 游标单页列举,绝不聚合全量。
 func makeBrowseObjectStoreHandler(svc objectstore.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -372,7 +371,7 @@ func makeBrowseObjectStoreHandler(svc objectstore.Service) http.HandlerFunc {
 		q := r.URL.Query()
 		// maxKeys 负载防御在领域层钳制(默认 100,上限 1000);此处仅解析。
 		maxKeys := atoiDefault(q.Get("maxKeys"), objectstore.DefaultBrowsePageSize)
-		res, err := svc.Browse(r.Context(), id, q.Get("prefix"), q.Get("marker"), maxKeys)
+		res, err := svc.Browse(r.Context(), id, q.Get("bucket"), q.Get("prefix"), q.Get("marker"), maxKeys)
 		if err != nil {
 			writeObjectStoreError(w, err)
 			return
@@ -397,9 +396,9 @@ func makeBrowseObjectStoreHandler(svc objectstore.Service) http.HandlerFunc {
 	}
 }
 
-// makeCreateBucketHandler 返回 POST /api/object-stores/{id}/buckets(认证 + CSRF)→ 新配置(201)。
-// body: { bucket, name? }。在 id 配置的账户下新建桶并登记为一份新的对象存储配置
-// (浏览页「新建桶」入口;凭据经 vault 独立重封)。Secret 只在服务端流转,绝无明文外泄。
+// makeCreateBucketHandler 返回 POST /api/object-stores/{id}/buckets(认证 + CSRF)→ { ok, bucket }(201)。
+// body: { bucket }。在 id 配置的账户下新建桶(浏览页「新建桶」入口);只建桶、不登记配置,
+// 流水线可用配置仍在设置页显式注册。Secret 只在服务端流转,绝无明文外泄。
 func makeCreateBucketHandler(svc objectstore.Service, rec audit.Recorder) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -410,26 +409,26 @@ func makeCreateBucketHandler(svc objectstore.Service, rec audit.Recorder) http.H
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<14)
 		var in struct {
 			Bucket string `json:"bucket"`
-			Name   string `json:"name"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "请求体格式错误")
 			return
 		}
-		p, err := svc.CreateBucket(r.Context(), id, in.Bucket, in.Name)
-		if err != nil {
+		if err := svc.CreateBucket(r.Context(), id, in.Bucket); err != nil {
 			writeObjectStoreError(w, err)
 			return
 		}
+		// 与领域层归一化保持一致(小写、去空白),前端据此直接选中新桶。
+		bucket := strings.ToLower(strings.TrimSpace(in.Bucket))
 		recordAudit(r.Context(), rec, audit.Entry{
 			Actor:      auditActor,
 			Action:     auditActionObjectStoreBucketCreate,
 			TargetType: auditTargetObjectStore,
-			TargetID:   p.ID,
-			Detail:     map[string]any{"type": p.Type, "endpoint": p.Endpoint, "bucket": p.Bucket, "name": p.Name, "sourceProvider": id}, // 绝无 AccessKeySecret
+			TargetID:   id,
+			Detail:     map[string]any{"bucket": bucket, "sourceProvider": id}, // 绝无 AccessKeySecret
 			IP:         clientIP(r),
 		})
-		writeJSON(w, http.StatusCreated, toObjectStoreDTO(*p))
+		writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "bucket": bucket})
 	}
 }
 

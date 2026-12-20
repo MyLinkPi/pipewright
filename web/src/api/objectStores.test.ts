@@ -13,6 +13,8 @@ import {
   testObjectStore,
   listObjectStoreBuckets,
   probeObjectStoreBuckets,
+  browseObjectStore,
+  createObjectStoreBucket,
 } from './objectStores'
 
 function jsonResponse(status: number, body: unknown, ok = status < 400): Response {
@@ -156,6 +158,32 @@ describe('objectStores api client', () => {
       accessKeyId: 'ak',
       secret: 'probe-secret',
     })
+    expect((init.headers as Headers).get('X-CSRF-Token')).toBe('tok123')
+  })
+
+  it('browseObjectStore serializes bucket/prefix/marker/maxKeys (bucket optional)', async () => {
+    const page = { prefixes: [], objects: [], nextMarker: '', truncated: false }
+    fetchMock.mockResolvedValue(jsonResponse(200, page))
+    await browseObjectStore('os-1', { bucket: 'other-bucket', prefix: 'logs/', marker: 'm1', maxKeys: 50 })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/object-stores/os-1/objects?bucket=other-bucket&prefix=logs%2F&marker=m1&maxKeys=50')
+    expect(init.method).toBe('GET')
+    expect((init.headers as Headers).get('X-CSRF-Token')).toBeNull()
+
+    // 缺省 bucket → 不带该参数（浏览配置自己的桶）。
+    await browseObjectStore('os-1', { prefix: '' })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/object-stores/os-1/objects?prefix=')
+  })
+
+  it('createObjectStoreBucket POSTs the bucket and returns the normalized name', async () => {
+    document.cookie = 'pipewright_csrf=tok123'
+    const result = { ok: true, bucket: 'my-new-bucket' }
+    fetchMock.mockResolvedValue(jsonResponse(201, result))
+    expect(await createObjectStoreBucket('os-1', { bucket: 'My-New-Bucket' })).toEqual(result)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/object-stores/os-1/buckets')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body)).toEqual({ bucket: 'My-New-Bucket' })
     expect((init.headers as Headers).get('X-CSRF-Token')).toBe('tok123')
   })
 

@@ -1390,7 +1390,7 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 		ar.Get("/object-stores/{id}/buckets", makeListBucketsHandler(obs))
 		// 未落库直连探测列桶(添加弹窗配置尚未创建;明文凭据仅内存态,不审计/不落库)。
 		ar.Post("/object-stores/buckets/probe", makeProbeBucketsHandler(obs))
-		// 新建桶(浏览页「新建桶」):在既有配置的账户下建桶并自动登记新配置(写操作,过审计)。
+		// 新建桶(浏览页「新建桶」):在既有配置的账户下建桶,只建桶不登记配置(写操作,过审计)。
 		ar.Post("/object-stores/{id}/buckets", makeCreateBucketHandler(obs, aud))
 		ar.Post("/object-stores", makeCreateObjectStoreHandler(obs, o.vault, aud))
 		ar.Put("/object-stores/{id}", makeUpdateObjectStoreHandler(obs, o.vault, aud))

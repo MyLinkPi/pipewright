@@ -63,8 +63,6 @@ var (
 	ErrBrowseFailed = errors.New("objectstore: browse failed")
 	// ErrInvalidBucket 表示新建桶名非法(3-63 位小写字母/数字/连字符,两端为字母或数字)。
 	ErrInvalidBucket = errors.New("objectstore: invalid bucket name")
-	// ErrDuplicateBucket 表示该账户下此桶已登记为一份配置(新建桶不产生重复条目)。
-	ErrDuplicateBucket = errors.New("objectstore: bucket already registered")
 	// ErrBucketCreateFailed 表示服务端建桶失败(桶名被他人占用 / 凭据无建桶权限)。错误体绝不含密钥。
 	ErrBucketCreateFailed = errors.New("objectstore: bucket create failed")
 	// ErrListBucketsFailed 表示列举账户下桶失败(凭据无效 / API 不可达)。错误体绝不含密钥。
@@ -237,15 +235,18 @@ type Service interface {
 	Download(ctx context.Context, providerID, objectKey string, w io.Writer) error
 
 	// Browse 取该配置凭据 → 单页列举 prefix 目录(delimiter="/",marker 游标分页)。
-	// prefix 相对 PathPrefix(浏览根锚定在配置前缀之下,与 Upload 写入位置一致);空 = 前缀根。
+	// bucket 为空 = 浏览配置自己的桶;非空 = 用同一实例账户的凭据浏览指定桶(浏览页「实例→桶」
+	// 两级选择;桶不必已登记为配置)。prefix 相对 PathPrefix(浏览根锚定在配置前缀之下,与 Upload
+	// 写入位置一致);浏览配置之外的桶时 PathPrefix 不生效(前缀属于原配置的桶,浏览根即桶根)。
+	// bucket 非空时按新建桶的同一规则校验(非法 → ErrInvalidBucket),空 = 配置自己的桶。
 	// 桶内对象可能巨多:永远单页返回(MaxKeys 钳制),绝不聚合全量。Secret 用完即弃,绝不外泄。
-	Browse(ctx context.Context, id, prefix, marker string, maxKeys int) (*ListPageResult, error)
+	Browse(ctx context.Context, id, bucket, prefix, marker string, maxKeys int) (*ListPageResult, error)
 
-	// CreateBucket 在 sourceID 配置的账户下新建 bucket,并登记为一份新配置(浏览页「新建桶」)。
-	// 新配置复用同账户 Type/Endpoint/AccessKeyId,凭据经 vault 独立重封(删除级联互不影响);
-	// 展示名 name 为空时取桶名。桶名非法 → ErrInvalidBucket;同账户同桶已登记 → ErrDuplicateBucket;
-	// 服务端建桶失败(名被他人占用/无权限) → ErrBucketCreateFailed。Secret 用完即弃,绝不外泄。
-	CreateBucket(ctx context.Context, sourceID, bucket, name string) (*Provider, error)
+	// CreateBucket 在 sourceID 配置的账户下新建 bucket(浏览页「新建桶」)。
+	// 只建桶、不登记配置:浏览页不隐式产生流水线可用配置,注册仍在设置页完成。
+	// 桶名非法 → ErrInvalidBucket;服务端建桶失败(名被他人占用/无权限) → ErrBucketCreateFailed。
+	// Secret 用完即弃,绝不外泄。
+	CreateBucket(ctx context.Context, sourceID, bucket string) error
 
 	// ListBuckets 取该配置凭据 → 列举账户下的桶(按名字排序,上限 maxBucketCandidates 条,
 	// 超出置 Truncated=true)。给设置页 Bucket 字段提供候选下拉。Secret 用完即弃,绝不外泄。

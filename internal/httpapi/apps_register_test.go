@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/huangchengsir/pipewright/internal/appstore"
 	"github.com/huangchengsir/pipewright/internal/objectstore"
+	"github.com/huangchengsir/pipewright/internal/secscan"
 	"github.com/huangchengsir/pipewright/internal/target"
 )
 
@@ -90,6 +91,19 @@ type deployObjStoreFake struct {
 }
 
 func (f *deployObjStoreFake) Register(ctx context.Context, in objectstore.RegisterInput) (*objectstore.RegisterResult, error) {
+	f.calls = append(f.calls, in)
+	return f.res, f.err
+}
+
+// deploySecScanFake:记录 secscan.Register 入参,回放预设结果。
+type deploySecScanFake struct {
+	secscan.Service
+	calls []secscan.RegisterInput
+	res   *secscan.RegisterResult
+	err   error
+}
+
+func (f *deploySecScanFake) Register(_ context.Context, in secscan.RegisterInput) (*secscan.RegisterResult, error) {
 	f.calls = append(f.calls, in)
 	return f.res, f.err
 }
@@ -221,6 +235,94 @@ func TestDeployRustFSWithoutObjectStoreService(t *testing.T) {
 	}
 	if out.ObjectStoreRegistered || out.ObjectStoreNote != "" {
 		t.Fatalf("未注入服务应静默跳过登记: %+v", out)
+	}
+}
+
+// ---------- clamav 部署 → 安全中心联动登记 ----------
+
+// runDeployWithSecScan 以给定请求体部署(注入 secScan fake)并解码 200 响应。
+func runDeployWithSecScan(t *testing.T, apps appstore.Service, servers target.Service, secScans secscan.Service, body string) appDeployResponse {
+	t.Helper()
+	r := chi.NewRouter()
+	r.Post("/servers/{id}/apps/deploy", makeDeployAppHandler(apps, servers, nil, nil, nil, nil, secScans))
+	req := httptest.NewRequest(http.MethodPost, "/servers/srv-1/apps/deploy", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 %d: %s", rec.Code, rec.Body.String())
+	}
+	var out appDeployResponse
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+		t.Fatalf("解码响应: %v", err)
+	}
+	return out
+}
+
+func clamavDeployFakes() (*deployAppFake, *deployTargetFake) {
+	apps := &deployAppFake{
+		tpl: &appstore.Template{ID: "tpl-ca", Name: "clamav", DisplayName: "ClamAV"},
+		rendered: &appstore.RenderResult{Compose: "services: {}\n", Used: map[string]string{
+			"image": "clamav/clamav:1.4", "port": "3310", "checks": "6",
+			"db_mirror": "database.clamav.net", "proxy": "",
+		}},
+	}
+	servers := &deployTargetFake{srv: &target.Server{ID: "srv-1", Name: "build-1", Host: "192.168.1.10"}}
+	return apps, servers
+}
+
+// TestDeployClamavRegistersScanner:clamav 模板部署成功 → 触发 secscan.Register,
+// kind/宿主/端口取自服务器与生效参数,名称带机器名,响应带登记提示。
+func TestDeployClamavRegistersScanner(t *testing.T) {
+	apps, servers := clamavDeployFakes()
+	sec := &deploySecScanFake{res: &secscan.RegisterResult{Instance: &secscan.Instance{ID: "sc-9"}}}
+
+	out := runDeployWithSecScan(t, apps, servers, sec, `{"templateId":"tpl-ca","params":{}}`)
+	if !out.OK {
+		t.Fatalf("部署应成功: %+v", out)
+	}
+	if !out.ScannerRegistered || !strings.Contains(out.ScannerNote, "安全中心") {
+		t.Fatalf("应报告已自动登记: %+v", out)
+	}
+	if len(sec.calls) != 1 {
+		t.Fatalf("Register 应恰好一次, got %d", len(sec.calls))
+	}
+	in := sec.calls[0]
+	if in.Kind != secscan.KindClamav || in.Host != "192.168.1.10" || in.Port != 3310 ||
+		in.Name != "ClamAV · build-1" || in.ServerID != "srv-1" || in.StackName != "clamav" {
+		t.Fatalf("Register 入参不符: %+v", in)
+	}
+}
+
+// TestDeployClamavRegisterFailureBestEffort:登记失败不影响部署结果(尽力而为)。
+func TestDeployClamavRegisterFailureBestEffort(t *testing.T) {
+	apps, servers := clamavDeployFakes()
+	sec := &deploySecScanFake{err: errors.New("vault down")}
+
+	out := runDeployWithSecScan(t, apps, servers, sec, `{"templateId":"tpl-ca","params":{}}`)
+	if !out.OK {
+		t.Fatalf("部署不应受登记失败影响: %+v", out)
+	}
+	if out.ScannerRegistered {
+		t.Fatalf("登记失败不应报告 registered")
+	}
+	if !strings.Contains(out.ScannerNote, "失败") {
+		t.Fatalf("备注应说明登记失败: %q", out.ScannerNote)
+	}
+}
+
+// TestDeployOtherTemplateSkipsScannerRegister:非扫描器模板不触发 secscan.Register。
+func TestDeployOtherTemplateSkipsScannerRegister(t *testing.T) {
+	apps, servers := rustfsDeployFakes()
+	apps.tpl.Name = "mysql"
+	apps.rendered.Used = map[string]string{"root_password": "x", "port": "3306"}
+	sec := &deploySecScanFake{}
+
+	out := runDeployWithSecScan(t, apps, servers, sec, `{"templateId":"tpl-1","params":{}}`)
+	if !out.OK || len(sec.calls) != 0 {
+		t.Fatalf("mysql 模板不应触发扫描器登记: %+v, calls=%d", out, len(sec.calls))
+	}
+	if out.ScannerRegistered || out.ScannerNote != "" {
+		t.Fatalf("响应不应携带扫描器登记字段: %+v", out)
 	}
 }
 

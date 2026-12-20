@@ -306,6 +306,38 @@ describe('AppStore 实例名与重名提醒', () => {
     expect(w.text()).toContain('部署成功')
   })
 
+  it('扫描器联动登记提示:部署成功卡展示已登记安全中心与备注(clamav/trivy 等模板)', async () => {
+    h.deployApp.mockResolvedValue({
+      serverId: 's1', name: 'clamav', ok: true, output: '', error: '',
+      params: { ssh_domain: '10.0.0.1' },
+      scannerRegistered: true,
+      scannerNote: '已自动登记到「安全中心」,可在安全中心上传文件扫描',
+    })
+    const w = await openGitea()
+    await selectServer(w, 's1')
+    await flushPromises()
+    await w.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(w.text()).toContain('已自动登记到安全中心')
+    expect(w.text()).toContain('上传文件扫描')
+  })
+
+  it('扫描器联动登记失败 → 警示备注展示,不影响部署成功卡', async () => {
+    h.deployApp.mockResolvedValue({
+      serverId: 's1', name: 'clamav', ok: true, output: '', error: '',
+      scannerNote: '自动登记 clamd 扫描服务失败:vault down',
+    })
+    const w = await openGitea()
+    await selectServer(w, 's1')
+    await flushPromises()
+    await w.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(w.text()).toContain('部署成功')
+    expect(w.text()).toContain('自动登记 clamd 扫描服务失败')
+  })
+
   it('注册到网关的端口预填优先 HTTP 管理端口而非协议端口', async () => {
     h.listDomains.mockResolvedValue({ items: [{ id: 'd1', baseDomain: 'example.com', hasCert: false }] })
     // deployRound 跑一遍「打开对话框 → 选机 → 提交 → 展示结果」并返回注册卡预填的端口。

@@ -2,16 +2,19 @@ package secscan
 
 // 扫描器规则库(漏洞库/特征模板)的状态查询与手动更新。
 //
-// 三类实例的语义:
+// 各类实例的语义:
 //   - trivy-server:显示「容器启动时间」(trivy 启动时加载最新漏洞库;长驻进程另有
 //     24h 自刷新);手动更新 = docker restart 容器(重启即拉最新库,后台数分钟)。
 //   - nuclei-runner:显示「模板目录最近变更时间」(nuclei 每次执行时 >24h 自动更新,
 //     目录 mtime 即最近一次模板增删);手动更新 = docker exec 容器内 nuclei
 //     -update-templates(同步等待,输出尾部作 note)。
+//   - clamav:显示「特征库构建时间」(clamd VERSION 应答自带,与容器/本机时钟无关);
+//     手动更新 = docker exec 容器内 freshclam --stdout(同步等待,输出尾部作 note)。
 //   - safeline:由雷池控制台自管理(自动升级 + 规则中心),本平台不做 → 明确拒绝。
 //
-// 依赖实例登记的 ServerID + StackName(应用市场部署联动自动带;手动登记的外部
-// trivy-server 没有宿主信息 → 拒绝并提示在目标机自维护)。命令全部 argv 化(AC-SEC-02)。
+// 依赖实例登记的 ServerID + StackName(应用市场部署联动自动带;手动登记的外部实例
+// 没有宿主信息 → 拒绝并提示在目标机自维护;clamav 的查询走 TCP 不需要宿主信息,但
+// 手动更新仍需)。命令全部 argv 化(AC-SEC-02)。
 
 import (
 	"context"
@@ -54,22 +57,26 @@ func (s *service) findStackContainer(ctx context.Context, serverID, stackName, s
 	return "", fmt.Errorf("容器未在运行(栈 %s)", stackName)
 }
 
-// ScannerLibInfo 查询规则库状态(kind 分支见文件头)。
+// ScannerLibInfo 查询规则库状态(kind 分支见文件头)。runner 只在需要执行 docker 命令的
+// 分支校验(clamav 查询走 TCP VERSION,不依赖 runner)。
 func (s *service) ScannerLibInfo(ctx context.Context, instanceID string) (*ScannerLibInfo, error) {
 	inst, err := s.GetScanner(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if s.runner == nil {
-		return nil, ErrRunnerUnavailable
-	}
 	switch inst.Kind {
-	case KindTrivyServer:
-		return s.trivyLibInfo(ctx, inst)
-	case KindNucleiRunner:
+	case KindTrivyServer, KindNucleiRunner:
+		if s.runner == nil {
+			return nil, ErrRunnerUnavailable
+		}
+		if inst.Kind == KindTrivyServer {
+			return s.trivyLibInfo(ctx, inst)
+		}
 		return s.nucleiLibInfo(ctx, inst)
+	case KindClamav:
+		return s.clamavLibInfo(ctx, inst)
 	default:
-		return nil, fmt.Errorf("%w: SafeLine 的规则与升级由其控制台自管理", ErrInvalidInput)
+		return nil, fmt.Errorf("%w:该实例类型的规则库由其自身控制台管理,不支持在此查询", ErrInvalidInput)
 	}
 }
 
@@ -89,8 +96,10 @@ func (s *service) ScannerLibUpdate(ctx context.Context, instanceID string) (*Sca
 		return s.trivyLibUpdate(octx, inst)
 	case KindNucleiRunner:
 		return s.nucleiLibUpdate(octx, inst)
+	case KindClamav:
+		return s.clamavLibUpdate(octx, inst)
 	default:
-		return nil, fmt.Errorf("%w: SafeLine 的规则与升级由其控制台自管理", ErrInvalidInput)
+		return nil, fmt.Errorf("%w:该实例类型的规则库由其自身控制台管理,不支持在此更新", ErrInvalidInput)
 	}
 }
 
@@ -202,4 +211,52 @@ func outputTailNote(out string) string {
 		return ""
 	}
 	return ":" + t
+}
+
+// clamavCTimeLayout 是 VERSION 应答里特征库构建时间的时间格式(Unix ctime;镜像 TZ=Etc/UTC,
+// 统一按 UTC 解析)。
+const clamavCTimeLayout = "Mon Jan _2 15:04:05 2006"
+
+// clamavLibInfo:clamd VERSION 应答自带特征库构建时间(引擎/特征库版本进 note;
+// 时间解析不出 → UpdatedAt 留空、原文放 note,不假装已知)。查询走 TCP,不依赖 runner。
+func (s *service) clamavLibInfo(ctx context.Context, inst *Instance) (*ScannerLibInfo, error) {
+	raw, err := clamdVersion(ctx, inst.Host, inst.Port)
+	if err != nil {
+		return nil, fmt.Errorf("查询特征库状态失败:%s", humanProbeError(err))
+	}
+	engine, db, builtAt := parseClamdVersion(raw)
+	info := &ScannerLibInfo{Kind: inst.Kind}
+	if t, perr := time.Parse(clamavCTimeLayout, builtAt); perr == nil {
+		info.UpdatedAt = t.UTC().Format(time.RFC3339)
+		info.Note = fmt.Sprintf("特征库 %s(构建于镜像 UTC 时区)· 引擎 %s", db, engine)
+	} else {
+		info.Note = raw
+	}
+	return info, nil
+}
+
+// clamavLibUpdate:容器内执行 freshclam --stdout(同步等待;预算沿用 libOpTimeout),
+// 完成后再查一次版本。
+func (s *service) clamavLibUpdate(ctx context.Context, inst *Instance) (*ScannerLibInfo, error) {
+	if err := stackDeployed(inst); err != nil {
+		return nil, err
+	}
+	container, err := s.findStackContainer(ctx, inst.ServerID, inst.StackName, "clamav")
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.runner.Exec(ctx, inst.ServerID, []string{
+		"docker", "exec", container, "freshclam", "--stdout"})
+	if err != nil {
+		return nil, fmt.Errorf("执行特征库更新失败:%v", err)
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("特征库更新失败:%s", tailClip(res.Stderr, 300))
+	}
+	info, ierr := s.clamavLibInfo(ctx, inst)
+	if ierr != nil || info == nil {
+		info = &ScannerLibInfo{Kind: inst.Kind}
+	}
+	info.Note = "特征库已更新" + outputTailNote(res.Stdout)
+	return info, nil
 }

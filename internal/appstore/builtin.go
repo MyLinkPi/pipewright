@@ -619,6 +619,75 @@ volumes:
 		},
 		Builtin: true,
 	},
+	{
+		Name:        "clamav",
+		DisplayName: "ClamAV",
+		Description: "开源病毒扫描引擎 clamd(特征库驱动的文件病毒/恶意软件检测):安全中心「上传文件扫描」的后端。部署成功后自动登记到「安全中心」,可在扫描器实例中测试连通、查看特征库状态、手动更新,并把单个文件上传给 clamd 扫描。注意:官方建议预留 4GB 内存,「内存上限」请留空或填 4g 以上(不足会被 OOM 杀成重启循环);首启要下载特征库并加载引擎(可达数分钟),期间端口不通属预期;clamd 协议无鉴权,端口务必只暴露在可信内网;国内连不上官方特征库源时,把「特征库源」换成可达的镜像域名或填「出网代理」。特征库落具名卷 clamav-db,重建容器不重下。",
+		Icon:        "🦠",
+		// clamd 官方镜像自带 clamd + freshclam 全套,但两处配置官方入口只追加不替换:镜像源
+		// (freshclam.conf 已带 DatabaseMirror database.clamav.net,换源须先删原行再追加)与
+		// 代理(freshclam 不读 HTTP_PROXY 环境变量,必须写 HTTPProxyServer/HTTPProxyPort 进
+		// 配置)。故覆写 entrypoint:改写配置 → 后台跑官方 /init → 本进程每 30s PING 守护,
+		// clamd 死亡(如 OOM)时容器退出交给 restart 策略,避免端口假活;PING 带 -w 读超时,
+		// 防 clamd 接受连接却不应答时 nc 永久阻塞、守护失效。特征库每日检查次数
+		// 受官方 CDN 限速(超过 1 次/小时返回 403),默认 6;compose 会对 entrypoint 值插值,
+		// shell 变量须写 $$()(单 $ 会被抹空,同 playwright 模板结论)。
+		ComposeYAML: `services:
+  clamav:
+    image: {{image}}
+    restart: unless-stopped
+    init: true
+    environment:
+      FRESHCLAM_CHECKS: "{{checks}}"
+      DB_MIRROR: "{{db_mirror}}"
+      PROXY: "{{proxy}}"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # 官方入口对 FRESHCLAM_CONF_* 只追加不替换 → 删原行后重写镜像源
+        sed -i '/^DatabaseMirror /d' /etc/clamav/freshclam.conf
+        echo "DatabaseMirror $${DB_MIRROR}" >> /etc/clamav/freshclam.conf
+        # freshclam 不读 HTTP_PROXY 环境变量,代理须写进配置
+        case "$${PROXY}" in
+          "") ;;
+          *:*) printf '\nHTTPProxyServer %s\nHTTPProxyPort %s\n' "$${PROXY%:*}" "$${PROXY##*:}" >> /etc/clamav/freshclam.conf ;;
+          *) echo "PROXY must be host:port" >&2; exit 1 ;;
+        esac
+        # 后台跑官方入口;本进程守护:clamd 死亡(如 OOM)时容器随之退出,交给 restart 策略
+        /init &
+        INIT_PID=$$!
+        until printf 'PING\n' | nc -w 5 127.0.0.1 3310 | grep -q '^PONG'; do
+          kill -0 "$$INIT_PID" 2>/dev/null || { echo "entrypoint exited" >&2; exit 1; }
+          sleep 5
+        done
+        while kill -0 "$$INIT_PID" 2>/dev/null && printf 'PING\n' | nc -w 5 127.0.0.1 3310 | grep -q '^PONG'; do
+          sleep 30
+        done
+        echo "clamd unresponsive, exiting" >&2
+        exit 1
+    ports:
+      - "{{port}}:3310"
+    volumes:
+      - clamav-db:/var/lib/clamav
+volumes:
+  clamav-db:
+`,
+		Params: []ParamSpec{
+			{
+				Name: "image", Label: "镜像(arm64 机器选 clamav-debian)", Type: ParamTypeString, Default: "clamav/clamav:1.4",
+				Options: []string{"clamav/clamav:1.4", "clamav/clamav:1.5", "clamav/clamav-debian:1.4", "clamav/clamav-debian:1.5"},
+			},
+			{Name: "port", Label: "宿主端口", Type: ParamTypeInt, Default: "3310"},
+			{
+				Name: "checks", Label: "特征库每日检查次数(官方 CDN 对每小时超过一次的请求返回 403,上限 24)", Type: ParamTypeString, Default: "6",
+				Options: []string{"6", "1", "2", "12", "24"},
+			},
+			{Name: "db_mirror", Label: "特征库源(域名或 host:port)", Type: ParamTypeString, Default: "database.clamav.net"},
+			{Name: "proxy", Label: "出网代理(可选,host:port)", Type: ParamTypeString, Default: ""},
+		},
+		Builtin: true,
+	},
 }
 
 // retiredBuiltins 是已从商店下架的内置模板名:EnsureBuiltins 时对库中的内置行删除,

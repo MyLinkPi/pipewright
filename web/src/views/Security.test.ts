@@ -3,7 +3,8 @@
  *
  * 覆盖:概览 KPI 与服务器表渲染(徽标计数/未扫描占位);单机 Trivy 扫描触发 startScan
  * 并落提示;定时规则保存(saveSchedule 参数含启用/表达式/类型);导出报告按钮调用
- * downloadSecurityReport;漏洞明细弹窗打开 + 严重度过滤联动 getFindings。
+ * downloadSecurityReport;漏洞明细弹窗打开 + 严重度过滤联动 getFindings;
+ * ClamAV 行「上传扫描」弹窗(选择文件 → 安全/威胁/失败三种结果,规则库列 note 回显)。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -27,6 +28,7 @@ const h = vi.hoisted(() => ({
   getWafOverview: vi.fn(),
   getScannerLib: vi.fn(),
   updateScannerLib: vi.fn(),
+  scanUploadFile: vi.fn(),
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
   confirmOpen: vi.fn(),
 }))
@@ -49,6 +51,7 @@ vi.mock('../api/security', () => ({
   getWafOverview: (...a: unknown[]) => h.getWafOverview(...a),
   getScannerLib: (...a: unknown[]) => h.getScannerLib(...a),
   updateScannerLib: (...a: unknown[]) => h.updateScannerLib(...a),
+  scanUploadFile: (...a: unknown[]) => h.scanUploadFile(...a),
 }))
 vi.mock('../composables/useToast', () => ({
   useToast: () => ({ ...h.toast, toasts: { value: [] }, dismiss: vi.fn(), clear: vi.fn() }),
@@ -314,5 +317,95 @@ describe('Security 扫描器面板', () => {
     await flushPromises()
     expect(h.updateScannerLib).toHaveBeenCalledWith('sc1')
     expect(h.toast.success).toHaveBeenCalled()
+  })
+})
+
+describe('Security ClamAV 上传扫描', () => {
+  const mkScanner = (id: string, kind: string, name: string) => ({
+    id, kind, name, host: '10.0.0.1', port: kind === 'clamav' ? 3310 : 4954,
+    tokenConfigured: false, source: 'appstore', createdAt: '', updatedAt: '',
+  })
+  const trivy = mkScanner('sc1', 'trivy-server', 'TS')
+  const clam = mkScanner('ca1', 'clamav', 'ClamAV · 机A')
+
+  beforeEach(() => {
+    h.listScanners.mockResolvedValue({ items: [trivy, clam] })
+    // 规则库列:clamav 无 updatedAt(ctime 解析不了/未查询)→ 回显 note;trivy 正常显示时间。
+    h.getScannerLib.mockImplementation((id: string) =>
+      id === 'ca1'
+        ? Promise.resolve({ kind: 'clamav', updatedAt: '', note: '特征库 27201 · 引擎 1.4.3' })
+        : Promise.resolve({ kind: 'trivy-server', updatedAt: '2026-10-24T10:00:00Z', note: '容器启动时间' }),
+    )
+  })
+
+  async function openScanModal() {
+    const w = mount(Security)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('上传扫描'))!.trigger('click')
+    await nextTick()
+    return w
+  }
+
+  async function pickFile(w: ReturnType<typeof mount>, name: string) {
+    const file = new File(['hello'], name)
+    const input = w.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file], configurable: true })
+    await input.trigger('change')
+    await nextTick()
+    return file
+  }
+
+  it('规则库列 updatedAt 为空时显示 note;clamav 行带「上传扫描」按钮,点击打开弹窗(≤100MB 提示)', async () => {
+    const w = mount(Security)
+    await flushPromises()
+    expect(w.text()).toContain('特征库 27201')
+
+    // 只有 clamav 行有「上传扫描」;弹窗打开且 ≤100MB 提示常显。
+    expect(w.findAll('button').filter((b) => b.text().includes('上传扫描'))).toHaveLength(1)
+    await w.findAll('button').find((b) => b.text().includes('上传扫描'))!.trigger('click')
+    await nextTick()
+    expect(w.text()).toContain('上传文件扫描 · ClamAV · 机A')
+    expect(w.text()).toContain('100 MB')
+  })
+
+  it('选择文件并扫描:安全结果展示耗时/引擎/特征库版本', async () => {
+    h.scanUploadFile.mockResolvedValue({ clean: true, signatures: [], engineVersion: '1.4.3', dbVersion: '27201', durationMs: 320 })
+    const w = await openScanModal()
+    const file = await pickFile(w, 'a.txt')
+    expect(w.text()).toContain('a.txt')
+
+    await w.findAll('button').find((b) => b.text().includes('开始扫描'))!.trigger('click')
+    await flushPromises()
+
+    expect(h.scanUploadFile).toHaveBeenCalledWith('ca1', file, expect.anything())
+    const result = w.find('.filescan-line')
+    expect(result.exists()).toBe(true)
+    expect(result.text()).toContain('安全')
+    expect(w.text()).toContain('320 ms')
+    expect(w.text()).toContain('27201')
+  })
+
+  it('发现威胁:特征名列表 + 警示 toast', async () => {
+    h.scanUploadFile.mockResolvedValue({ clean: false, signatures: ['Win.Test.EICAR_HDB-1'], durationMs: 88 })
+    const w = await openScanModal()
+    await pickFile(w, 'eicar.com')
+    await w.findAll('button').find((b) => b.text().includes('开始扫描'))!.trigger('click')
+    await flushPromises()
+
+    const result = w.find('.filescan-line')
+    expect(result.text()).toContain('发现威胁')
+    expect(w.text()).toContain('Win.Test.EICAR_HDB-1')
+    expect(h.toast.warn).toHaveBeenCalled()
+  })
+
+  it('扫描失败:错误 toast(人话原因进 detail),结果区不渲染', async () => {
+    h.scanUploadFile.mockRejectedValue(new Error('无法连接 clamd'))
+    const w = await openScanModal()
+    await pickFile(w, 'a.txt')
+    await w.findAll('button').find((b) => b.text().includes('开始扫描'))!.trigger('click')
+    await flushPromises()
+
+    expect(h.toast.error).toHaveBeenCalled()
+    expect(w.find('.filescan-line').exists()).toBe(false)
   })
 })
