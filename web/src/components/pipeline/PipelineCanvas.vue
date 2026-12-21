@@ -15,6 +15,7 @@ import { jobTypeLabel, getJobTypeSpec } from './jobConfigSchema'
 import { localizeName } from '../../lib/pipelineLabels'
 import { hasAnyNeeds } from './stageDeps'
 import { stageEdgePath } from './stageEdgePath'
+import { defaultStageName } from './stageDefaultName'
 import { upstreamNodeOptions } from './nodeUpstream'
 import './pipeline.css'
 
@@ -253,7 +254,7 @@ function deleteStage(stageId: string): void {
 
 // ─── Add stage(kind 自由选择,数量不限;阶段可自行命名)──────────────────────────
 
-/** 「添加阶段」小型选择器状态:选一个 kind → 创建默认名阶段 → 自动打开设置抽屉。 */
+/** 「添加阶段」小型选择器状态:选一个 kind → 按类型取名创建阶段 → 自动打开设置抽屉。 */
 const stageKindPickerOpen = ref(false)
 
 const STAGE_KIND_CHOICES: Array<{ kind: StageKind; labelKey: string }> = [
@@ -269,10 +270,9 @@ function addStage(): void {
 
 function onStageKindPick(kind: StageKind): void {
   stageKindPickerOpen.value = false
-  const nextNum = props.stages.filter((s) => s.kind !== 'source').length + 1
   const newStage: PipelineStage = {
     id: `stg_${uid()}`,
-    name: t('pipelineCanvas.stageDefaultN', { n: nextNum }),
+    name: defaultStageName(kind, props.stages),
     kind,
     jobs: [],
   }

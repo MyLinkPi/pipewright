@@ -9,7 +9,7 @@ export default {
   stageBuild: 'Build',
   stageDeploy: 'Deploy',
   stageNotify: 'Notify',
-  stageCustomN: 'Custom {n}',
+  stageNumberedN: '{name} {n}',
   stageDefaultN: 'Stage {n}',
 
   // ─── StageColumn ──────────────────────────────────────────────

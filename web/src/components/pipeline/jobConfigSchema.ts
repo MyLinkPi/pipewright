@@ -133,6 +133,7 @@ const AI_UNAVAILABLE_OPTIONS: SelectOption[] = [
 ]
 
 // 容器重启策略(restartPolicy):空 = 不设置(docker 默认 no);其余同 docker run --restart。
+// 新建 deploy_container 节点预填 unless-stopped(见其 defaultConfig)。
 const RESTART_POLICY_OPTIONS: SelectOption[] = [
   { value: '', get label() { return t('pipelineJob.restartPolicyUnset') } },
   { value: 'no', label: 'no' },
@@ -966,6 +967,9 @@ export const JOB_TYPE_SPECS: Record<string, JobTypeSpec> = {
     accent: 'primary',
     category: 'deploy',
     fields: DEPLOY_CONTAINER_FIELDS,
+    // 新节点默认 unless-stopped:宿主重启后业务容器自动拉起,手动 stop 又不会被守护进程
+    // 顶掉(比 always 更可控);清空则回落 docker 默认 no。
+    defaultConfig: { restartPolicy: 'unless-stopped' },
   },
 
   // OSS 上传节点:把一个上游节点的文件类产物上传到已配置的对象存储(本期仅阿里云 OSS)。

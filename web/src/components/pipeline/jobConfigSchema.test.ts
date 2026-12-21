@@ -220,6 +220,13 @@ describe('jobConfigSchema', () => {
   })
 
   describe('defaultConfig 键归属防护(模板预填键不得漏进「原始参数」高级区)', () => {
+    it('容器部署节点新建时预填 restartPolicy=unless-stopped(容器默认重启策略)', () => {
+      // 只影响新建节点:存量节点 config 为空仍是不设置(docker 默认 no),运行语义不变。
+      // deploy_ssh(主机部署)无容器参数字段,不预填。
+      expect(JOB_TYPE_SPECS.deploy_container.defaultConfig?.restartPolicy).toBe('unless-stopped')
+      expect(JOB_TYPE_SPECS.deploy_ssh.defaultConfig?.restartPolicy).toBeUndefined()
+    })
+
     it('every type: defaultConfig 的每个键都被 schemaKeys 拥有', () => {
       // 回归背景:deploy_static 曾预填 strategy 而 fields 未声明,新建节点即出现
       // 「高级 · 原始参数」噪音行。此断言把同类问题永久挡在测试层。

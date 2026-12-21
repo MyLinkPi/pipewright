@@ -9,7 +9,7 @@ export default {
   stageBuild: '构建',
   stageDeploy: '部署',
   stageNotify: '通知',
-  stageCustomN: '自定义 {n}',
+  stageNumberedN: '{name} {n}',
   stageDefaultN: '阶段 {n}',
 
   // ─── StageColumn ──────────────────────────────────────────────
