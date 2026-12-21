@@ -79,6 +79,10 @@ func TestRecorderLifecycleAndMasking(t *testing.T) {
 		if len(list.Items) != 1 || len(list.Items[0].RawBody) != 0 {
 			t.Fatalf("list should be lightweight: %#v", list.Items)
 		}
+		// 列表不带 request/raw_body,但带 response 供「结果」列提取处理结果。
+		if list.Items[0].Response["runId"] != "run-1" || len(list.Items[0].Request) != 0 {
+			t.Fatalf("list should carry response only: request=%#v response=%#v", list.Items[0].Request, list.Items[0].Response)
+		}
 		if _, err := svc.Get(ctx, "other-project", inv.ID()); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("cross-project Get err = %v, want no rows", err)
 		}

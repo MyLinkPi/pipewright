@@ -9,7 +9,7 @@ export default {
   tabBuild: '构建配置',
   tabVars: '变量与缓存',
   tabTriggers: '触发设置',
-  tabHooks: '调用记录',
+  tabHooks: '接收记录',
   tabStripAria: '流水线配置标签页',
 
   // ─── 流水线即代码(GitOps · FR-8-12)──────────────────────────────

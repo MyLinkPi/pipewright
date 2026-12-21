@@ -1,25 +1,29 @@
 export default {
   // ─── Entry (TriggersPanel webhook card / standalone triggers page) ──────
-  entryButton: 'Hook Calls',
-  entryAria: 'View hook invocation records',
+  entryButton: 'Receive Log',
+  entryAria: 'View webhook receive records',
 
   // ─── Panel ──────────────────────────────────────────────────────────────
-  panelTitle: 'Hook Calls',
-  panelSub: 'Execution history of webhook receives, stage hooks and run notifications',
+  panelTitle: 'Webhook Receive Log',
+  panelSub: 'Requests delivered to the receive endpoint and how each was handled',
+  panelTitleAll: 'Hook Calls',
+  panelSubAll: 'Execution history of all hooks (webhook receives, stage hooks, run notifications, …)',
   filterTypeAria: 'Filter by type',
   filterStatusAria: 'Filter by status',
   filterRunIdLabel: 'Run',
   filterRunIdPlaceholder: 'Filter by run ID',
   filterRunIdAria: 'Filter by run ID',
   filterAll: 'All',
+  filterAllTypes: 'All types',
   refresh: 'Refresh',
   refreshing: 'Refreshing…',
   loading: 'Loading…',
   loadFailed: 'Failed to load hook calls. Please try again later.',
   loadFailedStatus: 'Failed to load hook calls ({status})',
   retry: 'Retry',
-  empty: 'No hook calls yet',
-  emptyHint: 'Records appear here after a pipeline runs or a hook executes.',
+  empty: 'No records yet',
+  emptyHint: 'Records appear here after your code platform delivers a webhook to the receive endpoint.',
+  emptyHintAll: 'Records appear here after a pipeline runs or a hook executes.',
   loadMore: 'Load earlier records',
   noMore: 'Reached the earliest record',
   loadedCount: '{n} loaded',
@@ -30,6 +34,8 @@ export default {
   colTime: 'Time',
   colType: 'Type',
   colStatus: 'Status',
+  colResult: 'Result',
+  colRef: 'Event / Ref',
   colStage: 'Stage / Job',
   colRun: 'Run',
   colDuration: 'Duration',
@@ -38,6 +44,18 @@ export default {
   runLinkAria: 'Open run {id}',
   openDetailAria: 'View call details',
   bodyTruncated: 'Truncated',
+
+  // ─── Result column: webhook receive outcomes (mirrors backend outcome / errorCode) ──
+  reasons: {
+    accepted: 'Triggered a run',
+    duplicate: 'Duplicate delivery',
+    event_not_subscribed: 'Event not subscribed',
+    no_branch_match: 'Branch not matched',
+    path_no_match: 'Path not matched',
+    unauthorized: 'Signature verification failed',
+    webhook_token_not_found: 'Unknown endpoint',
+    internal: 'Processing error',
+  },
 
   // ─── Status enum (frozen six-state contract) ────────────────────────────
   statuses: {

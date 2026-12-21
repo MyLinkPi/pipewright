@@ -31,7 +31,7 @@ const props = defineProps<{
 }>()
 
 /**
- * 「调用记录」入口:Webhook 卡片跳 Hook 调用历史。
+ * 「接收记录」入口:Webhook 卡片跳 Webhook 接收记录(默认视图,可切全部 Hook)。
  * 导航语义由宿主决定(流水线编辑器切 hooks tab;独立触发页跳深链),面板只发事件。
  */
 const emit = defineEmits<{
@@ -392,7 +392,7 @@ const displayWebhookUrl = computed(() => {
           </span>
           <h2 id="tp-webhook-heading" class="card-title">{{ t('projectPanels.triggers.webhookTitle') }}</h2>
           <span class="card-sub">{{ t('projectPanels.triggers.webhookSub') }}</span>
-          <!-- Hook 调用记录入口:跳转宿主的 hooks 视图(流水线编辑器切 tab / 独立页深链) -->
+          <!-- Webhook 接收记录入口:跳转宿主的 hooks 视图(流水线编辑器切 tab / 独立页深链) -->
           <button
             class="hooks-entry-btn"
             :aria-label="t('projectHooks.entryAria')"

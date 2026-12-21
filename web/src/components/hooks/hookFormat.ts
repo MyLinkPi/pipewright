@@ -59,3 +59,13 @@ export function hookStatusTone(status: HookStatus): HookStatusTone {
     default:               return 'neutral' // skipped / unknown
   }
 }
+
+/**
+ * 估算文本占多少个中文字宽:全角字符记 1,其余记 0.55(拉丁字符的平均宽度)。
+ * 只用于判断限宽省略的单元格要不要挂 title,不做精确排版测量。
+ */
+export function estimateTextUnits(text: string): number {
+  let units = 0
+  for (const ch of text) units += ch.charCodeAt(0) > 0x2e7f ? 1 : 0.55
+  return units
+}

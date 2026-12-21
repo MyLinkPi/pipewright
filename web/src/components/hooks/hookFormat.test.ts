@@ -1,9 +1,9 @@
 /**
- * hookFormat 展示格式化工具回归:耗时 / 字节数 / 时间 / 状态视觉分类。
+ * hookFormat 展示格式化工具回归:耗时 / 字节数 / 时间 / 状态视觉分类 / 文本宽度估算。
  * 时间用本地 Date 构造,断言与实现同一时区,保持确定性。
  */
 import { describe, it, expect } from 'vitest'
-import { formatHookTime, formatHookDuration, formatHookBytes, hookStatusTone } from './hookFormat'
+import { formatHookTime, formatHookDuration, formatHookBytes, hookStatusTone, estimateTextUnits } from './hookFormat'
 
 describe('formatHookDuration', () => {
   it('formats sub-second values as ms', () => {
@@ -73,5 +73,13 @@ describe('hookStatusTone', () => {
   it('maps skipped/unknown onto the neutral tone', () => {
     expect(hookStatusTone('skipped')).toBe('neutral')
     expect(hookStatusTone('unknown')).toBe('neutral')
+  })
+})
+
+describe('estimateTextUnits', () => {
+  it('counts full-width characters as 1 unit and the rest as 0.55', () => {
+    expect(estimateTextUnits('已触发运行')).toBe(5)
+    expect(estimateTextUnits('no_enabled_targets')).toBeCloseTo(18 * 0.55)
+    expect(estimateTextUnits('AI 未配置,无法生成诊断')).toBeCloseTo(4 * 0.55 + 9)
   })
 })

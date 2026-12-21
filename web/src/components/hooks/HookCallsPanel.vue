@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * HookCallsPanel — 「调用记录」tab 面板:Hook 调用历史列表。
+ * HookCallsPanel — 「接收记录」tab 面板:默认是 Webhook 接收记录(代码平台投递到接收端点的
+ * 请求及处理结果);类型筛选切「全部类型」可查看其余 Hook 的执行历史。
  *
  * 加载/轮询门控:仅在 `active`(tab 激活)且页面可见(document.visibilityState)
  * 时拉取数据与轮询;切走 tab、切后台或卸载即停止,不产生后台请求。
@@ -14,7 +15,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { listHooks, HOOK_TYPES, HOOK_STATUSES, type HookSummary } from '../../api/hooks'
 import { HttpError } from '../../api/http'
-import { formatHookTime, formatHookDuration, formatHookBytes, hookStatusTone } from './hookFormat'
+import { formatHookTime, formatHookDuration, formatHookBytes, hookStatusTone, estimateTextUnits } from './hookFormat'
 import HookCallDetailDrawer from './HookCallDetailDrawer.vue'
 
 // ─── Props / emits ────────────────────────────────────────────────────────────
@@ -25,7 +26,7 @@ const props = defineProps<{
   active: boolean
 }>()
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const router = useRouter()
 
 // ─── 详情抽屉(Teleport 到 body;仅当前 tab 内可打开)───────────────────────────
@@ -53,17 +54,53 @@ const PAGE_LIMIT = 50
 const POLL_MS = 5000
 const RUN_ID_DEBOUNCE_MS = 350
 
+/** 默认视图 = Webhook 接收记录;其余 Hook 类型经类型筛选的「全部类型」查看。 */
+const WEBHOOK_VIEW_TYPE = 'webhook.receive'
+/** 类型筛选项:Webhook 接收 → 全部类型 → 其余类型。 */
+const OTHER_HOOK_TYPES = HOOK_TYPES.filter((ty) => ty !== WEBHOOK_VIEW_TYPE)
+/** 结果列的可见宽度:.cell-result-text 的 max-width 260px ≈ 20 个中文字宽,超过即可能被省略。 */
+const RESULT_VISIBLE_UNITS = 20
+
 // ─── 筛选 ─────────────────────────────────────────────────────────────────────
 
-const filterType = ref('')
+const filterType = ref(WEBHOOK_VIEW_TYPE)
 const filterStatus = ref('')
 const filterRunId = ref('')
+
+/** 是否为默认的 Webhook 接收视图(决定标题、空态提示与列)。 */
+const isWebhookView = computed(() => filterType.value === WEBHOOK_VIEW_TYPE)
 
 function typeLabel(type: string): string {
   return t(`projectHooks.types.${type}`)
 }
 function statusLabel(status: string): string {
   return t(`projectHooks.statuses.${status}`)
+}
+
+/** Webhook 行的事件名(代码平台原始事件,如 Push Hook)。 */
+function webhookEvent(item: HookSummary): string {
+  const event = item.context?.event
+  return typeof event === 'string' ? event : ''
+}
+
+/** Webhook 行的触发引用:分支(或标签)+ 短提交号。 */
+function webhookRef(item: HookSummary): string {
+  return [item.webhook?.branch, item.webhook?.commit?.slice(0, 7)].filter(Boolean).join(' · ')
+}
+
+/** 「结果」列:Webhook 行是处理结果(已触发运行 / 重复投递 / 分支不匹配 …);其余类型
+ *  没有对应文案时原样显示后端的结果码(如 no_enabled_targets),至少可检索、可对日志。 */
+function resultLabel(item: HookSummary): string {
+  if (!item.outcome) return ''
+  const key = `projectHooks.reasons.${item.outcome}`
+  return te(key) ? t(key) : item.outcome
+}
+
+/** 仅当结果文本长到可能被限宽省略时才挂 title(完整值);短结果码放得下,不挂,
+ *  免得悬停弹出与可见文本相同的内容。 */
+function resultTitle(item: HookSummary): string | undefined {
+  const label = resultLabel(item)
+  return estimateTextUnits(label) > RESULT_VISIBLE_UNITS ? label : undefined
 }
 
 // ─── 列表状态(按页缓存,游标稳定)────────────────────────────────────────────
@@ -270,7 +307,7 @@ watch(() => props.projectId, () => {
   pages.value = []
   pageNexts.value = []
   drawerId.value = null
-  filterType.value = ''
+  filterType.value = WEBHOOK_VIEW_TYPE
   filterStatus.value = ''
   filterRunId.value = ''
   if (props.active && docVisible.value) void resetAndLoad()
@@ -315,8 +352,10 @@ onBeforeUnmount(() => {
             <path d="M18 2a3 3 0 0 0-3 3c0 .8.3 1.5.9 2L13 12M6.5 12a3 3 0 1 0 3 3M12 20a3 3 0 1 0 0-6"/>
           </svg>
         </span>
-        <h2 id="hooks-panel-heading" class="card-title">{{ t('projectHooks.panelTitle') }}</h2>
-        <span class="card-sub">{{ t('projectHooks.panelSub') }}</span>
+        <h2 id="hooks-panel-heading" class="card-title">
+          {{ isWebhookView ? t('projectHooks.panelTitle') : t('projectHooks.panelTitleAll') }}
+        </h2>
+        <span class="card-sub">{{ isWebhookView ? t('projectHooks.panelSub') : t('projectHooks.panelSubAll') }}</span>
         <span class="toolbar-grow" />
         <button
           class="refresh-btn"
@@ -334,8 +373,9 @@ onBeforeUnmount(() => {
 
       <div class="filter-bar">
         <select v-model="filterType" class="filter-select" :aria-label="t('projectHooks.filterTypeAria')">
-          <option value="">{{ t('projectHooks.filterAll') }}</option>
-          <option v-for="ty in HOOK_TYPES" :key="ty" :value="ty">{{ typeLabel(ty) }}</option>
+          <option :value="WEBHOOK_VIEW_TYPE">{{ typeLabel(WEBHOOK_VIEW_TYPE) }}</option>
+          <option value="">{{ t('projectHooks.filterAllTypes') }}</option>
+          <option v-for="ty in OTHER_HOOK_TYPES" :key="ty" :value="ty">{{ typeLabel(ty) }}</option>
         </select>
         <select v-model="filterStatus" class="filter-select" :aria-label="t('projectHooks.filterStatusAria')">
           <option value="">{{ t('projectHooks.filterAll') }}</option>
@@ -370,7 +410,7 @@ onBeforeUnmount(() => {
       <!-- ─── 空态 ─────────────────────────────────────────────────────────── -->
       <div v-else-if="loadState === 'idle' && items.length === 0" class="empty-state">
         <p class="empty-title">{{ t('projectHooks.empty') }}</p>
-        <p class="empty-hint">{{ t('projectHooks.emptyHint') }}</p>
+        <p class="empty-hint">{{ isWebhookView ? t('projectHooks.emptyHint') : t('projectHooks.emptyHintAll') }}</p>
       </div>
 
       <!-- ─── 列表 ─────────────────────────────────────────────────────────── -->
@@ -380,11 +420,13 @@ onBeforeUnmount(() => {
             <thead>
               <tr>
                 <th scope="col">{{ t('projectHooks.colTime') }}</th>
-                <th scope="col">{{ t('projectHooks.colType') }}</th>
+                <th v-if="isWebhookView" scope="col">{{ t('projectHooks.colRef') }}</th>
+                <th v-else scope="col">{{ t('projectHooks.colType') }}</th>
                 <th scope="col">{{ t('projectHooks.colStatus') }}</th>
-                <th scope="col">{{ t('projectHooks.colStage') }}</th>
+                <th scope="col">{{ t('projectHooks.colResult') }}</th>
+                <th v-if="!isWebhookView" scope="col">{{ t('projectHooks.colStage') }}</th>
                 <th scope="col">{{ t('projectHooks.colRun') }}</th>
-                <th scope="col">{{ t('projectHooks.colDuration') }}</th>
+                <th v-if="!isWebhookView" scope="col">{{ t('projectHooks.colDuration') }}</th>
                 <th scope="col">{{ t('projectHooks.colBody') }}</th>
               </tr>
             </thead>
@@ -401,14 +443,27 @@ onBeforeUnmount(() => {
                 @keydown.space.prevent="openDetail(item)"
               >
                 <td class="mono cell-time">{{ formatHookTime(item.startedAt) }}</td>
-                <td><span class="type-chip mono">{{ typeLabel(item.type) }}</span></td>
+                <td v-if="isWebhookView" class="cell-stage">
+                  <span v-if="webhookEvent(item)" class="stage-name">{{ webhookEvent(item) }}</span>
+                  <span v-if="webhookRef(item)" class="cell-ref mono">{{ webhookRef(item) }}</span>
+                  <span v-if="!webhookEvent(item) && !webhookRef(item)" class="cell-faint">{{ t('projectHooks.noValue') }}</span>
+                </td>
+                <td v-else><span class="type-chip mono">{{ typeLabel(item.type) }}</span></td>
                 <td>
                   <span class="hstatus" :class="`hstatus--${hookStatusTone(item.status)}`">
                     <span class="hstatus-dot" aria-hidden="true"/>
                     {{ statusLabel(item.status) }}
                   </span>
                 </td>
-                <td class="cell-stage">
+                <td class="cell-result">
+                  <span
+                    v-if="resultLabel(item)"
+                    class="cell-result-text"
+                    :title="resultTitle(item)"
+                  >{{ resultLabel(item) }}</span>
+                  <span v-else class="cell-faint">{{ t('projectHooks.noValue') }}</span>
+                </td>
+                <td v-if="!isWebhookView" class="cell-stage">
                   <span v-if="item.stageName" class="stage-name">{{ item.stageName }}</span>
                   <span v-if="item.jobId" class="job-id mono">{{ item.jobId }}</span>
                   <span v-if="!item.stageName && !item.jobId" class="cell-faint">{{ t('projectHooks.noValue') }}</span>
@@ -422,7 +477,7 @@ onBeforeUnmount(() => {
                   >{{ item.runId }}</button>
                   <span v-else class="cell-faint">{{ t('projectHooks.noValue') }}</span>
                 </td>
-                <td class="mono">{{ formatHookDuration(item.durationMs) }}</td>
+                <td v-if="!isWebhookView" class="mono">{{ formatHookDuration(item.durationMs) }}</td>
                 <td class="cell-body">
                   <span class="mono">{{ formatHookBytes(item.rawBodySize) }}</span>
                   <span v-if="item.rawBodyTruncated" class="trunc-chip">{{ t('projectHooks.bodyTruncated') }}</span>
@@ -546,6 +601,10 @@ onBeforeUnmount(() => {
 .stage-name { color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
 .job-id { font-size: 0.7rem; color: var(--color-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
 .cell-faint { color: var(--color-faint); }
+.cell-ref { font-size: 0.74rem; color: var(--color-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.cell-result { white-space: nowrap; font-size: 0.78rem; color: var(--color-text); }
+/* 结果码多数是短枚举,但 run.diagnose 的 reason 是人读长句:限宽省略,完整值走 title。 */
+.cell-result-text { display: inline-block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .cell-body { white-space: nowrap; }
 
 .type-chip {

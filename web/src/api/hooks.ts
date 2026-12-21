@@ -92,6 +92,17 @@ export interface HookSummary {
   rawBodySize: number
   /** 请求体超过保存上限被截断时为 true。 */
   rawBodyTruncated: boolean
+  /** 处理结果码,仅后端写明了结果时下发:webhook.receive 为 accepted / duplicate / no_branch_match …
+   *  (失败时为错误码 unauthorized / webhook_token_not_found / internal);其它类型为显式跳过的原因。 */
+  outcome?: string
+  /** 仅 webhook.receive:触发分支与提交。 */
+  webhook?: HookWebhookSummary
+}
+
+/** webhook.receive 的触发引用;完整 response 只在详情下发。 */
+export interface HookWebhookSummary {
+  branch?: string
+  commit?: string
 }
 
 /** 详情 = 摘要 + 请求/响应/原始体。headers 等敏感字段由后端脱敏后才下发。 */

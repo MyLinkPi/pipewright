@@ -357,7 +357,7 @@ func (s *Store) InvocationByCorrelation(ctx context.Context, correlationID strin
 	return &Invocation{id: id, store: s, startedAt: started}
 }
 
-// List 按项目稳定倒序分页;列表不加载 request/response/raw_body 大字段。
+// List 按项目稳定倒序分页;列表不加载 request/raw_body 大字段,只带 response 供提取结果码。
 func (s *Store) List(ctx context.Context, f ListFilter) (*ListResult, error) {
 	if strings.TrimSpace(f.ProjectID) == "" {
 		return nil, errors.New("hookinvocation: project id required")
@@ -401,9 +401,7 @@ func (s *Store) List(ctx context.Context, f ListFilter) (*ListResult, error) {
 		}
 	}
 	args = append(args, limit+1)
-	rows, err := s.db.QueryContext(ctx, `SELECT id, parent_id, project_id, run_id, stage_id, stage_name, job_id,
-		type, status, correlation_id, attempt, context_json, raw_body_size, raw_body_truncated, error,
-		started_at, finished_at, duration_ms
+	rows, err := s.db.QueryContext(ctx, `SELECT `+listColumns.selectList()+`
 		FROM hook_invocations WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY started_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
@@ -413,7 +411,7 @@ func (s *Store) List(ctx context.Context, f ListFilter) (*ListResult, error) {
 
 	items := make([]Record, 0, limit)
 	for rows.Next() {
-		rec, err := scanRecord(rows, false)
+		rec, err := scanRecord(rows, listColumns)
 		if err != nil {
 			return nil, err
 		}
@@ -432,17 +430,39 @@ func (s *Store) List(ctx context.Context, f ListFilter) (*ListResult, error) {
 
 // Get 返回项目内单条完整记录;跨项目 id 与不存在同返回 sql.ErrNoRows。
 func (s *Store) Get(ctx context.Context, projectID, id string) (*Record, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, parent_id, project_id, run_id, stage_id, stage_name, job_id,
-		type, status, correlation_id, attempt, context_json, request_json, response_json,
-		raw_body, raw_body_encoding, raw_body_size, raw_body_truncated, error,
-		started_at, finished_at, duration_ms
+	row := s.db.QueryRowContext(ctx, `SELECT `+detailColumns.selectList()+`
 		FROM hook_invocations WHERE id = ? AND project_id = ?`, id, projectID)
-	return scanRecord(row, true)
+	return scanRecord(row, detailColumns)
 }
 
 type scanner interface{ Scan(dest ...any) error }
 
-func scanRecord(sc scanner, full bool) (*Record, error) {
+var (
+	// 列表只多读 response(提取结果码);request/raw_body 仅详情下发。
+	listColumns   = scanColumns{response: true}
+	detailColumns = scanColumns{request: true, response: true, rawBody: true}
+)
+
+// scanColumns 选择随行读取的大字段;SELECT 列序与 scanRecord 的扫描顺序都由它决定。
+type scanColumns struct {
+	request, response, rawBody bool
+}
+
+func (c scanColumns) selectList() string {
+	cols := "id, parent_id, project_id, run_id, stage_id, stage_name, job_id, type, status, correlation_id, attempt, context_json"
+	if c.request {
+		cols += ", request_json"
+	}
+	if c.response {
+		cols += ", response_json"
+	}
+	if c.rawBody {
+		cols += ", raw_body, raw_body_encoding"
+	}
+	return cols + ", raw_body_size, raw_body_truncated, error, started_at, finished_at, duration_ms"
+}
+
+func scanRecord(sc scanner, c scanColumns) (*Record, error) {
 	var (
 		rec          Record
 		project      sql.NullString
@@ -456,8 +476,14 @@ func scanRecord(sc scanner, full bool) (*Record, error) {
 	)
 	dest := []any{&rec.ID, &rec.ParentID, &project, &rec.RunID, &rec.StageID, &rec.StageName, &rec.JobID,
 		&rec.Type, &rec.Status, &rec.CorrelationID, &attempt, &ctxJSON}
-	if full {
-		dest = append(dest, &requestJSON, &responseJSON, &rec.RawBody, &rec.RawBodyEncoding)
+	if c.request {
+		dest = append(dest, &requestJSON)
+	}
+	if c.response {
+		dest = append(dest, &responseJSON)
+	}
+	if c.rawBody {
+		dest = append(dest, &rec.RawBody, &rec.RawBodyEncoding)
 	}
 	dest = append(dest, &rec.RawBodySize, &truncated, &rec.Error, &startedAt, &finished, &rec.DurationMS)
 	if err := sc.Scan(dest...); err != nil {
@@ -478,20 +504,19 @@ func scanRecord(sc scanner, full bool) (*Record, error) {
 	if rec.Context == nil {
 		rec.Context = map[string]any{}
 	}
-	if full {
-		rec.Request = map[string]any{}
-		rec.Response = map[string]any{}
+	rec.Request = map[string]any{}
+	rec.Response = map[string]any{}
+	if c.request {
 		_ = json.Unmarshal([]byte(requestJSON), &rec.Request)
-		_ = json.Unmarshal([]byte(responseJSON), &rec.Response)
 		if rec.Request == nil {
 			rec.Request = map[string]any{}
 		}
+	}
+	if c.response {
+		_ = json.Unmarshal([]byte(responseJSON), &rec.Response)
 		if rec.Response == nil {
 			rec.Response = map[string]any{}
 		}
-	} else {
-		rec.Request = map[string]any{}
-		rec.Response = map[string]any{}
 	}
 	if finished.Valid && finished.String != "" {
 		t, err := parseTime(finished.String)

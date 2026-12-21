@@ -1,5 +1,5 @@
 /**
- * TriggersPanel「调用记录」入口回归:
+ * TriggersPanel「接收记录」入口回归:
  *  Webhook 卡片头右侧入口按钮存在,点击 emit openHooks(导航语义由宿主决定:
  *  流水线编辑器切 hooks tab / 独立触发页跳深链)。
  * 面板的配置加载与保存逻辑不属于本 spec,API 层 vi.mock,子面板全部 stub。
@@ -48,7 +48,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-describe('TriggersPanel — Webhook 卡片「调用记录」入口', () => {
+describe('TriggersPanel — Webhook 卡片「接收记录」入口', () => {
   it('入口按钮在 Webhook 卡片内,点击 emit openHooks', async () => {
     wrapper = mountPanel()
     await flushPromises()
@@ -57,7 +57,8 @@ describe('TriggersPanel — Webhook 卡片「调用记录」入口', () => {
     expect(card.exists()).toBe(true)
     const btn = card.find('.hooks-entry-btn')
     expect(btn.exists()).toBe(true)
-    expect(btn.text()).toContain('调用记录')
+    expect(btn.text()).toContain('接收记录')
+    expect(btn.attributes('aria-label')).toBe('查看 Webhook 接收记录')
 
     await btn.trigger('click')
     expect(wrapper.emitted('openHooks')).toHaveLength(1)

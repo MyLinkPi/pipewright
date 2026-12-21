@@ -56,10 +56,14 @@ func TestWebhookInvocationRecordsAndAPIMasking(t *testing.T) {
 	}
 	var list struct {
 		Items []struct {
-			ID       string         `json:"id"`
-			Status   string         `json:"status"`
-			RunID    *string        `json:"runId"`
-			Response map[string]any `json:"response"`
+			ID      string  `json:"id"`
+			Status  string  `json:"status"`
+			RunID   *string `json:"runId"`
+			Outcome *string `json:"outcome"`
+			Webhook *struct {
+				Branch *string `json:"branch"`
+				Commit *string `json:"commit"`
+			} `json:"webhook"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
@@ -84,6 +88,37 @@ func TestWebhookInvocationRecordsAndAPIMasking(t *testing.T) {
 	}
 	if acceptedID == "" {
 		t.Fatal("accepted invocation not found")
+	}
+
+	// 列表只下发摘要:每条记录都不得带完整 response 大字段。按键名判断而非对整段 JSON
+	// 做子串匹配,免得 context / error 文本里出现同名字面量时误报。
+	var listKeys struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &listKeys); err != nil {
+		t.Fatalf("decode list keys: %v", err)
+	}
+	for _, keys := range listKeys.Items {
+		if _, has := keys["response"]; has {
+			t.Fatalf("list must not ship full response payload: %s", raw)
+		}
+	}
+
+	// 「结果」列:列表直接下发处理结果码与触发分支,无需逐条打开详情。
+	wantOutcome := map[string]string{"success": "accepted", "skipped": "duplicate", "failed": "unauthorized"}
+	for _, item := range list.Items {
+		if item.Outcome == nil || *item.Outcome != wantOutcome[item.Status] {
+			t.Fatalf("%s record outcome = %v, want %q: %s", item.Status, item.Outcome, wantOutcome[item.Status], raw)
+		}
+		if item.Status == "failed" {
+			if item.Webhook != nil {
+				t.Fatalf("rejected request has no branch to show: %#v", item.Webhook)
+			}
+			continue
+		}
+		if item.Webhook == nil || item.Webhook.Branch == nil || *item.Webhook.Branch != "main" || item.Webhook.Commit == nil || *item.Webhook.Commit != "abc123" {
+			t.Fatalf("%s record should carry branch main @ abc123: %#v", item.Status, item.Webhook)
+		}
 	}
 
 	detailResp := doJSON(t, client, http.MethodGet,

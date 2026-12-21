@@ -32,6 +32,17 @@ type hookInvocationSummaryDTO struct {
 	DurationMS       *int64         `json:"durationMs"`
 	RawBodySize      int64          `json:"rawBodySize"`
 	RawBodyTruncated bool           `json:"rawBodyTruncated"`
+	// Outcome 是「结果」列直接展示的结果码,仅在后端写明了处理结果时下发:webhook.receive 的
+	// accepted / duplicate / no_branch_match …(失败时为错误码),或其它类型显式跳过的原因。
+	Outcome *string `json:"outcome,omitempty"`
+	// Webhook 仅 webhook.receive 有:触发分支与提交。
+	Webhook *hookWebhookSummaryDTO `json:"webhook,omitempty"`
+}
+
+// hookWebhookSummaryDTO 是 webhook.receive 的触发引用;原始 response 仍只在详情下发。
+type hookWebhookSummaryDTO struct {
+	Branch *string `json:"branch,omitempty"`
+	Commit *string `json:"commit,omitempty"`
 }
 
 type hookInvocationListDTO struct {
@@ -67,6 +78,16 @@ func toHookInvocationSummaryDTO(r *hookinvocation.Record) hookInvocationSummaryD
 		Type: r.Type, Status: r.Status, CorrelationID: nullableString(r.CorrelationID), Attempt: r.Attempt,
 		Context: r.Context, StartedAt: r.StartedAt.UTC().Format(time.RFC3339Nano),
 		RawBodySize: r.RawBodySize, RawBodyTruncated: r.RawBodyTruncated,
+		Outcome: nullableString(invocationOutcome(r)),
+	}
+	if r.Type == hookinvocation.TypeWebhookReceive {
+		wh := &hookWebhookSummaryDTO{
+			Branch: nullableString(responseString(r.Response, "branch")),
+			Commit: nullableString(responseString(r.Response, "commit")),
+		}
+		if wh.Branch != nil || wh.Commit != nil {
+			dto.Webhook = wh
+		}
 	}
 	if r.Context == nil {
 		dto.Context = map[string]any{}
@@ -80,6 +101,27 @@ func toHookInvocationSummaryDTO(r *hookinvocation.Record) hookInvocationSummaryD
 		dto.DurationMS = &r.DurationMS
 	}
 	return dto
+}
+
+// invocationOutcome 提取列表「结果」列的结果码:response.outcome(webhook.receive 的处理结果)优先,
+// 其次 response.errorCode(验签失败等)与 response.reason(未路由/全部渠道跳过等),再退到
+// context.skipReason(显式跳过);都没有返回空,DTO 不下发该字段。
+func invocationOutcome(r *hookinvocation.Record) string {
+	for _, key := range []string{"outcome", "errorCode", "reason"} {
+		if v := responseString(r.Response, key); v != "" {
+			return v
+		}
+	}
+	if r.Status == hookinvocation.StatusSkipped {
+		v, _ := r.Context["skipReason"].(string)
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func responseString(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
 }
 
 func toHookInvocationDetailDTO(r *hookinvocation.Record) hookInvocationDetailDTO {

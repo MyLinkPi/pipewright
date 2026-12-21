@@ -15,7 +15,7 @@ const router = useRouter()
 const { t } = useI18n()
 const projectId = computed(() => route.params.id as string)
 
-/** Webhook 卡片「调用记录」入口:跳流水线编辑器的 hooks tab 深链。 */
+/** Webhook 卡片「接收记录」入口:跳流水线编辑器的 hooks tab 深链。 */
 function openHookCalls(): void {
   void router.push({ path: `/projects/${projectId.value}/pipeline`, query: { tab: 'hooks' } })
 }

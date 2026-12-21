@@ -1,25 +1,29 @@
 export default {
   // ─── 入口(触发设置 Webhook 卡片 / 独立触发页)──────────────────────
-  entryButton: '调用记录',
-  entryAria: '查看 Hook 调用记录',
+  entryButton: '接收记录',
+  entryAria: '查看 Webhook 接收记录',
 
   // ─── 面板 ─────────────────────────────────────────────────────────
-  panelTitle: 'Hook 调用记录',
-  panelSub: 'Webhook 接收、阶段钩子与运行通知的执行历史',
+  panelTitle: 'Webhook 接收记录',
+  panelSub: '代码平台投递到接收端点的请求及处理结果',
+  panelTitleAll: 'Hook 调用记录',
+  panelSubAll: '全部 Hook 的执行历史(Webhook 接收、阶段钩子、运行通知等)',
   filterTypeAria: '按类型筛选',
   filterStatusAria: '按状态筛选',
   filterRunIdLabel: '运行',
   filterRunIdPlaceholder: '按运行 ID 过滤',
   filterRunIdAria: '按运行 ID 筛选',
   filterAll: '全部',
+  filterAllTypes: '全部类型',
   refresh: '刷新',
   refreshing: '刷新中…',
   loading: '加载中…',
   loadFailed: '加载调用记录失败,请稍后重试。',
   loadFailedStatus: '加载调用记录失败({status})',
   retry: '重试',
-  empty: '暂无调用记录',
-  emptyHint: '触发一次流水线或等待 Hook 执行后,这里会出现记录。',
+  empty: '暂无记录',
+  emptyHint: '代码平台向接收端点投递 Webhook 后,这里会出现记录。',
+  emptyHintAll: '触发一次流水线或等待 Hook 执行后,这里会出现记录。',
   loadMore: '加载更早记录',
   noMore: '已到最早记录',
   loadedCount: '已加载 {n} 条',
@@ -30,6 +34,8 @@ export default {
   colTime: '时间',
   colType: '类型',
   colStatus: '状态',
+  colResult: '结果',
+  colRef: '事件 / 分支',
   colStage: '阶段 / 任务',
   colRun: '运行',
   colDuration: '耗时',
@@ -38,6 +44,18 @@ export default {
   runLinkAria: '打开运行 {id}',
   openDetailAria: '查看调用详情',
   bodyTruncated: '已截断',
+
+  // ─── 「结果」列:Webhook 接收的处理结果(与后端 outcome / errorCode 一致)────
+  reasons: {
+    accepted: '已触发运行',
+    duplicate: '重复投递',
+    event_not_subscribed: '事件未订阅',
+    no_branch_match: '分支不匹配',
+    path_no_match: '路径不匹配',
+    unauthorized: '验签失败',
+    webhook_token_not_found: '端点无效',
+    internal: '处理出错',
+  },
 
   // ─── 状态枚举(冻结契约六态)────────────────────────────────────────
   statuses: {

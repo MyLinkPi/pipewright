@@ -9,7 +9,7 @@ export default {
   tabBuild: 'Build',
   tabVars: 'Variables & Cache',
   tabTriggers: 'Trigger Settings',
-  tabHooks: 'Hook Calls',
+  tabHooks: 'Receive Log',
   tabStripAria: 'Pipeline configuration tabs',
 
   // ─── Pipeline as code (GitOps · FR-8-12) ────────────────────────
