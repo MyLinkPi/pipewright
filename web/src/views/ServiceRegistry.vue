@@ -9,7 +9,7 @@
 
   约定:*.efg.com 由用户自行解析到网关主机 IP;未配网关时全部操作为配置态(不触网)。
 */
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { NIcon } from 'naive-ui'
@@ -492,6 +492,39 @@ function onEditKindChange(v: string): void {
   if (v === 'forward') void ensureForwardPeers()
 }
 
+/** 从地址上游 [scheme://]host:port[/path] 提取显式端口(1..65535);无端口或非端口形态返回 null。 */
+function portFromAddress(addr: string): number | null {
+  let rest = addr.trim()
+  if (!rest) return null
+  rest = rest.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
+  const slash = rest.indexOf('/')
+  if (slash >= 0) rest = rest.slice(0, slash)
+  let m: RegExpMatchArray | null = null
+  if (rest.startsWith('[')) {
+    m = rest.match(/^\[[^\]]*\]:(\d+)$/)
+  } else {
+    // 裸 IPv6 含多个冒号,不当作 host:port(后端同样要求方括号才可带端口)
+    const colonCount = (rest.match(/:/g) || []).length
+    if (colonCount === 1) m = rest.match(/^[^:]+:(\d+)$/)
+  }
+  if (!m) return null
+  const n = Number(m[1])
+  return n >= 1 && n <= 65535 ? n : null
+}
+
+const createAddrPort = computed(() =>
+  svcForm.value.upstreamKind === 'address' ? portFromAddress(svcForm.value.upstream) : null,
+)
+const editAddrPort = computed(() =>
+  svcEditForm.value.upstreamKind === 'address' ? portFromAddress(svcEditForm.value.upstream) : null,
+)
+watch(createAddrPort, (p) => {
+  if (p) svcForm.value.upstreamPort = p
+})
+watch(editAddrPort, (p) => {
+  if (p) svcEditForm.value.upstreamPort = p
+})
+
 /** 服务行徽标:forward 显示「转发 → 对端服务」。 */
 function forwardTargetLabel(s: RegisteredService): string {
   const peer = forwardPeers.value.find((p) => p.nodeId === s.peerNodeId)
@@ -533,8 +566,8 @@ async function addService(): Promise<void> {
       path: svcForm.value.protocol === 'http' ? svcForm.value.path.trim() : '',
       protocol: svcForm.value.protocol,
       upstreamKind: svcForm.value.upstreamKind,
-      upstream: isStatic || isForward ? '' : svcForm.value.upstream.trim(),
-      upstreamPort: isStatic || isForward ? 0 : Number(svcForm.value.upstreamPort),
+              upstream: isStatic || isForward ? '' : svcForm.value.upstream.trim(),
+              upstreamPort: isStatic || isForward ? 0 : Number(svcForm.value.upstreamPort) || createAddrPort.value || 0,
       upstreamPath:
         isStatic || isForward || svcForm.value.protocol !== 'http'
           ? ''
@@ -762,7 +795,7 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
       protocol: f.protocol,
       upstreamKind: f.upstreamKind,
       upstream: isStatic || isForward ? '' : f.upstream.trim(),
-      upstreamPort: isStatic || isForward ? 0 : Number(f.upstreamPort),
+      upstreamPort: isStatic || isForward ? 0 : Number(f.upstreamPort) || editAddrPort.value || 0,
       upstreamPath: isStatic || isForward || f.protocol !== 'http' ? '' : f.upstreamPath.trim(),
       tcpListenPort: f.protocol === 'tcp' ? Number(f.tcpListenPort) : undefined,
       peerNodeId: isForward ? f.peerNodeId : undefined,
@@ -1132,7 +1165,18 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
             </label>
             <label v-if="svcForm.upstreamKind !== 'static' && svcForm.upstreamKind !== 'forward'" class="field">
               <span class="field__lbl">{{ t('serviceReg.services.upstreamPort') }}</span>
-              <input v-model.number="svcForm.upstreamPort" class="field__in" type="number" min="1" max="65535" required />
+              <input
+                v-model.number="svcForm.upstreamPort"
+                class="field__in"
+                type="number"
+                min="1"
+                max="65535"
+                :required="!createAddrPort"
+                :placeholder="createAddrPort ? String(createAddrPort) : undefined"
+              />
+              <span v-if="createAddrPort" class="sreg__hint">
+                {{ t('serviceReg.services.upstreamPortAutoHint', { port: createAddrPort }) }}
+              </span>
             </label>
             <label
               v-if="svcForm.upstreamKind !== 'static' && svcForm.upstreamKind !== 'forward' && svcForm.protocol === 'http'"
@@ -1373,7 +1417,18 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                 </template>
                 <label v-if="svcEditForm.upstreamKind !== 'static' && svcEditForm.upstreamKind !== 'forward'" class="field">
                   <span class="field__lbl">{{ t('serviceReg.services.upstreamPort') }}</span>
-                  <input v-model.number="svcEditForm.upstreamPort" class="field__in" type="number" min="1" max="65535" required />
+                  <input
+                    v-model.number="svcEditForm.upstreamPort"
+                    class="field__in"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    :required="!editAddrPort"
+                    :placeholder="editAddrPort ? String(editAddrPort) : undefined"
+                  />
+                  <span v-if="editAddrPort" class="sreg__hint">
+                    {{ t('serviceReg.services.upstreamPortAutoHint', { port: editAddrPort }) }}
+                  </span>
                 </label>
                 <label
                   v-if="svcEditForm.upstreamKind !== 'static' && svcEditForm.upstreamKind !== 'forward' && svcEditForm.protocol === 'http'"

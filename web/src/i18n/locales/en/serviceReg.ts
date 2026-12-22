@@ -100,6 +100,7 @@ export default {
     forwardTag: 'Mesh forward',
     stripTag: 'Prefix stripped',
     upstreamPort: "Upstream port",
+    upstreamPortAutoHint: 'Follows port {port} from the address; auto-used when left blank',
     upstreamPath: 'Upstream base path',
     upstreamPathPlaceholder: '/test (empty = root)',
     listenPort: "Gateway listen port (TCP)",

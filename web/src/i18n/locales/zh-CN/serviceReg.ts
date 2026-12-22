@@ -107,6 +107,7 @@ export default {
     forwardTag: '跨环境转发',
     stripTag: '剥离前缀',
     upstreamPort: '上游端口',
+    upstreamPortAutoHint: '已跟随地址中的端口({port});留空则自动使用该端口',
     upstreamPath: '上游基础路径',
     upstreamPathPlaceholder: '/test(留空 = 根路径)',
     listenPort: '网关监听端口(TCP)',
