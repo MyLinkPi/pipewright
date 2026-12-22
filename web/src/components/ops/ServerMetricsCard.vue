@@ -27,7 +27,7 @@ const props = defineProps<{
   metrics: ServerMetrics
   /** 构建池登记信息(labels 逗号分隔 + 槽位/优先级);缺省或无标签 → 不渲染标签区。 */
   pool?: { labels: string; maxBuilds: number; priority: number }
-  /** 该机勾选了「GPU 机型」(监控开关):为 true 时才渲染显卡区块。 */
+  /** 该机勾选了「GPU / NPU 机型」(监控开关):为 true 时才渲染算力卡区块。 */
   gpu?: boolean
   /** 批量命令选择态:为 true 时卡头显示复选框(服务器状态页批量执行命令用)。 */
   selectable?: boolean
@@ -181,17 +181,23 @@ const loadText = computed(() => {
   return `${cpu.loadavg1.toFixed(2)}${coresText}`
 })
 
-// ─── GPU(仅勾选「GPU 机型」的服务器;多卡逐张展示)─────────────────────────────
+// ─── 算力卡(仅勾选「GPU / NPU 机型」的服务器;多卡逐张展示)────────────────────
 
-/** 该机显卡列表(未勾选 / 未装 nvtop / 无显卡 → 空数组)。 */
+/** 该机显卡/NPU 列表(未勾选 / 未装 nvtop、npu-smi / 无设备 → 空数组)。 */
 const gpuDevices = computed<GpuDeviceMetric[]>(() => props.metrics.gpu?.devices ?? [])
 
-/** 标签带卡数:多卡时标明张数。 */
-const gpuLabel = computed(() =>
-  gpuDevices.value.length > 1
+/** 标签带卡数:多卡时标明张数;后端 kind === 'npu'(华为 npu-smi 来源)时显示 NPU 标签。 */
+const isNpu = computed(() => props.metrics.gpu?.kind === 'npu')
+const gpuLabel = computed(() => {
+  if (isNpu.value) {
+    return gpuDevices.value.length > 1
+      ? t('opsServer.metrics.npuCount', { n: gpuDevices.value.length })
+      : t('opsServer.metrics.npu')
+  }
+  return gpuDevices.value.length > 1
     ? t('opsServer.metrics.gpuCount', { n: gpuDevices.value.length })
-    : t('opsServer.metrics.gpu'),
-)
+    : t('opsServer.metrics.gpu')
+})
 
 /** 进度条取值钳到 0–100(防脏数据撑爆条宽)。 */
 function clampPct(v: number): number {
@@ -370,7 +376,7 @@ function gpuMetaText(dev: GpuDeviceMetric): string[] {
         </dd>
       </div>
 
-      <!-- GPU(仅勾选「GPU 机型」的服务器;多卡逐张展示,某张卡字段缺失只影响该行) -->
+      <!-- 算力卡(仅勾选「GPU / NPU 机型」的服务器;多卡逐张展示,某张卡字段缺失只影响该行) -->
       <div v-if="gpu" class="metric-row">
         <dt class="metric-row__label">{{ gpuLabel }}</dt>
         <dd class="metric-row__value">

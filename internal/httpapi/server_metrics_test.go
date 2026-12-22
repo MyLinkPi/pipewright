@@ -243,9 +243,9 @@ func TestMetricsCollectScript(t *testing.T) {
 	if strings.Contains(script, "dmidecode") {
 		t.Fatalf("non-probe script should not contain dmidecode:\n%s", script)
 	}
-	// 非 GPU 机型脚本**绝不含** nvtop(老行为逐字不变)。
-	if strings.Contains(script, "nvtop") {
-		t.Fatalf("non-gpu script should not contain nvtop:\n%s", script)
+	// 非 GPU/NPU 机型脚本**绝不含** nvtop / npu-smi(老行为逐字不变)。
+	if strings.Contains(script, "nvtop") || strings.Contains(script, "npu-smi") {
+		t.Fatalf("non-gpu script should not contain nvtop/npu-smi:\n%s", script)
 	}
 
 	// 探测版:追加 dmidecode 段,其余不变。
@@ -254,14 +254,15 @@ func TestMetricsCollectScript(t *testing.T) {
 		!strings.Contains(probe[2], metricMarker+secPhysMem) {
 		t.Fatalf("probe script missing dmidecode section:\n%s", probe[2])
 	}
-	if strings.Contains(probe[2], "nvtop") {
-		t.Fatalf("probe-only script should not contain nvtop:\n%s", probe[2])
+	if strings.Contains(probe[2], "nvtop") || strings.Contains(probe[2], "npu-smi") {
+		t.Fatalf("probe-only script should not contain nvtop/npu-smi:\n%s", probe[2])
 	}
 
-	// GPU 版:追加 nvtop 段(带 timeout 兜底),且与 dmidecode 段互不干扰。
+	// GPU/NPU 版:追加 nvtop 与 npu-smi 两段(各带 timeout 兜底),且与 dmidecode 段互不干扰。
 	gpuScript := metricsCollectArgs(false, true)[2]
-	if !strings.Contains(gpuScript, metricMarker+secGpu) || !strings.Contains(gpuScript, `timeout 5 nvtop -s 2>/dev/null`) {
-		t.Fatalf("gpu script missing nvtop section:\n%s", gpuScript)
+	if !strings.Contains(gpuScript, metricMarker+secGpu) || !strings.Contains(gpuScript, `timeout 4 nvtop -s 2>/dev/null`) ||
+		!strings.Contains(gpuScript, metricMarker+secNpu) || !strings.Contains(gpuScript, `timeout 4 npu-smi info 2>/dev/null`) {
+		t.Fatalf("gpu script missing nvtop/npu-smi sections:\n%s", gpuScript)
 	}
 	if strings.Contains(gpuScript, "dmidecode") {
 		t.Fatalf("gpu-only script should not contain dmidecode:\n%s", gpuScript)
@@ -501,6 +502,7 @@ type fakeMetricsHost struct {
 	diskK   string
 	phys    string
 	gpu     string
+	npu     string
 }
 
 // linuxFakeHost:全命令可用(真 Linux 形态)。df 列出所有文件系统:两块真实盘 +
@@ -545,6 +547,9 @@ func fakeMetricsStdout(script string, h fakeMetricsHost) string {
 	}
 	if strings.Contains(script, "nvtop") {
 		sec(secGpu, h.gpu)
+	}
+	if strings.Contains(script, "npu-smi") {
+		sec(secNpu, h.npu)
 	}
 	b.WriteString(metricMarker + secEnd + "\n")
 	return b.String()
@@ -725,8 +730,8 @@ func TestServerMetricsGPU(t *testing.T) {
 	if !out.Reachable || out.CPU == nil || out.Disk == nil {
 		t.Fatalf("base metrics should stay intact: %+v", out)
 	}
-	if out.GPU == nil || len(out.GPU.Devices) != 2 {
-		t.Fatalf("gpu metrics missing: %+v", out.GPU)
+	if out.GPU == nil || len(out.GPU.Devices) != 2 || out.GPU.Kind != "gpu" {
+		t.Fatalf("gpu metrics missing or wrong kind: %+v", out.GPU)
 	}
 	dev := out.GPU.Devices[1]
 	if dev.Index != 1 || dev.GpuUtil == nil || *dev.GpuUtil != 97 ||
@@ -747,6 +752,121 @@ func TestServerMetricsGPU(t *testing.T) {
 	}
 	if out2.GPU != nil {
 		t.Fatalf("non-gpu server must not collect gpu metrics: %+v", out2.GPU)
+	}
+}
+
+// npuSMIRealSample 取自华为昇腾 910B4 服务器(Server10)的真实 `npu-smi info` 输出片段
+// (截取前两张卡 + 末尾进程表,验证进程区行不会被误解析为设备)。
+const npuSMIRealSample = `+------------------------------------------------------------------------------------------------------------------+
+| npu-smi 26.2.rc1                            Version: 26.2.rc1                                                    |
++---------------------------+---------------+----------------------------------------------------------------------+
+| NPU   Name                | Health        | Power(W)             Temp(C)                 Hugepages-Usage(page)   |
+| Chip                      | Bus-Id        | AICore(%)            Memory-Usage(MB)        HBM-Usage(MB)           |
++===========================+===============+======================================================================+
+| 0     910B4               | OK            | 88.2                 37                      0    / 0                |
+| 0                         | 0000:C1:00.0  | 0                    0    / 0                2894 / 32768            |
++===========================+===============+======================================================================+
+| 1     910B4               | OK            | 86.4                 36                      0    / 0                |
+| 0                         | 0000:C2:00.0  | 42                   512  / 65536          2659 / 32768            |
++===========================+===============+======================================================================+
++---------------------------+---------------+----------------------------------------------------------------------+
+| NPU     Chip              | Process id    | Process name       | Process memory(MB)    | Process id in container |
++===========================+===============+======================================================================+
+| 0     0                   | 123456        | python3            | 1024                  | 123456                  |
+| No running processes found in NPU 1                                                                              |
++===========================+===============+======================================================================+
+`
+
+func TestNPUFromSections(t *testing.T) {
+	m := gpuFromSections(map[string]string{secNpu: npuSMIRealSample})
+	if m == nil || m.Kind != "npu" || len(m.Devices) != 2 {
+		t.Fatalf("want 2 NPU devices with kind=npu, got %+v", m)
+	}
+	d0 := m.Devices[0]
+	if d0.Index != 0 || d0.Name != "Ascend 910B4" {
+		t.Fatalf("device0 identity wrong: %+v", d0)
+	}
+	if d0.GpuUtil == nil || *d0.GpuUtil != 0 || d0.TempC == nil || *d0.TempC != 37 ||
+		d0.PowerDrawW == nil || *d0.PowerDrawW != 88.2 {
+		t.Fatalf("device0 util/temp/power wrong: %+v", d0)
+	}
+	// 显存优先取 HBM(2894/32768 MB),而非全 0 的 Memory-Usage 列。
+	wantTotal := int64(32768) * npuMBBytes
+	wantUsed := int64(2894) * npuMBBytes
+	if d0.MemTotalBytes == nil || *d0.MemTotalBytes != wantTotal ||
+		d0.MemUsedBytes == nil || *d0.MemUsedBytes != wantUsed ||
+		d0.MemFreeBytes == nil || *d0.MemFreeBytes != wantTotal-wantUsed ||
+		d0.MemUtil == nil || *d0.MemUtil < 8.83 || *d0.MemUtil > 8.84 {
+		t.Fatalf("device0 HBM memory wrong: %+v", d0)
+	}
+	if d0.FanSpeedPct != nil || d0.GpuClockMHz != nil || d0.EncodeUtil != nil {
+		t.Fatalf("unsupported NPU fields must stay nil: %+v", d0)
+	}
+	d1 := m.Devices[1]
+	if d1.GpuUtil == nil || *d1.GpuUtil != 42 || d1.MemUsedBytes == nil || *d1.MemUsedBytes != int64(2659)*npuMBBytes {
+		t.Fatalf("device1 should use HBM and AICore=42 (not Memory-Usage): %+v", d1)
+	}
+
+	// nvtop 段有效时优先 nvtop,忽略 npu 段。
+	both := gpuFromSections(map[string]string{secGpu: nvidiaGPUSample, secNpu: npuSMIRealSample})
+	if both == nil || both.Kind != "gpu" || len(both.Devices) != 2 {
+		t.Fatalf("nvtop must take precedence over npu-smi: %+v", both)
+	}
+	// nvtop 段存在但无卡("[]")时同样回退 npu-smi。
+	fallback := gpuFromSections(map[string]string{secGpu: "[]", secNpu: npuSMIRealSample})
+	if fallback == nil || fallback.Kind != "npu" || len(fallback.Devices) != 2 {
+		t.Fatalf("should fall back to npu-smi when nvtop returns []: %+v", fallback)
+	}
+	// 空 / 纯进程表 / 乱文本 → nil。
+	for _, bad := range []string{"", "   \n", "| NPU   Name | Health | Power |\n| Chip | Bus-Id | AICore(%) |"} {
+		if got := gpuFromSections(map[string]string{secNpu: bad}); got != nil {
+			t.Fatalf("bad npu section %q should give nil, got %+v", bad, got)
+		}
+	}
+}
+
+// 型号含空格(如 `Atlas 300I Duo`)时不能被截断成首词;已带系列名的型号不再补 Ascend 前缀。
+func TestNPUHeadRowDeviceNameWithSpaces(t *testing.T) {
+	cells := splitNPURow("| 0     Atlas 300I Duo      | OK            | 45.0                 40                      0    / 0                |")
+	name, power, temp, powerOK, tempOK, ok := npuHeadRow(cells)
+	if !ok || name != "Atlas 300I Duo" || !powerOK || power != 45 || !tempOK || temp != 40 {
+		t.Fatalf("head row parse wrong: name=%q power=%v/%v temp=%v/%v ok=%v", name, power, powerOK, temp, tempOK, ok)
+	}
+	// 纯型号仍补厂商前缀。
+	if name, _, _, _, _, ok := npuHeadRow(splitNPURow("| 1     910B4      | OK | 88.2   37   0 / 0 |")); !ok || name != "Ascend 910B4" {
+		t.Fatalf("numeric model should be prefixed with Ascend, got %q ok=%v", name, ok)
+	}
+}
+
+func TestServerMetricsNPU(t *testing.T) {
+	resetMetricsCacheForTest(t)
+	h := linuxFakeHost
+	h.npu = npuSMIRealSample
+	srv, client, csrf := setupServerAPI(t, cmdDialer{fn: func(cmd []string) (*target.ExecResult, error) {
+		return scriptFakeExec(cmd, h), nil
+	}})
+	credID := newSSHCredAPI(t, client, srv.URL, csrf, "pw")
+	npuID := createServerAPIGPU(t, client, srv.URL, csrf, credID, true)
+	plainID := createServerAPI(t, client, srv.URL, csrf, credID)
+
+	resp, _ := client.Get(srv.URL + "/api/servers/" + npuID + "/metrics")
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var out serverMetricsDTO
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !out.Reachable || out.GPU == nil || out.GPU.Kind != "npu" || len(out.GPU.Devices) != 2 {
+		t.Fatalf("NPU metrics missing: %+v", out)
+	}
+
+	resp2, _ := client.Get(srv.URL + "/api/servers/" + plainID + "/metrics")
+	raw2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	var out2 serverMetricsDTO
+	_ = json.Unmarshal(raw2, &out2)
+	if out2.GPU != nil {
+		t.Fatalf("non-gpu server must not run npu-smi: %+v", out2.GPU)
 	}
 }
 

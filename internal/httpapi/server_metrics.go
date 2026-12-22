@@ -66,10 +66,10 @@ const (
 //   - physmem:`dmidecode -t 17` 物理/分配内存(SMBIOS Type 17 容量之和)。需 root;非 root /
 //     无 dmidecode / 虚拟化未暴露 SMBIOS → 段空 → 0(不展示)。静态量,经 physMem 缓存,
 //     仅缓存未命中时才把该段拼进脚本(成功值长期复用,失败 10min 冷却)。
-//   - gpu:`nvtop -s`(JSON,含每张卡的利用率/显存/温度/功耗/时钟,支持多卡、兼容 NVIDIA 与
-//     AMD)。**仅勾选「GPU 机型」的服务器才拼进脚本**(登记开关,见 target.Server.Gpu);
-//     未装 nvtop / 无显卡 / 输出不可解析 → 段空 → 该维度 null。前缀 `timeout 5` 兜底卡死
-//     (见 metricsCollectArgs)。
+//   - gpu / npu:`nvtop -s`(JSON,兼容 NVIDIA/AMD)与 `npu-smi info`(华为昇腾 NPU 文本表)。
+//     **仅勾选「GPU / NPU 机型」(target.Server.Gpu)的服务器才拼进脚本**,两段分开输出;
+//     解析时 nvtop 优先、为空或不可解析时回退 npu-smi。两段各带 `timeout 4` 兜底卡死(见
+//     metricsCollectArgs);未装对应工具 / 无设备 / 输出不可解析 → 该段空 → 该维度 null。
 //   - end:收尾标记,保证脚本恒以 0 退出(段命令失败不影响整体执行)。
 const metricMarker = "##PW:"
 
@@ -81,12 +81,13 @@ const (
 	secDiskK   = "diskk"
 	secPhysMem = "physmem"
 	secGpu     = "gpu"
+	secNpu     = "npu"
 	secEnd     = "end"
 )
 
 // metricsCollectArgs 返回单台一次性采集命令(sh -c 脚本;sh 在 Linux/macOS 恒在,
 // 与 target.Upload / build.DetectRemoteCLI 的 sh -c 组合命令同款做法)。
-// probePhys = 需要把 dmidecode 段拼进脚本;gpu = 该机为 GPU 机型(需要 nvtop 段)。
+// probePhys = 需要把 dmidecode 段拼进脚本;gpu = 该机为 GPU / NPU 机型(需要 nvtop 与 npu-smi 段)。
 func metricsCollectArgs(probePhys, gpu bool) []string {
 	parts := []string{
 		`echo "` + metricMarker + secLoadavg + `"`,
@@ -106,12 +107,14 @@ func metricsCollectArgs(probePhys, gpu bool) []string {
 			`dmidecode -t 17 2>/dev/null`)
 	}
 	if gpu {
-		// `timeout 5` 兜底:驱动异常时 nvtop 可能长时间卡住,不设上限会把整台机的 CPU/内存/
-		// 磁盘采集一起拖进 10s 总超时(该台显示「采集超时」);有上限则最坏只是 GPU 段为空 →
-		// 该行「不可用」。timeout 缺失(核心工具被裁)同样只让 GPU 段为空,不影响其它维度。
+		// 各段 `timeout 4` 兜底:驱动异常时工具可能长时间卡住,不设上限会把整台机的 CPU/内存/
+		// 磁盘采集一起拖进 10s 总超时(两段最坏合计 8s,仍在总预算内)。普通 GPU 机无 npu-smi、
+		// NPU 机无 nvtop 时命令立即失败(127),只留下空段,几乎零额外延迟。
 		parts = append(parts,
 			`echo "`+metricMarker+secGpu+`"`,
-			`timeout 5 nvtop -s 2>/dev/null`)
+			`timeout 4 nvtop -s 2>/dev/null`,
+			`echo "`+metricMarker+secNpu+`"`,
+			`timeout 4 npu-smi info 2>/dev/null`)
 	}
 	parts = append(parts, `echo "`+metricMarker+secEnd+`"`)
 	return []string{"sh", "-c", strings.Join(parts, "; ")}
@@ -171,7 +174,7 @@ type diskMetric struct {
 	TotalBytes int64  `json:"totalBytes"`
 }
 
-// gpuDeviceMetric 是**单张显卡**的指标(nvtop -s 一条记录)。字段全部为指针:采不到的
+// gpuDeviceMetric 是**单张显卡/NPU** 的指标(nvtop -s 一条记录,或 npu-smi 一个设备)。字段全部为指针:采不到的
 // 维度为 null(NVIDIA / AMD 暴露的字段本就不同 —— AMD 无显存字节总量与编解码利用率)。
 type gpuDeviceMetric struct {
 	Index         int      `json:"index"`         // nvtop 输出顺序(多卡时 0..N-1)
@@ -190,9 +193,10 @@ type gpuDeviceMetric struct {
 	DecodeUtil    *float64 `json:"decodeUtil"` // 解码器利用率 %
 }
 
-// gpuMetric 是该机的显卡集合(多卡:devices 按 nvtop 输出顺序;至少 1 张才会非 null 挂到
-// serverMetricsDTO 上 —— 见 gpuFromSections)。
+// gpuMetric 是该机的显卡/NPU 集合(多卡:devices 按采集输出顺序;至少 1 张才会非 null 挂到
+// serverMetricsDTO 上 —— 见 gpuFromSections)。Kind 为 "gpu" 或 "npu",供前端区分标签。
 type gpuMetric struct {
+	Kind    string            `json:"kind"`
 	Devices []gpuDeviceMetric `json:"devices"`
 }
 
@@ -212,8 +216,8 @@ type serverMetricsDTO struct {
 	// 等伪文件系统并按设备去重(btrfs 子卷 / bind mount 只保留首个挂载点)。
 	// 与 Disk 同生同灭:两段 df 皆空/皆解析失败(或过滤后一个不剩)→ nil。
 	Disks []diskMetric `json:"disks"`
-	// GPU 是显卡指标(仅勾选「GPU 机型」的服务器采集;未勾选 / 未装 nvtop / 无显卡 / 输出
-	// 不可解析 → null)。多卡为一个 devices 数组。
+	// GPU 是显卡/NPU 指标(仅勾选「GPU / NPU 机型」的服务器采集;nvtop 优先、npu-smi 兜底;
+	// 未勾选 / 工具缺失 / 无设备 / 输出不可解析 → null)。多设备为一个 devices 数组。
 	GPU         *gpuMetric `json:"gpu"`
 	CollectedAt string     `json:"collectedAt"`
 }
@@ -391,15 +395,22 @@ func parseNVTopBytes(s string) (int64, bool) {
 	return v, true
 }
 
-// gpuFromSections 解析 gpu 段(`timeout 5 nvtop -s` 的 JSON)为多卡 DTO。
-// 段空(非 GPU 机型不拼该段 / 未装 nvtop / 命令失败)/ 无显卡 / 解析失败 → nil(卡片该行
-// 「不可用」,不报错、不影响其它维度)。
+// gpuFromSections 解析显卡/NPU 指标:nvtop 段(JSON)优先,空或解析失败时回退 npu 段
+// (`npu-smi info` 文本表)。两段均不可用(非 GPU/NPU 机型未拼段 / 未装工具 / 无设备 /
+// 解析失败)→ nil(卡片该行「不可用」,不报错、不影响其它维度)。
 func gpuFromSections(sections map[string]string) *gpuMetric {
-	raw, ok := parseNVTopDevices(sections[secGpu])
+	if m := nvtopFromSection(sections[secGpu]); m != nil {
+		return m
+	}
+	return npuFromSection(sections[secNpu])
+}
+
+func nvtopFromSection(s string) *gpuMetric {
+	raw, ok := parseNVTopDevices(s)
 	if !ok {
 		return nil
 	}
-	m := &gpuMetric{Devices: make([]gpuDeviceMetric, 0, len(raw))}
+	m := &gpuMetric{Kind: "gpu", Devices: make([]gpuDeviceMetric, 0, len(raw))}
 	for i, d := range raw {
 		dev := gpuDeviceMetric{Index: i, Name: d.DeviceName}
 		if v, ok := parseNVTopNum(d.GpuUtil); ok {
@@ -441,6 +452,153 @@ func gpuFromSections(sections map[string]string) *gpuMetric {
 		m.Devices = append(m.Devices, dev)
 	}
 	return m
+}
+
+// ─── NPU 段解析(npu-smi info)──────────────────────────────────────────────────
+
+// npu-smi 的 MB 按 MiB(1024×1024 字节)换算:昇腾 HBM 标称 32768 MB 即 32 GiB。
+const npuMBBytes = 1024 * 1024
+
+// splitNPURow 把 `| a | b | c |` 形式的表格行拆成 trim 后的单元格;非 `|` 行返回 nil。
+func splitNPURow(line string) []string {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "|") {
+		return nil
+	}
+	parts := strings.Split(t, "|")
+	// 首尾分别是首个 `|` 之前与末个 `|` 之后的空串。
+	if len(parts) < 3 {
+		return nil
+	}
+	cells := make([]string, 0, len(parts)-2)
+	for _, p := range parts[1 : len(parts)-1] {
+		cells = append(cells, strings.TrimSpace(p))
+	}
+	return cells
+}
+
+func parseNPUInt(s string) (int64, bool) {
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	return v, err == nil && v >= 0
+}
+
+// npuHeadRow 校验首行 `| <NPU ID> <Name> | <Health> | <Power> <Temp> <Hugepages...> |`,
+// 返回型号与功耗/温度。进程表头(NPU Chip / Process id)因首格非数字、功率列非数值自然被排除。
+func npuHeadRow(cells []string) (name string, power, temp float64, powerOK, tempOK bool, ok bool) {
+	if len(cells) < 3 {
+		return "", 0, 0, false, false, false
+	}
+	f0 := strings.Fields(cells[0])
+	if len(f0) < 2 {
+		return "", 0, 0, false, false, false
+	}
+	if _, isNum := parseNPUInt(f0[0]); !isNum {
+		return "", 0, 0, false, false, false
+	}
+	f2 := strings.Fields(cells[2])
+	if len(f2) < 2 {
+		return "", 0, 0, false, false, false
+	}
+	// 型号取 ID 之后的整段(可能含空格,如 `Atlas 300I Duo`),不能只取首词。
+	name = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cells[0]), f0[0]))
+	if name == "" {
+		return "", 0, 0, false, false, false
+	}
+	// 纯型号(如 `910B4`)补厂商前缀;已带系列名(Ascend / Atlas)则原样保留。
+	if name[0] >= '0' && name[0] <= '9' {
+		name = "Ascend " + name
+	}
+	power, powerOK = parseNVTopNum(f2[0])
+	temp, tempOK = parseNVTopNum(f2[1])
+	return name, power, temp, powerOK, tempOK, true
+}
+
+// npuChipRow 校验紧随其后的芯片行 `| <Chip> | <Bus-Id> | <AICore%> <MemU> / <MemT> <HbmU> / <HbmT> |`,
+// 解析 AICore 利用率与显存用量(优先 HBM;HBM 总量为 0 时退回 Memory-Usage,兼容非 HBM 机型)。
+func npuChipRow(cells []string) (aicore float64, usedMB, totalMB int64, ok bool) {
+	if len(cells) < 3 {
+		return 0, 0, 0, false
+	}
+	f0 := strings.Fields(cells[0])
+	if len(f0) == 0 {
+		return 0, 0, 0, false
+	}
+	if _, isNum := parseNPUInt(f0[0]); !isNum {
+		return 0, 0, 0, false
+	}
+	f := strings.Fields(cells[2])
+	// 预期 7 个字段:<aicore> <memUsed> / <memTotal> <hbmUsed> / <hbmTotal>。
+	if len(f) < 7 || f[2] != "/" || f[5] != "/" {
+		return 0, 0, 0, false
+	}
+	aicore, utilOK := parseNVTopNum(f[0])
+	memU, uok1 := parseNPUInt(f[1])
+	memT, tok1 := parseNPUInt(f[3])
+	hbmU, uok2 := parseNPUInt(f[4])
+	hbmT, tok2 := parseNPUInt(f[6])
+	if !utilOK {
+		return 0, 0, 0, false
+	}
+	if tok2 && hbmT > 0 && uok2 && hbmU <= hbmT {
+		return aicore, hbmU, hbmT, true
+	}
+	if tok1 && memT > 0 && uok1 && memU <= memT {
+		return aicore, memU, memT, true
+	}
+	// 总量缺失/异常:利用率仍可展示,显存字节留空。
+	return aicore, 0, 0, true
+}
+
+// npuFromSection 把 `npu-smi info` 输出解析为多设备 DTO(每个 NPU 物理芯片一条记录,
+// Index 按输出顺序 0..N-1)。无有效设备 → nil。
+func npuFromSection(s string) *gpuMetric {
+	lines := strings.Split(s, "\n")
+	devices := make([]gpuDeviceMetric, 0)
+	for i := 0; i+1 < len(lines); i++ {
+		name, power, temp, powerOK, tempOK, ok := npuHeadRow(splitNPURow(lines[i]))
+		if !ok {
+			continue
+		}
+		// 芯片行正常紧跟首行;容忍中间的空行,但遇到非空行(如列分隔线)就按格式不符放弃该设备。
+		j := i + 1
+		for j < len(lines) && strings.TrimSpace(lines[j]) == "" {
+			j++
+		}
+		if j >= len(lines) {
+			break
+		}
+		aicore, usedMB, totalMB, ok := npuChipRow(splitNPURow(lines[j]))
+		if !ok {
+			continue
+		}
+		dev := gpuDeviceMetric{
+			Index:   len(devices),
+			Name:    name,
+			GpuUtil: &aicore,
+		}
+		if totalMB > 0 {
+			total := totalMB * npuMBBytes
+			used := usedMB * npuMBBytes
+			free := (totalMB - usedMB) * npuMBBytes
+			memUtil := float64(usedMB) * 100 / float64(totalMB)
+			dev.MemTotalBytes = &total
+			dev.MemUsedBytes = &used
+			dev.MemFreeBytes = &free
+			dev.MemUtil = &memUtil
+		}
+		if tempOK {
+			dev.TempC = &temp
+		}
+		if powerOK {
+			dev.PowerDrawW = &power
+		}
+		devices = append(devices, dev)
+		i = j
+	}
+	if len(devices) == 0 {
+		return nil
+	}
+	return &gpuMetric{Kind: "npu", Devices: devices}
 }
 
 // ─── 物理内存缓存 ──────────────────────────────────────────────────────────────
@@ -1086,7 +1244,7 @@ func collectLocalMetrics(ctx context.Context) serverMetricsDTO {
 	}
 	cctx, cancel := context.WithTimeout(ctx, metricsCollectTimeout)
 	defer cancel()
-	// probePhys=false(不探物理内存)/ gpu=false(不采 nvtop):本机无 GPU 登记开关,取最小子集。
+	// probePhys=false(不探物理内存)/ gpu=false(不采 nvtop / npu-smi):本机无算力卡登记开关,取最小子集。
 	outStr, err := localMetricsRun(cctx, metricsCollectArgs(false, false))
 	if err != nil {
 		out.Reachable = false

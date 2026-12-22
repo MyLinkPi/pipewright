@@ -185,4 +185,41 @@ describe('server metric card GPU row (opt-in per server)', () => {
     expect(w.find('.gpu-card').exists()).toBe(false)
     w.unmount()
   })
+
+  it('labels Huawei NPU data as NPU and renders util/HBM/temp/power without fan or clock noise', () => {
+    const mb = 1024 * 1024
+    const npuGpu: GpuMetric = {
+      kind: 'npu',
+      devices: [
+        {
+          index: 0,
+          name: 'Ascend 910B4',
+          gpuUtil: 42,
+          memUtil: 8.83,
+          memTotalBytes: 32768 * mb,
+          memUsedBytes: 2894 * mb,
+          memFreeBytes: 29874 * mb,
+          tempC: 37,
+          fanSpeedPct: null,
+          powerDrawW: 88.2,
+          gpuClockMhz: null,
+          memClockMhz: null,
+          encodeUtil: null,
+          decodeUtil: null,
+        },
+      ],
+    }
+    const w = mount(ServerMetricsCard, {
+      props: { name: 'npu-1', metrics: { ...metrics, gpu: npuGpu }, gpu: true },
+    })
+    expect(w.get('.metric-row:last-child .metric-row__label').text()).toBe('NPU')
+    const card = w.get('.gpu-card')
+    expect(card.text()).toContain('Ascend 910B4')
+    // HBM 精确百分比 2894/32768 ≈ 8.83% → 9%;无风扇条与 MHz 时钟,仅保留利用率/显存条与温度功耗读数。
+    expect(card.findAll('.gpu-bar__value').map((v) => v.text())).toEqual(['42%', '9%'])
+    expect(card.text()).not.toContain('MHz')
+    expect(card.text()).toContain('37')
+    expect(card.text()).toContain('88')
+    w.unmount()
+  })
 })

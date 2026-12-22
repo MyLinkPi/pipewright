@@ -48,7 +48,7 @@ type serverDTO struct {
 	Labels    string          `json:"labels"`
 	MaxBuilds int             `json:"maxBuilds"`
 	Priority  int             `json:"priority"`
-	// Gpu 标记该机带显卡:开启后多机状态总览额外经 `nvtop -s` 采集显卡指标(纯监控开关)。
+	// Gpu 标记该机带显卡/NPU:开启后多机状态总览额外经 `nvtop -s`(优先)或 `npu-smi info`(回退)采集指标(纯监控开关)。
 	Gpu bool `json:"gpu"`
 	// SharedBuild 标记该机为集群级共享构建机(0086):集群中经 build ACL 授权的对端环境
 	// 可用 `peer:<本端名>` 选择器把构建任务派到该机(与本端任务同一 FIFO 排队;本端构建/

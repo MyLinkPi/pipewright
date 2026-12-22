@@ -59,9 +59,11 @@ export interface Server {
   /** Scheduling priority, 0-100 — higher wins (FR-8-19). */
   priority: number
   /**
-   * GPU machine flag: when on, the status overview additionally runs `nvtop -s`
-   * over SSH to collect per-card utilization / VRAM / temperature / power (multi-card,
-   * NVIDIA + AMD). Monitoring only — it does not affect build/deploy scheduling.
+   * GPU / NPU machine flag: when on, the status overview additionally collects
+   * accelerator metrics over SSH — `nvtop -s` for GPUs, falling back to
+   * `npu-smi info` for Huawei Ascend NPUs — for per-device utilization / memory /
+   * temperature / power (multi-device, NVIDIA + AMD + Ascend). Monitoring only —
+   * it does not affect build/deploy scheduling.
    */
   gpu: boolean
   /**
@@ -314,7 +316,7 @@ export function subscribeServerLogs(
 //
 // Metrics are collected over SSH by running a FIXED read-only command whitelist
 // (`cat /proc/loadavg`/`uptime`, `nproc`/`getconf`, `free -b`, `df -B1 /`/`df -k /`,
-// plus `timeout 5 nvtop -s` for GPU-flagged servers only).
+// plus `timeout 4 nvtop -s` and `timeout 4 npu-smi info` for GPU/NPU-flagged servers only).
 // AC-SEC-02: the commands are static argv arrays and never incorporate any user
 // input — no injection surface; metrics carry no secrets.
 //
@@ -386,8 +388,13 @@ export interface GpuDeviceMetric {
   decodeUtil: number | null
 }
 
-/** All GPUs of one host (multi-card). At least one card is required to be non-null. */
+/**
+ * All GPUs or NPUs of one host (multi-device). At least one device is required to
+ * be non-null. `kind` is `'npu'` when collected from Huawei `npu-smi info`, `'gpu'`
+ * (or omitted by an older backend) when collected from `nvtop -s`.
+ */
 export interface GpuMetric {
+  kind?: 'gpu' | 'npu'
   devices: GpuDeviceMetric[]
 }
 
@@ -411,8 +418,9 @@ export interface ServerMetrics {
    */
   disks: DiskMetric[] | null
   /**
-   * Null unless the server is flagged as a GPU machine AND `nvtop -s` produced at
-   * least one card — i.e. null for plain hosts, missing nvtop, or unparseable output.
+   * Null unless the server is flagged as a GPU / NPU machine AND collection yielded at
+   * least one device — i.e. null for plain hosts, missing nvtop/npu-smi, or
+   * unparseable output.
    */
   gpu: GpuMetric | null
   /** RFC3339 collection timestamp. */

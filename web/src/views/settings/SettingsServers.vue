@@ -928,7 +928,7 @@ async function handleTest(s: Server): Promise<void> {
               </label>
             </div>
 
-            <!-- GPU 机型(纯监控开关):勾选后状态总览额外跑 `nvtop -s` 采集每张显卡指标。 -->
+            <!-- GPU / NPU 机型(纯监控开关):勾选后状态总览额外跑 `nvtop -s` / `npu-smi info` 采集每张算力卡指标。 -->
             <div class="field">
               <span class="field-label">{{ t('settingsServers.fieldGpu') }}</span>
               <label class="gpu-check">

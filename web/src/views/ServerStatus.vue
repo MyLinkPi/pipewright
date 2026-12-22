@@ -62,7 +62,7 @@ interface ServerPoolInfo {
   maxBuilds: number
   /** 调度优先级 0-100;tooltip 用。 */
   priority: number
-  /** GPU 机型开关(勾选后卡片额外展示每张显卡的指标)。 */
+  /** GPU / NPU 机型开关(勾选后卡片额外展示每张算力卡的指标)。 */
   gpu: boolean
 }
 
