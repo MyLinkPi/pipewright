@@ -249,7 +249,11 @@ function gpuMetaText(dev: GpuDeviceMetric): string[] {
 <template>
   <article
     class="metrics-card"
-    :class="{ 'metrics-card--unreachable': !metrics.reachable, 'metrics-card--selected': selected }"
+    :class="{
+      'metrics-card--unreachable': !metrics.reachable,
+      'metrics-card--selected': selected,
+      'metrics-card--wide': gpu && gpuDevices.length > 3,
+    }"
     :aria-label="t('opsServer.metrics.cardAria', { name })"
   >
     <header class="metrics-card__head">
@@ -381,52 +385,54 @@ function gpuMetaText(dev: GpuDeviceMetric): string[] {
         <dt class="metric-row__label">{{ gpuLabel }}</dt>
         <dd class="metric-row__value">
           <template v-if="gpuDevices.length > 0">
-            <div v-for="dev in gpuDevices" :key="dev.index" class="gpu-card">
-              <div class="gpu-card__head">
-                <span class="gpu-card__idx">#{{ dev.index }}</span>
-                <span class="gpu-card__name" :title="dev.name">{{ dev.name }}</span>
-              </div>
-              <!-- 三行同构单行:标签 + 进度条 + 百分比靠左,频率/读数贴右;频率一律裸 MHz。
-                   显存大小不再展示(只留百分比),行尾读数极窄时整体换行兜底。 -->
-              <div v-if="dev.gpuUtil !== null" class="gpu-bar">
-                <span class="gpu-bar__label">{{ t('opsServer.metrics.gpuUtil') }}</span>
-                <span class="gpu-bar__bar">
-                  <ProgressBar
-                    :value="clampPct(dev.gpuUtil)"
-                    :variant="usageVariant(clampPct(dev.gpuUtil))"
-                    :label="t('opsServer.metrics.gpuUtilLabel', { n: Math.round(dev.gpuUtil) })"
-                  />
-                </span>
-                <span class="gpu-bar__value">{{ Math.round(dev.gpuUtil) }}%</span>
-                <span v-if="dev.gpuClockMhz !== null" class="gpu-bar__end">{{ Math.round(dev.gpuClockMhz) }}MHz</span>
-              </div>
-              <div v-if="gpuMemPercent(dev) !== null" class="gpu-bar">
-                <span class="gpu-bar__label">{{ t('opsServer.metrics.gpuMem') }}</span>
-                <span class="gpu-bar__bar">
-                  <ProgressBar
-                    :value="gpuMemBar(dev)"
-                    :variant="usageVariant(gpuMemPercent(dev))"
-                    :label="t('opsServer.metrics.gpuMemUsageLabel', { n: gpuMemBar(dev).toFixed(0) })"
-                  />
-                </span>
-                <span class="gpu-bar__value">{{ gpuMemBar(dev).toFixed(0) }}%</span>
-                <span v-if="dev.memClockMhz !== null" class="gpu-bar__end">{{ Math.round(dev.memClockMhz) }}MHz</span>
-              </div>
-              <div v-if="gpuHasMeta(dev)" class="gpu-bar">
-                <template v-if="dev.fanSpeedPct !== null">
-                  <span class="gpu-bar__label">{{ t('opsServer.metrics.gpuFanLabel') }}</span>
+            <div class="gpu-list">
+              <div v-for="dev in gpuDevices" :key="dev.index" class="gpu-card">
+                <div class="gpu-card__head">
+                  <span class="gpu-card__idx">#{{ dev.index }}</span>
+                  <span class="gpu-card__name" :title="dev.name">{{ dev.name }}</span>
+                </div>
+                <!-- 三行同构单行:标签 + 进度条 + 百分比靠左,频率/读数贴右;频率一律裸 MHz。
+                     显存大小不再展示(只留百分比),行尾读数极窄时整体换行兜底。 -->
+                <div v-if="dev.gpuUtil !== null" class="gpu-bar">
+                  <span class="gpu-bar__label">{{ t('opsServer.metrics.gpuUtil') }}</span>
                   <span class="gpu-bar__bar">
                     <ProgressBar
-                      :value="clampPct(dev.fanSpeedPct)"
-                      :variant="usageVariant(clampPct(dev.fanSpeedPct))"
-                      :label="t('opsServer.metrics.gpuFan', { n: Math.round(dev.fanSpeedPct) })"
+                      :value="clampPct(dev.gpuUtil)"
+                      :variant="usageVariant(clampPct(dev.gpuUtil))"
+                      :label="t('opsServer.metrics.gpuUtilLabel', { n: Math.round(dev.gpuUtil) })"
                     />
                   </span>
-                  <span class="gpu-bar__value">{{ Math.round(dev.fanSpeedPct) }}%</span>
-                </template>
-                <span v-if="gpuMetaText(dev).length > 0" class="gpu-bar__end">
-                  <span v-for="part in gpuMetaText(dev)" :key="part">{{ part }}</span>
-                </span>
+                  <span class="gpu-bar__value">{{ Math.round(dev.gpuUtil) }}%</span>
+                  <span v-if="dev.gpuClockMhz !== null" class="gpu-bar__end">{{ Math.round(dev.gpuClockMhz) }}MHz</span>
+                </div>
+                <div v-if="gpuMemPercent(dev) !== null" class="gpu-bar">
+                  <span class="gpu-bar__label">{{ t('opsServer.metrics.gpuMem') }}</span>
+                  <span class="gpu-bar__bar">
+                    <ProgressBar
+                      :value="gpuMemBar(dev)"
+                      :variant="usageVariant(gpuMemPercent(dev))"
+                      :label="t('opsServer.metrics.gpuMemUsageLabel', { n: gpuMemBar(dev).toFixed(0) })"
+                    />
+                  </span>
+                  <span class="gpu-bar__value">{{ gpuMemBar(dev).toFixed(0) }}%</span>
+                  <span v-if="dev.memClockMhz !== null" class="gpu-bar__end">{{ Math.round(dev.memClockMhz) }}MHz</span>
+                </div>
+                <div v-if="gpuHasMeta(dev)" class="gpu-bar">
+                  <template v-if="dev.fanSpeedPct !== null">
+                    <span class="gpu-bar__label">{{ t('opsServer.metrics.gpuFanLabel') }}</span>
+                    <span class="gpu-bar__bar">
+                      <ProgressBar
+                        :value="clampPct(dev.fanSpeedPct)"
+                        :variant="usageVariant(clampPct(dev.fanSpeedPct))"
+                        :label="t('opsServer.metrics.gpuFan', { n: Math.round(dev.fanSpeedPct) })"
+                      />
+                    </span>
+                    <span class="gpu-bar__value">{{ Math.round(dev.fanSpeedPct) }}%</span>
+                  </template>
+                  <span v-if="gpuMetaText(dev).length > 0" class="gpu-bar__end">
+                    <span v-for="part in gpuMetaText(dev)" :key="part">{{ part }}</span>
+                  </span>
+                </div>
               </div>
             </div>
           </template>
@@ -656,7 +662,12 @@ function gpuMetaText(dev: GpuDeviceMetric): string[] {
   vertical-align: 1px;
 }
 
-/* ——— GPU 区块(每张卡一块;多卡纵向堆叠) ——— */
+/* ——— GPU/NPU 区块(窄卡单列;>3 卡宽卡内按宽度多列并排,2 列宽卡通常放 2 列小卡) ——— */
+.gpu-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 8px;
+}
 .gpu-card {
   display: flex;
   min-width: 0;

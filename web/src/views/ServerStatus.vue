@@ -965,6 +965,15 @@ onUnmounted(() => {
   grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
   gap: 16px;
   transition: opacity var(--duration-fast) var(--ease-out-expo);
+  /* 跨列判定量「网格自身宽度」:轨道数还取决于侧栏展开(62/212px)与滚动条,视口断点会误判。 */
+  container-type: inline-size;
+}
+/* >3 张算力卡的机器卡跨 2 列展示;容器不足 2 个 280px 轨道(<576px)时保持单列跨度——
+   否则跨列会新增一条隐式轨道,把同一行里的普通卡挤到几十像素宽。 */
+@container (min-width: 576px) {
+  .metrics-grid > .metrics-card--wide {
+    grid-column: span 2;
+  }
 }
 .metrics-grid[aria-busy='true'] {
   opacity: 0.65;

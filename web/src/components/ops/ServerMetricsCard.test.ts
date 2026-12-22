@@ -222,4 +222,45 @@ describe('server metric card GPU row (opt-in per server)', () => {
     expect(card.text()).toContain('88')
     w.unmount()
   })
+
+  it('widens the card for >3 accelerator devices only and groups them in a multi-column list', () => {
+    const mb = 1024 * 1024
+    const makeDevices = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        index: i,
+        name: 'Ascend 910B4',
+        gpuUtil: 0,
+        memUtil: 9,
+        memTotalBytes: 32768 * mb,
+        memUsedBytes: 2894 * mb,
+        memFreeBytes: 29874 * mb,
+        tempC: 37,
+        fanSpeedPct: null,
+        powerDrawW: 88,
+        gpuClockMhz: null,
+        memClockMhz: null,
+        encodeUtil: null,
+        decodeUtil: null,
+      }))
+
+    const w3 = mount(ServerMetricsCard, {
+      props: { name: 'npu-3', metrics: { ...metrics, gpu: { kind: 'npu', devices: makeDevices(3) } }, gpu: true },
+    })
+    expect(w3.find('article').classes()).not.toContain('metrics-card--wide')
+    expect(w3.findAll('.gpu-list .gpu-card')).toHaveLength(3)
+    w3.unmount()
+
+    const w8 = mount(ServerMetricsCard, {
+      props: { name: 'npu-8', metrics: { ...metrics, gpu: { kind: 'npu', devices: makeDevices(8) } }, gpu: true },
+    })
+    expect(w8.find('article').classes()).toContain('metrics-card--wide')
+    expect(w8.findAll('.gpu-list .gpu-card')).toHaveLength(8)
+    w8.unmount()
+
+    const wOff = mount(ServerMetricsCard, {
+      props: { name: 'off-8', metrics: { ...metrics, gpu: { kind: 'npu', devices: makeDevices(8) } }, gpu: false },
+    })
+    expect(wOff.find('article').classes()).not.toContain('metrics-card--wide')
+    wOff.unmount()
+  })
 })
