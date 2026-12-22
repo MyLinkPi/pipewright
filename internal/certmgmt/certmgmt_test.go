@@ -404,6 +404,148 @@ func genSelfSigned(t *testing.T, signer crypto.Signer) (string, string) {
 		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
 }
 
+// genSelfSignedSANs 用新的 P-256 私钥生成指定 SAN(首 SAN 为主域)/有效天数(天)的自签证书。
+func genSelfSignedSANs(t *testing.T, notAfterDays int, sans ...string) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: sans[0]},
+		DNSNames:     sans,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Duration(notAfterDays) * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("生成自签名证书:%v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("序列化私钥:%v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+}
+
+// TestReplaceManual:导入证书上传新证书原位替换 —— id/引用不变、密文与元数据更新、联动下发;
+// 主域护栏与不再覆盖基域清理;非 manual / 不配对 / 主域冲突 / 不存在 的拒绝路径。
+func TestReplaceManual(t *testing.T) {
+	db := storetest.OpenDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, passSealer{}).(*service)
+	sink := &fakeSink{
+		bases: []BaseDomain{
+			{ID: "dom-1", BaseDomain: "efg.com"},
+			{ID: "dom-2", BaseDomain: "zhejianglab.com"},
+		},
+		current: map[string]string{},
+	}
+	svc.SetCertSink(sink)
+
+	// 导入 *.efg.com + efg.com(覆盖基域 efg.com,主域 *.efg.com)。
+	cert1, key1 := genSelfSignedSANs(t, 30, "*.efg.com", "efg.com")
+	c1, err := svc.Import(ctx, ImportInput{CertPEM: cert1, KeyPEM: key1})
+	if err != nil {
+		t.Fatalf("导入:%v", err)
+	}
+	if c1.PrimaryDomain != "*.efg.com" || len(sink.uploaded) != 1 {
+		t.Fatalf("导入初始不符:%+v uploads=%v", c1, sink.uploaded)
+	}
+	sink.current["dom-1"] = strings.TrimSpace(cert1) // 网关当前持该证书(与下发时一致,去首尾空白)
+
+	// 同域新证书(SAN 顺序颠倒、有效期 90 天)→ 原位替换,主域保持 *.efg.com 不跳动。
+	cert2, key2 := genSelfSignedSANs(t, 90, "efg.com", "*.efg.com")
+	c2, err := svc.Replace(ctx, c1.ID, ImportInput{CertPEM: cert2, KeyPEM: key2})
+	if err != nil {
+		t.Fatalf("同域替换:%v", err)
+	}
+	if c2.ID != c1.ID || c2.Status != StatusIssued || c2.PrimaryDomain != "*.efg.com" {
+		t.Fatalf("替换后 id/状态/主域不符:%+v", c2)
+	}
+	if !c2.NotAfter.After(c1.NotAfter.Add(40 * 24 * time.Hour)) {
+		t.Fatalf("有效期应随新证书更新:%v -> %v", c1.NotAfter, c2.NotAfter)
+	}
+	gotCert, gotKey, err := svc.OpenCertPEM(ctx, c1.ID)
+	if err != nil || strings.TrimSpace(gotCert) != strings.TrimSpace(cert2) || strings.TrimSpace(gotKey) != strings.TrimSpace(key2) {
+		t.Fatalf("替换后密文应为新证书:err=%v certMatch=%v keyMatch=%v", err, gotCert == cert2, gotKey == key2)
+	}
+	if len(sink.uploaded) != 2 || sink.uploaded[1] != "dom-1" {
+		t.Fatalf("替换后应联动下发 dom-1:%v", sink.uploaded)
+	}
+	if len(sink.cleared) != 0 {
+		t.Fatalf("仍覆盖的基域不应被清空:%v", sink.cleared)
+	}
+	if !strings.Contains(c2.StatusDetail, "证书已更新") {
+		t.Fatalf("status_detail 应含更新提示:%q", c2.StatusDetail)
+	}
+
+	// 换成不含原域名的证书 → 主域变为新首 SAN;不再覆盖且仍持旧证书的基域被清空。
+	cert3, key3 := genSelfSignedSANs(t, 120, "zhejianglab.com")
+	sink.current["dom-1"] = strings.TrimSpace(cert2) // dom-1 上仍是替换后的证书
+	c3, err := svc.Replace(ctx, c1.ID, ImportInput{CertPEM: cert3, KeyPEM: key3})
+	if err != nil {
+		t.Fatalf("换域替换:%v", err)
+	}
+	if c3.PrimaryDomain != "zhejianglab.com" || len(c3.Domains) != 1 {
+		t.Fatalf("换域后域名不符:%+v", c3)
+	}
+	if len(sink.cleared) != 1 || sink.cleared[0] != "dom-1" {
+		t.Fatalf("不再覆盖的 dom-1 应被清空:%v", sink.cleared)
+	}
+
+	// 不再覆盖、但基域已被另行替换(内容 ≠ 旧证书)→ 不动。
+	sink.bases = append(sink.bases, BaseDomain{ID: "dom-3", BaseDomain: "other.org"})
+	cert4, key4 := genSelfSignedSANs(t, 60, "other.org")
+	c4, err := svc.Import(ctx, ImportInput{CertPEM: cert4, KeyPEM: key4})
+	if err != nil {
+		t.Fatalf("导入 other.org:%v", err)
+	}
+	sink.current["dom-3"] = "PEM-PLACED-BY-USER" // 网关上已不是本证书
+	certUnrel, keyUnrel := genSelfSignedSANs(t, 60, "unrelated.org")
+	if _, err := svc.Replace(ctx, c4.ID, ImportInput{CertPEM: certUnrel, KeyPEM: keyUnrel}); err != nil {
+		t.Fatalf("替换掉 other.org:%v", err)
+	}
+	if len(sink.cleared) != 1 {
+		t.Fatalf("基域已另行替换证书时不应再清空:%v", sink.cleared)
+	}
+
+	// acme 来源拒绝。
+	acmeRow := &Certificate{
+		ID: "c-acme", PrimaryDomain: "acme.example.com", Domains: []string{"acme.example.com"},
+		Source: SourceACME, Validation: ValidationDNS, Status: StatusIssued,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if err := svc.store.insert(ctx, acmeRow); err != nil {
+		t.Fatalf("插入 acme 行:%v", err)
+	}
+	if _, err := svc.Replace(ctx, acmeRow.ID, ImportInput{CertPEM: cert3, KeyPEM: key3}); !errors.Is(err, ErrNotManual) {
+		t.Fatalf("acme 行应 ErrNotManual,得 %v", err)
+	}
+
+	// 证书/私钥不配对 → ErrInvalidCert,且原密文不被破坏。
+	_, otherKey := genSelfSignedSANs(t, 60, "other.example.org")
+	if _, err := svc.Replace(ctx, c3.ID, ImportInput{CertPEM: cert3, KeyPEM: otherKey}); !errors.Is(err, ErrInvalidCert) {
+		t.Fatalf("不配对应 ErrInvalidCert,得 %v", err)
+	}
+	if got, _, _ := svc.OpenCertPEM(ctx, c3.ID); strings.TrimSpace(got) != strings.TrimSpace(cert3) {
+		t.Fatalf("校验失败不应改动库内证书")
+	}
+
+	// 新主域与其它证书行(c3 现为 zhejianglab.com)冲突 → ErrDomainTaken。
+	certDup, keyDup := genSelfSignedSANs(t, 60, "zhejianglab.com")
+	if _, err := svc.Replace(ctx, c4.ID, ImportInput{CertPEM: certDup, KeyPEM: keyDup}); !errors.Is(err, ErrDomainTaken) {
+		t.Fatalf("主域冲突应 ErrDomainTaken,得 %v", err)
+	}
+
+	// 不存在的证书 → ErrNotFound。
+	if _, err := svc.Replace(ctx, "cert-missing", ImportInput{CertPEM: cert3, KeyPEM: key3}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("不存在应 ErrNotFound,得 %v", err)
+	}
+}
+
 // TestKeyTypeOfLeaf 由证书公钥推导平台密钥类型(RSA 3072/4096 由 TestRealAcmeshKeyLength
 // 用 openssl 生成的密钥覆盖)。
 func TestKeyTypeOfLeaf(t *testing.T) {

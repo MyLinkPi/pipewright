@@ -101,6 +101,32 @@ func (s *Store) list(ctx context.Context) ([]Certificate, error) {
 	return out, rows.Err()
 }
 
+// updateWithPEM 原位替换已有证书行的密文对与叶子元数据(手动上传新证书),域名随新证书更新。
+// 主域与其它行冲突 → ErrDomainTaken;行不存在 → ErrNotFound。
+func (s *Store) updateWithPEM(ctx context.Context, c *Certificate, sealedCert, sealedKey []byte, detail string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE certificates
+		 SET primary_domain = ?, domains = ?, cert_pem_sealed = ?, key_pem_sealed = ?,
+		     subject = ?, issuer = ?, not_before = ?, not_after = ?, last_issued_at = ?,
+		     status = ?, status_detail = ?, updated_at = ?
+		 WHERE id = ?`,
+		c.PrimaryDomain, joinDomains(c.Domains), sealedCert, sealedKey,
+		c.Subject, c.Issuer, fmtTime(c.NotBefore), fmtTime(c.NotAfter), now,
+		StatusIssued, truncate(detail, 2000), now, c.ID,
+	)
+	if err != nil {
+		if store.IsUniqueErr(err) {
+			return ErrDomainTaken
+		}
+		return fmt.Errorf("certmgmt: update certificate pem: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // getSealed 返回密文对(签发回读/下发/删除比对用);无密文 → ok=false。
 func (s *Store) getSealed(ctx context.Context, id string) (cert, key []byte, ok bool, err error) {
 	row := s.db.QueryRowContext(ctx,

@@ -9,17 +9,18 @@
   - 签发/续期结果自动同步到被 SAN 覆盖的网关基域(nginx -t + reload)。
 
   页面结构:引擎状态卡 → 摘要卡(总数/已签发/处理中/最近到期)→ 表格(状态三态徽章 +
-  到期高亮 + 自动续期开关 + 切换算法重新申请/立即续期/删除)→ 签发/导入/切换算法三个模态。
-  存在 pending 证书时 3s 轮询。
+  到期高亮 + 自动续期开关 + 上传新证书更新(导入)/切换算法重新申请/立即续期/删除)
+  → 签发 / 导入(兼上传新证书更新) / 切换算法三个模态。存在 pending 证书时 3s 轮询。
 */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NIcon } from 'naive-ui'
-import { Certificate as CertIcon, Lock, LockOpen, AlertTriangle, Refresh, Plus, Download, Trash, Rotate, Rocket, Server, Exchange } from '@vicons/tabler'
+import { Certificate as CertIcon, Lock, LockOpen, AlertTriangle, Refresh, Plus, Download, Trash, Rotate, Rocket, Server, Exchange, Upload } from '@vicons/tabler'
 import {
   listCerts,
   createCert,
   importCert,
+  updateCert,
   renewCert,
   deleteCert,
   setCertAutoRenew,
@@ -358,12 +359,26 @@ async function submitCreate(): Promise<void> {
   }
 }
 
-// ─── 导入证书模态 ──────────────────────────────────────────────────────────────
+// ─── 导入 / 更新证书模态(importFor 为空 = 新增导入,非空 = 给该导入证书原位替换新 PEM) ──
 const showImport = ref(false)
 const importing = ref(false)
+const importFor = ref<Cert | null>(null)
 const importCertPem = ref('')
 const importKeyPem = ref('')
+const importTitle = computed(() => (importFor.value ? t('certMgmt.import.replaceTitle') : t('certMgmt.import.title')))
+const importHint = computed(() => (importFor.value ? t('certMgmt.import.replaceHint') : t('certMgmt.import.hint')))
+const importSubmitText = computed(() => {
+  if (importing.value) return importFor.value ? t('certMgmt.import.replacing') : t('certMgmt.import.importing')
+  return importFor.value ? t('certMgmt.import.replaceSubmit') : t('certMgmt.import.submit')
+})
 function openImport(): void {
+  importFor.value = null
+  importCertPem.value = ''
+  importKeyPem.value = ''
+  showImport.value = true
+}
+function openReplace(r: Row): void {
+  importFor.value = r.cert
   importCertPem.value = ''
   importKeyPem.value = ''
   showImport.value = true
@@ -380,14 +395,21 @@ function onPemPicked(e: Event, which: 'cert' | 'key'): void {
 }
 async function submitImport(): Promise<void> {
   if (!importCertPem.value.trim() || !importKeyPem.value.trim()) return
+  const target = importFor.value
   importing.value = true
   try {
-    const c = await importCert({ certPem: importCertPem.value, keyPem: importKeyPem.value })
-    showImport.value = false
-    toast.success(t('certMgmt.import.success'), { detail: c.primaryDomain })
+    if (target) {
+      const c = await updateCert(target.id, { certPem: importCertPem.value, keyPem: importKeyPem.value })
+      showImport.value = false
+      toast.success(t('certMgmt.import.replaceSuccess'), { detail: c.primaryDomain })
+    } else {
+      const c = await importCert({ certPem: importCertPem.value, keyPem: importKeyPem.value })
+      showImport.value = false
+      toast.success(t('certMgmt.import.success'), { detail: c.primaryDomain })
+    }
     await loadAndSync()
   } catch (err) {
-    toast.error(errMsg(err, t('certMgmt.import.fail')))
+    toast.error(errMsg(err, target ? t('certMgmt.import.replaceFail') : t('certMgmt.import.fail')))
   } finally {
     importing.value = false
   }
@@ -570,6 +592,16 @@ async function submitImport(): Promise<void> {
                   <NIcon :size="14"><Rotate /></NIcon>
                 </button>
                 <button
+                  v-if="r.cert.source === 'manual'"
+                  class="rowbtn"
+                  data-testid="cert-replace"
+                  :disabled="isBusy(r.cert.id) || r.cert.status === 'pending'"
+                  :title="t('certMgmt.replaceTitle')"
+                  @click="openReplace(r)"
+                >
+                  <NIcon :size="14"><Upload /></NIcon>
+                </button>
+                <button
                   v-if="r.cert.source === 'acme'"
                   class="rowbtn"
                   :disabled="isBusy(r.cert.id) || r.cert.status === 'pending'"
@@ -639,30 +671,34 @@ async function submitImport(): Promise<void> {
       </div>
     </div>
 
-    <!-- 导入证书模态 -->
+    <!-- 导入证书模态(亦用于给导入证书上传新证书原位更新) -->
     <div v-if="showImport" class="scrim" @click.self="showImport = false">
-      <div class="modal" role="dialog" :aria-label="t('certMgmt.import.title')">
+      <div class="modal" role="dialog" :aria-label="importTitle">
         <header class="modal__head">
-          <h3 class="modal__title">{{ t('certMgmt.import.title') }}</h3>
+          <h3 class="modal__title">{{ importTitle }}</h3>
           <button class="modal__close" :aria-label="t('certMgmt.close')" @click="showImport = false">✕</button>
         </header>
         <div class="modal__body">
+          <label v-if="importFor" class="field">
+            <span class="field__lbl">{{ t('certMgmt.import.replaceDomain') }}</span>
+            <input class="field__in mono" type="text" :value="importFor.domains.join(', ') || importFor.primaryDomain" readonly />
+          </label>
           <label class="field">
             <span class="field__lbl">{{ t('certMgmt.import.certFile') }}</span>
             <input class="field__in" type="file" accept=".pem,.crt,.txt" @change="onPemPicked($event, 'cert')" />
-            <textarea v-model="importCertPem" class="field__in mono" rows="4" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+            <textarea v-model="importCertPem" data-testid="replace-cert-pem" class="field__in mono" rows="4" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
           </label>
           <label class="field">
             <span class="field__lbl">{{ t('certMgmt.import.keyFile') }}</span>
             <input class="field__in" type="file" accept=".pem,.key,.txt" @change="onPemPicked($event, 'key')" />
-            <textarea v-model="importKeyPem" class="field__in mono" rows="4" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+            <textarea v-model="importKeyPem" data-testid="replace-key-pem" class="field__in mono" rows="4" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
           </label>
-          <p class="modal__hint">{{ t('certMgmt.import.hint') }}</p>
+          <p class="modal__hint">{{ importHint }}</p>
         </div>
         <footer class="modal__foot">
           <AppButton variant="default" :disabled="importing" @click="showImport = false">{{ t('certMgmt.cancel') }}</AppButton>
           <AppButton variant="primary" :loading="importing" :disabled="!importCertPem.trim() || !importKeyPem.trim()" @click="submitImport">
-            {{ importing ? t('certMgmt.import.importing') : t('certMgmt.import.submit') }}
+            {{ importSubmitText }}
           </AppButton>
         </footer>
       </div>

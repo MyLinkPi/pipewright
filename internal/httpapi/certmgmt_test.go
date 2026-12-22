@@ -269,6 +269,118 @@ func TestCertMgmtImportFlow(t *testing.T) {
 	}
 }
 
+// TestCertMgmtReplaceFlow:导入证书上传新证书原位替换(PUT /certs/{id})—— 200 且密文换新、
+// 响应无 PEM、联动重下发;acme 行 409 cert_not_manual;404 / 400 / CSRF 校验。
+func TestCertMgmtReplaceFlow(t *testing.T) {
+	srv, cm, sink := setupCertMgmtServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	cert1, key1 := srSelfSignedCert(t, "*.efg.com")
+	importPayload, _ := json.Marshal(map[string]string{"certPem": cert1, "keyPem": key1})
+	resp := doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs/import", csrf, string(importPayload))
+	var imported struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&imported)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || imported.ID == "" {
+		t.Fatalf("导入失败:%d", resp.StatusCode)
+	}
+	if len(sink.uploads) != 1 {
+		t.Fatalf("导入应下发一次:%v", sink.uploads)
+	}
+
+	// 新证书替换(证书+密钥全新生成)。
+	cert2, key2 := srSelfSignedCert(t, "*.efg.com")
+	replacePayload, _ := json.Marshal(map[string]string{"certPem": cert2, "keyPem": key2})
+
+	// 缺 CSRF → 403。
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/certmgmt/certs/"+imported.ID, "", string(replacePayload))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("缺 CSRF 应 403,得 %d", resp.StatusCode)
+	}
+
+	// 合法替换 → 200;id/source 不变;库内密文换成新的;再下发一次;响应不泄漏 PEM。
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/certmgmt/certs/"+imported.ID, csrf, string(replacePayload))
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("替换应 200,得 %d:%s", resp.StatusCode, buf.String())
+	}
+	if strings.Contains(buf.String(), "BEGIN") {
+		t.Fatalf("替换响应泄漏 PEM:%s", buf.String())
+	}
+	var replaced struct {
+		ID            string `json:"id"`
+		PrimaryDomain string `json:"primaryDomain"`
+		Source        string `json:"source"`
+		Status        string `json:"status"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &replaced); err != nil {
+		t.Fatalf("解析响应:%v", err)
+	}
+	if replaced.ID != imported.ID || replaced.Source != "manual" || replaced.Status != "issued" || replaced.PrimaryDomain != "*.efg.com" {
+		t.Fatalf("替换后契约不符:%+v", replaced)
+	}
+	gotCert, gotKey, err := cm.OpenCertPEM(context.Background(), imported.ID)
+	if err != nil || strings.TrimSpace(gotCert) != strings.TrimSpace(cert2) || strings.TrimSpace(gotKey) != strings.TrimSpace(key2) {
+		t.Fatalf("库内应存新证书:err=%v", err)
+	}
+	if len(sink.uploads) != 2 || sink.uploads[1] != "dom-1" {
+		t.Fatalf("替换后应再下发 dom-1:%v", sink.uploads)
+	}
+
+	// acme 来源 → 409 cert_not_manual。
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs", csrf,
+		`{"primaryDomain":"a.example.com","dnsProviderId":"prov-1"}`)
+	var acmeRow struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&acmeRow)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || acmeRow.ID == "" {
+		t.Fatalf("创建 acme 行失败:%d", resp.StatusCode)
+	}
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/certmgmt/certs/"+acmeRow.ID, csrf, string(replacePayload))
+	notManualCode := certErrCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || notManualCode != "cert_not_manual" {
+		t.Fatalf("acme 行替换应 409/cert_not_manual,得 %d/%s", resp.StatusCode, notManualCode)
+	}
+
+	// 不存在的 id → 404 cert_not_found。
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/certmgmt/certs/nope", csrf, string(replacePayload))
+	nfCode := certErrCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || nfCode != "cert_not_found" {
+		t.Fatalf("不存在应 404/cert_not_found,得 %d/%s", resp.StatusCode, nfCode)
+	}
+
+	// 垃圾 PEM / 证书密钥不配对 → 400 invalid_cert。
+	for _, body := range []string{
+		`{"certPem":"junk","keyPem":"junk"}`,
+		mustJSON(t, map[string]string{"certPem": cert2, "keyPem": key1}),
+	} {
+		resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/certmgmt/certs/"+imported.ID, csrf, body)
+		badCode := certErrCode(t, resp)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || badCode != "invalid_cert" {
+			t.Fatalf("非法 PEM 应 400/invalid_cert,得 %d/%s", resp.StatusCode, badCode)
+		}
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // TestCertMgmtRenewKeyType:renew 请求体可选 {"keyType"} —— 非法枚举 → 400 invalid_cert_input;
 // 合法切换 → 200 且返回行带新算法(切换后异步重新申请);空请求体 = 普通续期 → 200。
 func TestCertMgmtRenewKeyType(t *testing.T) {

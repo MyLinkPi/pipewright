@@ -9,6 +9,7 @@
  * POST   /api/certmgmt/certs                 → Cert               (CSRF;201,异步签发,返回 pending 行)
  * POST   /api/certmgmt/certs/import          → Cert               (CSRF;201,同步导入)
  * GET    /api/certmgmt/certs/{id}            → Cert
+ * PUT    /api/certmgmt/certs/{id}            → Cert               (CSRF;手动导入证书上传新证书原位替换)
  * POST   /api/certmgmt/certs/{id}/renew      → Cert               (CSRF;acme 异步重签 / manual 同步重新下发;可选 {keyType} 切换加密算法重新申请)
  * POST   /api/certmgmt/certs/{id}/auto-renew → Cert               (CSRF)
  * DELETE /api/certmgmt/certs/{id}            → { ok }             (CSRF)
@@ -87,6 +88,10 @@ export const createCert = (input: CertCreateInput): Promise<Cert> =>
 
 export const importCert = (input: CertImportInput): Promise<Cert> =>
   http.post('/api/certmgmt/certs/import', input)
+
+/** 上传新证书原位替换已导入证书(仅 manual;证书 id 不变,成功后联动下发)。 */
+export const updateCert = (id: string, input: CertImportInput): Promise<Cert> =>
+  http.put(`/api/certmgmt/certs/${encodeURIComponent(id)}`, input)
 
 /** 续期入参:keyType 非空且与现值不同 = 切换加密算法重新申请(全新签发);缺省 = 普通续期。 */
 export interface CertRenewInput {

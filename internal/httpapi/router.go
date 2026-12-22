@@ -1435,6 +1435,7 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 		ar.Post("/certmgmt/certs", makeCreateCertHandler(cm, aud))
 		ar.Post("/certmgmt/certs/import", makeImportCertHandler(cm, aud))
 		ar.Get("/certmgmt/certs/{id}", makeGetCertHandler(cm))
+		ar.Put("/certmgmt/certs/{id}", makeReplaceCertHandler(cm, aud))
 		ar.Post("/certmgmt/certs/{id}/renew", makeRenewCertHandler(cm, aud))
 		ar.Post("/certmgmt/certs/{id}/auto-renew", makeSetCertAutoRenewHandler(cm, aud))
 		ar.Delete("/certmgmt/certs/{id}", makeDeleteCertHandler(cm, aud))

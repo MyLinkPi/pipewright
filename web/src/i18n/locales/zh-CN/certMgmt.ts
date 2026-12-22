@@ -59,6 +59,7 @@ export default {
   autoRenewTitle: '切换自动续期(到期前 30 天)',
   renewTitle: '立即续期',
   redeployTitle: '按库内证书重新下发网关',
+  replaceTitle: '上传新证书更新',
   deleteTitle: '删除证书',
   renewing: '已触发续期',
   renewFail: '续期触发失败',
@@ -115,6 +116,13 @@ export default {
     success: '证书已导入',
     fail: '导入失败',
     hint: '证书与私钥须配对;域名(SAN)自动从证书解析,覆盖的网关基域会自动下发。也可选择文件后继续在文本框里粘贴。',
+    replaceTitle: '更新证书',
+    replaceDomain: '当前证书域名',
+    replaceSubmit: '更新',
+    replacing: '更新中…',
+    replaceSuccess: '证书已更新',
+    replaceFail: '更新证书失败',
+    replaceHint: '用新证书原位替换当前证书,证书本身与它的引用(平台 HTTPS、部署目标等)不变。域名(SAN)允许变化:原主域仍被覆盖则保持不变;不再覆盖的网关基域若仍在用旧证书会回退为仅 HTTP;新主域与其它证书冲突会被拒绝。',
   },
 
   // 空 / 错误

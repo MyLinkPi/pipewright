@@ -53,6 +53,7 @@ export default {
   autoRenewTitle: 'Toggle auto-renewal (30 days before expiry)',
   renewTitle: 'Renew now',
   redeployTitle: 'Redeploy stored certificate to gateway',
+  replaceTitle: 'Upload new certificate',
   deleteTitle: 'Delete certificate',
   renewing: 'Renewal triggered',
   renewFail: 'Failed to trigger renewal',
@@ -107,6 +108,13 @@ export default {
     success: 'Certificate imported',
     fail: 'Import failed',
     hint: 'Certificate and key must match; SANs are parsed from the certificate and matching gateway base domains are deployed automatically. You can also paste PEM text after picking a file.',
+    replaceTitle: 'Update certificate',
+    replaceDomain: 'Current domains',
+    replaceSubmit: 'Update',
+    replacing: 'Updating…',
+    replaceSuccess: 'Certificate updated',
+    replaceFail: 'Failed to update certificate',
+    replaceHint: 'Replaces the current certificate in place — its ID and consumers (platform HTTPS, deploy targets) stay the same. SANs may change: the primary domain is kept while still covered, and uncovered gateway base domains still holding the old certificate fall back to HTTP only. A primary domain belonging to another certificate is rejected.',
   },
 
   empty: {

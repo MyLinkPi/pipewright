@@ -46,7 +46,7 @@ import (
 const (
 	// SourceACME 表示由平台集成的 acme.sh 签发(可续期)。
 	SourceACME = "acme"
-	// SourceManual 表示用户导入的现成证书(不可续期,可重新下发)。
+	// SourceManual 表示用户导入的现成证书(不可自动续期,可重新下发或上传新证书原位替换)。
 	SourceManual = "manual"
 
 	// ValidationDNS 表示 DNS-01 挑战(需绑 DNS 提供商;支持泛域名)。
@@ -110,6 +110,8 @@ var (
 	ErrTooManyDomains = errors.New("certmgmt: too many domains")
 	// ErrInvalidCert 表示导入的 PEM 非法或证书/私钥不配对。
 	ErrInvalidCert = errors.New("certmgmt: invalid certificate or key")
+	// ErrNotManual 表示非导入证书(acme 签发)试图手动上传替换。
+	ErrNotManual = errors.New("certmgmt: only manually imported certificates can be replaced by upload")
 	// ErrBusy 表示该证书已有签发/续期在进行中。
 	ErrBusy = errors.New("certmgmt: operation already in progress")
 	// ErrCertInUse 表示证书正被平台 HTTPS 使用(删除前须先在设置中更换或关闭)。
@@ -235,6 +237,10 @@ type Service interface {
 	Create(ctx context.Context, in CreateInput) (*Certificate, error)
 	// Import 校验并解析 PEM → 密文落库(issued)→ 同步网关(失败不丢证书,记入 detail)。
 	Import(ctx context.Context, in ImportInput) (*Certificate, error)
+	// Replace 用新 PEM 原位替换导入证书(仅 manual;证书 id 不变):校验配对 → 新密文落库
+	// (域名随新证书;原主域仍被覆盖则保持不变)→ 联动下发网关/平台 HTTPS/部署目标,并清空
+	// 不再覆盖且仍持旧证书的基域。非 manual → ErrNotManual;主域冲突 → ErrDomainTaken。
+	Replace(ctx context.Context, id string, in ImportInput) (*Certificate, error)
 	// Renew 立即续期(acme:--force 重签;keyType 非空且与现值不同 → 先切换加密算法再
 	// 全新签发;manual:按密文重新下发网关,同步执行,keyType 忽略),异步执行,立即返回。
 	Renew(ctx context.Context, id, keyType string) (*Certificate, error)
@@ -351,25 +357,9 @@ func (s *service) Import(ctx context.Context, in ImportInput) (*Certificate, err
 	if s.vault == nil {
 		return nil, target.ErrVaultUnconfigured
 	}
-	certPEM := strings.TrimSpace(in.CertPEM)
-	keyPEM := strings.TrimSpace(in.KeyPEM)
-	if certPEM == "" || keyPEM == "" || len(certPEM) > maxPEMBytes || len(keyPEM) > maxPEMBytes {
-		return nil, ErrInvalidCert
-	}
-	leaf := validatePEMPair(certPEM, keyPEM)
-	if leaf == nil {
-		return nil, ErrInvalidCert
-	}
-	meta := leafMeta(leaf)
-	// 主域 = 首个 SAN(无 SAN 的极端老证书回退 CN);domains = SAN 全集。
-	primary := strings.TrimSpace(leaf.Subject.CommonName)
-	if len(leaf.DNSNames) > 0 {
-		primary = leaf.DNSNames[0]
-	}
-	primary = strings.ToLower(primary)
-	domains := lowerUnique(append([]string{primary}, leaf.DNSNames...))
-	if primary == "" || len(domains) == 0 || len(domains) > maxDomains {
-		return nil, ErrInvalidCert
+	certPEM, keyPEM, meta, primary, domains, err := parseImportPEM(in)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
 	c := &Certificate{
@@ -398,19 +388,102 @@ func (s *service) Import(ctx context.Context, in ImportInput) (*Certificate, err
 	if err := s.store.insertWithPEM(ctx, c, sealedCert, sealedKey); err != nil {
 		return nil, err
 	}
-	// 同步网关 best-effort:证书本体已落库,失败只记提示,绝不丢证书。
-	if hint := s.syncGateway(ctx, c.ID); hint != "" {
-		_ = s.store.setStatusDetail(ctx, c.ID, hint)
-	}
-	// 平台 HTTPS(宿主 nginx)联动下发,同样 best-effort。
-	if hint := s.syncPlatformHTTPS(ctx, c.ID); hint != "" {
-		_ = s.store.appendStatusDetail(ctx, c.ID, hint)
-	}
-	// 证书部署目标(远程机器)联动下发,同样 best-effort。
-	if hint := s.syncCertDeploys(ctx, c.ID); hint != "" {
-		_ = s.store.appendStatusDetail(ctx, c.ID, hint)
-	}
+	s.syncLinked(ctx, c.ID)
 	return s.store.get(ctx, c.ID)
+}
+
+// Replace 用新 PEM 原位替换导入证书:证书 id 与既有引用(平台 HTTPS / 部署目标等)不变。
+// 同步网关失败不丢证书,只记提示(与 Import 一致)。
+func (s *service) Replace(ctx context.Context, id string, in ImportInput) (*Certificate, error) {
+	if s.vault == nil {
+		return nil, target.ErrVaultUnconfigured
+	}
+	c, err := s.store.get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if c.Source != SourceManual {
+		return nil, ErrNotManual
+	}
+	if s.inflightHas(id) {
+		return nil, ErrBusy
+	}
+	certPEM, keyPEM, meta, newPrimary, domains, err := parseImportPEM(in)
+	if err != nil {
+		return nil, err
+	}
+	// 原主域仍被新证书覆盖则保持不变:续期上传时 SAN 顺序变化不让行名跳动,也不撞主域唯一索引。
+	primary := newPrimary
+	for _, d := range domains {
+		if d == c.PrimaryDomain {
+			primary = c.PrimaryDomain
+			break
+		}
+	}
+	// 旧证书明文须在覆盖密文前取出,供替换后判断「不再覆盖的基域是否仍持旧证书」。
+	oldPEM := s.storedCertPEM(ctx, id)
+	sealedCert, err := s.vault.SealSecret([]byte(certPEM))
+	if err != nil {
+		return nil, err
+	}
+	sealedKey, err := s.vault.SealSecret([]byte(keyPEM))
+	if err != nil {
+		return nil, err
+	}
+	next := &Certificate{
+		ID:            id,
+		PrimaryDomain: primary,
+		Domains:       domains,
+		Subject:       meta.subject,
+		Issuer:        meta.issuer,
+		NotBefore:     meta.notBefore,
+		NotAfter:      meta.notAfter,
+	}
+	if err := s.store.updateWithPEM(ctx, next, sealedCert, sealedKey, "证书已更新"); err != nil {
+		return nil, err
+	}
+	s.syncLinked(ctx, id)
+	s.clearDomainsHolding(ctx, oldPEM, c.Domains, domains)
+	return s.store.get(ctx, id)
+}
+
+// parseImportPEM 校验导入/替换入参的 PEM 形态与证书/私钥配对,返回规整后的 PEM 全文、
+// 展示元数据、主域(首个 SAN,无 SAN 的极端老证书回退 CN)与 SAN 全集(含主域,小写去重)。
+func parseImportPEM(in ImportInput) (certPEM, keyPEM string, meta certMeta, primary string, domains []string, err error) {
+	certPEM = strings.TrimSpace(in.CertPEM)
+	keyPEM = strings.TrimSpace(in.KeyPEM)
+	if certPEM == "" || keyPEM == "" || len(certPEM) > maxPEMBytes || len(keyPEM) > maxPEMBytes {
+		return "", "", certMeta{}, "", nil, ErrInvalidCert
+	}
+	leaf := validatePEMPair(certPEM, keyPEM)
+	if leaf == nil {
+		return "", "", certMeta{}, "", nil, ErrInvalidCert
+	}
+	meta = leafMeta(leaf)
+	primary = strings.TrimSpace(leaf.Subject.CommonName)
+	if len(leaf.DNSNames) > 0 {
+		primary = leaf.DNSNames[0]
+	}
+	primary = strings.ToLower(primary)
+	domains = lowerUnique(append([]string{primary}, leaf.DNSNames...))
+	if primary == "" || len(domains) == 0 || len(domains) > maxDomains {
+		return "", "", certMeta{}, "", nil, ErrInvalidCert
+	}
+	return certPEM, keyPEM, meta, primary, domains, nil
+}
+
+// syncLinked 密文落库后联动下发网关 / 平台 HTTPS(含其它引用该证书的本机组件)/ 部署目标。
+// 全部 best-effort:失败不回滚证书本体,只把人话提示追加到 status_detail 供 UI 展示。
+func (s *service) syncLinked(ctx context.Context, id string) {
+	if hint := s.syncGateway(ctx, id); hint != "" {
+		_ = s.store.appendStatusDetail(ctx, id, hint)
+	}
+	if hint := s.syncPlatformHTTPS(ctx, id); hint != "" {
+		_ = s.store.appendStatusDetail(ctx, id, hint)
+	}
+	if hint := s.syncCertDeploys(ctx, id); hint != "" {
+		_ = s.store.appendStatusDetail(ctx, id, hint)
+	}
 }
 
 // ---------- 续期 / 重新下发 ----------
@@ -789,28 +862,49 @@ func domainCoversAny(sans []string, base string) bool {
 
 // clearOwningDomains 删除证书时,清空所有「当前证书内容 == 本证书」的基域(best-effort)。
 func (s *service) clearOwningDomains(ctx context.Context, c *Certificate) {
-	if s.vault == nil || s.sink == nil || !c.HasPEM {
+	if !c.HasPEM {
 		return
 	}
-	sealedCert, _, ok, err := s.store.getSealed(ctx, c.ID)
+	s.clearDomainsHolding(ctx, s.storedCertPEM(ctx, c.ID), c.Domains, nil)
+}
+
+// storedCertPEM 进程内解密返回库内证书明文(只解证书,不碰私钥);无密文/解密失败返回空串。
+// 删除与替换都要拿「旧证书内容」与网关当前证书比对,故共用此读取。
+func (s *service) storedCertPEM(ctx context.Context, id string) string {
+	if s.vault == nil {
+		return ""
+	}
+	sealedCert, _, ok, err := s.store.getSealed(ctx, id)
 	if err != nil || !ok {
-		return
+		return ""
 	}
-	own, uerr := s.vault.OpenSecret(sealedCert)
+	plain, uerr := s.vault.OpenSecret(sealedCert)
 	if uerr != nil {
+		return ""
+	}
+	return string(plain)
+}
+
+// clearDomainsHolding 清空「被 candidates 覆盖、不被 keep 覆盖,且网关当前证书内容 == ownPEM」
+// 的基域(best-effort)。删除证书时 keep 传 nil;替换证书时传新 SAN,避免清掉新证书仍覆盖的基域。
+func (s *service) clearDomainsHolding(ctx context.Context, ownPEM string, candidates, keep []string) {
+	if s.vault == nil || s.sink == nil || ownPEM == "" {
 		return
 	}
-	bases, err := s.coveredBaseDomains(ctx, c.Domains)
+	bases, err := s.coveredBaseDomains(ctx, candidates)
 	if err != nil {
 		return
 	}
 	for _, b := range bases {
+		if domainCoversAny(keep, b.BaseDomain) {
+			continue // 新证书仍覆盖该基域:同步环节已推新证书,不清
+		}
 		cur, has, err := s.sink.CurrentCertPEM(ctx, b.ID)
-		if err != nil || !has || cur != string(own) {
+		if err != nil || !has || cur != ownPEM {
 			continue // 基域证书已被用户另行替换:不动
 		}
 		if cerr := s.sink.ClearCert(ctx, b.ID); cerr != nil {
-			s.logf("[certmgmt] 删除证书 %s:清空基域 %s 失败:%v", c.ID, b.BaseDomain, cerr)
+			s.logf("[certmgmt] 清空基域 %s 证书失败:%v", b.BaseDomain, cerr)
 		}
 	}
 }

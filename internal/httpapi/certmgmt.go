@@ -17,6 +17,7 @@ import (
 const (
 	auditActionCertCreate    = "certmgmt.cert.create"
 	auditActionCertImport    = "certmgmt.cert.import"
+	auditActionCertReplace   = "certmgmt.cert.replace"
 	auditActionCertRenew     = "certmgmt.cert.renew"
 	auditActionCertDelete    = "certmgmt.cert.delete"
 	auditActionCertAutoRenew = "certmgmt.cert.autorenew"
@@ -104,6 +105,8 @@ func writeCertMgmtError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_cert_input", "密钥类型只支持 ec-256 / ec-384 / rsa-2048 / rsa-3072 / rsa-4096")
 	case errors.Is(err, certmgmt.ErrInvalidCert):
 		writeError(w, http.StatusBadRequest, "invalid_cert", "证书/私钥 PEM 非法或两者不配对")
+	case errors.Is(err, certmgmt.ErrNotManual):
+		writeError(w, http.StatusConflict, "cert_not_manual", "仅手动导入的证书支持上传更新;acme.sh 签发的证书请使用「立即续期」")
 	case errors.Is(err, certmgmt.ErrBusy):
 		writeError(w, http.StatusConflict, "cert_busy", "该证书已有签发/续期操作进行中,请稍候")
 	case errors.Is(err, certmgmt.ErrCertInUse):
@@ -242,6 +245,41 @@ func makeImportCertHandler(svc certmgmt.Service, aud audit.Recorder) http.Handle
 			TargetID: c.ID, Detail: map[string]any{"ok": true, "primaryDomain": c.PrimaryDomain}, IP: clientIP(r),
 		})
 		writeJSON(w, http.StatusCreated, toCertDTO(*c))
+	}
+}
+
+// makeReplaceCertHandler 返回 PUT /api/certmgmt/certs/{id}(200,同步用新 PEM 原位替换导入证书)。
+func makeReplaceCertHandler(svc certmgmt.Service, aud audit.Recorder) http.HandlerFunc {
+	type request struct {
+		CertPEM string `json:"certPem"`
+		KeyPEM  string `json:"keyPem"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusServiceUnavailable, "internal", "证书管理未初始化")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "请求体格式错误")
+			return
+		}
+		c, err := svc.Replace(r.Context(), id, certmgmt.ImportInput{CertPEM: req.CertPEM, KeyPEM: req.KeyPEM})
+		if err != nil {
+			recordAudit(r.Context(), aud, audit.Entry{
+				Actor: auditActor, Action: auditActionCertReplace, TargetType: auditTargetCertMgmt,
+				TargetID: id, Detail: map[string]any{"ok": false}, IP: clientIP(r),
+			})
+			writeCertMgmtError(w, err)
+			return
+		}
+		recordAudit(r.Context(), aud, audit.Entry{
+			Actor: auditActor, Action: auditActionCertReplace, TargetType: auditTargetCertMgmt,
+			TargetID: id, Detail: map[string]any{"ok": true, "primaryDomain": c.PrimaryDomain}, IP: clientIP(r),
+		})
+		writeJSON(w, http.StatusOK, toCertDTO(*c))
 	}
 }
 
