@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { getMeshSettings } from '../api/mesh'
 import { useSessionStore, type UserRole } from '../stores/session'
 
 // Lazy-loaded views
@@ -346,16 +347,51 @@ router.beforeEach(async (to) => {
     // 默认拒绝:未显式声明 roles 的路由对普通用户不可见。
     return { path: homeFor(role) }
   }
+  // mesh 设置是管理员端点:仅管理员同步标签页后缀(普通用户保持产品名)。
+  if (role === 'admin') syncMeshTitleSuffix()
   return true
 })
 
 // ——— 标签页标题:每个路由独立 document.title,多标签(尤其终端在新标签开)可区分 ———
 // 静态标题来自 route.meta.title;数据相关页面(终端带服务器名、运行详情带 ID 等)由各
 // 组件加载到数据后自行覆写 document.title,这里只兜底,避免出现一堆同名「Pipewright」。
+// 后缀默认为产品名;本节点加入集群后换成节点名(守卫 / SettingsMesh 调
+// setAppTitleSuffix),多节点各开一个标签页时一眼区分是哪台。
 export const APP_TITLE = 'Pipewright'
 
+let titleSuffix = APP_TITLE
+// 最近一次 setDocumentTitle 的前半段;后缀变化时用它即时重刷,不等下次导航。
+let lastTitlePart: string | undefined
+
+function applyDocumentTitle(): void {
+  document.title = lastTitlePart ? `${lastTitlePart} · ${titleSuffix}` : titleSuffix
+}
+
 export function setDocumentTitle(part?: string): void {
-  document.title = part ? `${part} · ${APP_TITLE}` : APP_TITLE
+  lastTitlePart = part
+  applyDocumentTitle()
+}
+
+/** 标题后缀:集群启用后传节点名;空/缺省回退产品名。立即重刷当前标题。 */
+export function setAppTitleSuffix(suffix?: string): void {
+  const next = suffix?.trim()
+  titleSuffix = next || APP_TITLE
+  applyDocumentTitle()
+}
+
+// 集群启用后把后缀换成节点名(多节点各开标签页时一眼区分是哪台)。放在守卫里查询、
+// 每次页面加载只查一次:shell 外的页面(如新标签页直开的运维终端)也能拿到后缀,
+// 而 AppShell 只在 shell 内挂载,覆盖不到那些页面。
+let meshTitleSuffixSynced = false
+
+function syncMeshTitleSuffix(): void {
+  if (meshTitleSuffixSynced) return
+  meshTitleSuffixSynced = true
+  getMeshSettings()
+    .then((st) => setAppTitleSuffix(st.enabled ? st.name : undefined))
+    .catch(() => {
+      // 端点不可达 / 权限不足:保持默认后缀,不影响其余功能。
+    })
 }
 
 router.afterEach((to) => {

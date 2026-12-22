@@ -54,6 +54,7 @@ import {
   type MeshApiToken,
   type MeshSwitchStatus,
 } from "../../api/mesh";
+import { setAppTitleSuffix } from "../../router";
 import { listDnsProviders, type DnsProvider } from "../../api/dnsProviders";
 import AppButton from "../../components/ui/AppButton.vue";
 import { useConfirm } from "../../composables/useConfirm";
@@ -368,6 +369,8 @@ async function load(): Promise<void> {
       listenWss443: st.listenWss443 ?? false,
       relayOnly: st.relayOnly ?? false,
     };
+    // 标签页后缀随集群状态同步:启用 → 节点名,停用 → 回退产品名。
+    setAppTitleSuffix(st.enabled ? st.name : undefined);
     savedListenWss443.value = st.listenWss443 ?? false;
     wss443Probe.value = null;
     acl.value = {
@@ -436,6 +439,7 @@ async function persistSettings(): Promise<void> {
     };
     savedListenWss443.value = st.listenWss443 ?? false;
     wss443Probe.value = null;
+    setAppTitleSuffix(st.enabled ? st.name : undefined);
     secretRevealed.value = false;
     markSaved();
     void loadStatus();
