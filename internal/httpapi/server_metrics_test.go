@@ -817,6 +817,16 @@ func TestNPUFromSections(t *testing.T) {
 	if fallback == nil || fallback.Kind != "npu" || len(fallback.Devices) != 2 {
 		t.Fatalf("should fall back to npu-smi when nvtop returns []: %+v", fallback)
 	}
+	// 高负载显存达到 5 位数时固定列宽会挤掉斜杠前的空格(`32139/ 32768`,Server10 实测触发过整批解析为 nil)。
+	squeezed := strings.Replace(npuSMIRealSample,
+		`0                    0    / 0                2894 / 32768`,
+		`0                    0    / 0                32139/ 32768`, 1)
+	ms := gpuFromSections(map[string]string{secNpu: squeezed})
+	if ms == nil || len(ms.Devices) != 2 || ms.Devices[0].MemUsedBytes == nil ||
+		*ms.Devices[0].MemUsedBytes != int64(32139)*npuMBBytes {
+		t.Fatalf("should parse squeezed HBM column without space before slash: %+v", ms)
+	}
+
 	// 空 / 纯进程表 / 乱文本 → nil。
 	for _, bad := range []string{"", "   \n", "| NPU   Name | Health | Power |\n| Chip | Bus-Id | AICore(%) |"} {
 		if got := gpuFromSections(map[string]string{secNpu: bad}); got != nil {

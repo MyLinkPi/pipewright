@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -513,6 +514,11 @@ func npuHeadRow(cells []string) (name string, power, temp float64, powerOK, temp
 	return name, power, temp, powerOK, tempOK, true
 }
 
+// npuMemPairRe 提取 `<used> / <total>` 数字对。npu-smi 第三列是固定宽度排版:已用显存位数多
+// (如 32139/ 32768)时斜杠前空格会被挤掉,不能按 strings.Fields 的固定段数切分;正则对空格
+// 有无均兼容(Go RE2 线性时间,无回溯风险)。
+var npuMemPairRe = regexp.MustCompile(`(\d+)\s*/\s*(\d+)`)
+
 // npuChipRow 校验紧随其后的芯片行 `| <Chip> | <Bus-Id> | <AICore%> <MemU> / <MemT> <HbmU> / <HbmT> |`,
 // 解析 AICore 利用率与显存用量(优先 HBM;HBM 总量为 0 时退回 Memory-Usage,兼容非 HBM 机型)。
 func npuChipRow(cells []string) (aicore float64, usedMB, totalMB int64, ok bool) {
@@ -527,15 +533,19 @@ func npuChipRow(cells []string) (aicore float64, usedMB, totalMB int64, ok bool)
 		return 0, 0, 0, false
 	}
 	f := strings.Fields(cells[2])
-	// 预期 7 个字段:<aicore> <memUsed> / <memTotal> <hbmUsed> / <hbmTotal>。
-	if len(f) < 7 || f[2] != "/" || f[5] != "/" {
+	if len(f) == 0 {
 		return 0, 0, 0, false
 	}
 	aicore, utilOK := parseNVTopNum(f[0])
-	memU, uok1 := parseNPUInt(f[1])
-	memT, tok1 := parseNPUInt(f[3])
-	hbmU, uok2 := parseNPUInt(f[4])
-	hbmT, tok2 := parseNPUInt(f[6])
+	// 预期两对:第 1 对 Memory-Usage(used/total),第 2 对 HBM-Usage(used/total)。
+	pairs := npuMemPairRe.FindAllStringSubmatch(cells[2], 2)
+	if len(pairs) < 2 {
+		return 0, 0, 0, false
+	}
+	memU, uok1 := parseNPUInt(pairs[0][1])
+	memT, tok1 := parseNPUInt(pairs[0][2])
+	hbmU, uok2 := parseNPUInt(pairs[1][1])
+	hbmT, tok2 := parseNPUInt(pairs[1][2])
 	if !utilOK {
 		return 0, 0, 0, false
 	}
