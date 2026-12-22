@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -535,7 +537,7 @@ func TestLocalForwardPipe(t *testing.T) {
 	fmt.Sscanf(portStr, "%d", &port)
 
 	tun := &Tunnel{Mode: ModeLocal, BindHost: "127.0.0.1", BindPort: 0, DestHost: host, DestPort: port}
-	fw, err := startLocalForward(&fakeSSHClient{}, tun)
+	fw, err := startLocalForward(&fakeSSHClient{}, tun, nil)
 	if err != nil {
 		t.Fatalf("startForward: %v", err)
 	}
@@ -560,6 +562,110 @@ func TestLocalForwardPipe(t *testing.T) {
 	}
 	if string(buf) != msg {
 		t.Fatalf("回显不一致:%q", string(buf))
+	}
+}
+
+type lockedLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type failDialSSHClient struct {
+	fakeSSHClient
+	mu  sync.Mutex
+	err error
+}
+
+func (c *failDialSSHClient) Dial(network, addr string) (net.Conn, error) {
+	c.mu.Lock()
+	err := c.err
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return net.Dial(network, addr)
+}
+
+func TestLocalForwardDialFailureObserved(t *testing.T) {
+	echoAddr := startEcho(t)
+	host, portStr, _ := net.SplitHostPort(echoAddr)
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+
+	sshCli := &failDialSSHClient{err: errors.New("ssh: rejected: administratively prohibited (open failed)")}
+	logs := &lockedLogBuf{}
+	tun := &Tunnel{Mode: ModeLocal, BindHost: "127.0.0.1", BindPort: 0, DestHost: host, DestPort: port}
+	fw, err := startLocalForward(sshCli, tun, log.New(logs, "", 0))
+	if err != nil {
+		t.Fatalf("startLocalForward: %v", err)
+	}
+	defer fw.close()
+
+	// 连发 3 次连接,每次都被本地关闭;lastConnError 必须带 sshd 原始原因。
+	for i := 0; i < 3; i++ {
+		c, err := net.Dial("tcp", fw.endpoint)
+		if err != nil {
+			t.Fatalf("dial forward: %v", err)
+		}
+		_, _ = c.Write([]byte("x"))
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Read(make([]byte, 1))
+		_ = c.Close()
+		if err == nil {
+			t.Fatalf("远端 Dial 失败时连接应被关闭")
+		}
+	}
+	msg := fw.lastConnError()
+	if msg == "" || !strings.Contains(msg, net.JoinHostPort(host, portStr)) || !strings.Contains(msg, "AllowTcpForwarding") {
+		t.Fatalf("未记录可读的转发失败原因: %q", msg)
+	}
+	// 3 次失败只写 1 条日志(限流生效)。
+	if n := strings.Count(logs.String(), "\n"); n != 1 {
+		t.Fatalf("限流日志条数=%d,期望 1:\n%s", n, logs.String())
+	}
+
+	// 目标恢复可达后,下一次成功转发清空未恢复错误。
+	sshCli.mu.Lock()
+	sshCli.err = nil
+	sshCli.mu.Unlock()
+	c, err := net.Dial("tcp", fw.endpoint)
+	if err != nil {
+		t.Fatalf("恢复后 dial: %v", err)
+	}
+	_ = c.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for fw.lastConnError() != "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := fw.lastConnError(); got != "" {
+		t.Fatalf("恢复成功后未清空 lastConnError: %q", got)
+	}
+}
+
+func TestViewActiveIncludesForwardLastError(t *testing.T) {
+	s := &Service{rt: NewRuntime(t.TempDir())}
+	tun := &Tunnel{ID: "t-fwd-err", Name: "fwd", Enabled: true}
+	if err := s.rt.WriteState(tun.ID, &StateFile{
+		PID: 123, Status: StatusActive, UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		LastError: "远端连接 127.0.0.1:8443 失败:connection refused",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v := s.view(tun)
+	if v.Status != StatusActive || v.LastError == "" {
+		t.Fatalf("active 隧道未透出转发错误:%+v", v)
 	}
 }
 

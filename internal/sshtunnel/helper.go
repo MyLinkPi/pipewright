@@ -123,7 +123,7 @@ func runHelper(t *Tunnel, targets target.Service, dataDir string) error {
 		}
 		backoff = retryBackoffStart // 建连成功即重置退避
 
-		fw, err := startForward(client, t)
+		fw, err := startForward(client, t, logger)
 		if err != nil {
 			_ = client.Close()
 			dialAttempts++
@@ -172,6 +172,7 @@ func superviseActive(rt *Runtime, id string, client target.SSHClient, fw *forwar
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	var heartbeat time.Time
+	var forwardErrShown bool
 	for {
 		select {
 		case <-tick.C:
@@ -184,6 +185,15 @@ func superviseActive(rt *Runtime, id string, client target.SSHClient, fw *forwar
 				continue
 			}
 			heartbeat = time.Now()
+			// 隧道整体保持 active(SSH 长连接未死),但把逐连接 Dial 的未恢复失败
+			// 透出到 state.LastError(卡片已有 lastError 展示);恢复成功后清掉。
+			if msg := fw.lastConnError(); msg != "" {
+				state.LastError = msg
+				forwardErrShown = true
+			} else if forwardErrShown {
+				state.LastError = ""
+				forwardErrShown = false
+			}
 			// 先写心跳(宿主可见「仍在运行」),再探活;探活失败下一拍进入重连。
 			_ = rt.WriteState(id, state)
 			if err := client.Ping(heartbeatInterval); err != nil {
