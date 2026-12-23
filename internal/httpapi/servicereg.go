@@ -119,6 +119,8 @@ type serviceRegServiceDTO struct {
 	PeerServiceID string `json:"peerServiceId"`
 	// StripPathPrefix 反代剥离 location 前缀(默认 false = 原样透传;仅 http 反代有效)。
 	StripPathPrefix bool `json:"stripPathPrefix"`
+	// DisableBuffering 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效)。
+	DisableBuffering bool `json:"disableBuffering"`
 	// EdgeHTTPS 是对外协议选择(false = 80 直连;true = 443 服务 + 80 该 path 301)。
 	EdgeHTTPS     bool   `json:"edgeHttps"`
 	Enabled       bool   `json:"enabled"`
@@ -134,12 +136,13 @@ func toServiceRegServiceDTO(s servicereg.ServiceWithDomain) serviceRegServiceDTO
 		Path: s.Path, Protocol: s.Protocol, UpstreamKind: s.UpstreamKind,
 		Upstream: s.Upstream, UpstreamPort: s.UpstreamPort, UpstreamPath: s.UpstreamPath, TCPListenPort: s.TCPListenPort,
 		PeerNodeID: s.PeerNodeID, PeerServiceID: s.PeerServiceID,
-		StripPathPrefix: s.StripPathPrefix,
-		EdgeHTTPS:       s.EdgeHTTPS,
-		Enabled:         s.Enabled,
-		InstanceCount:   s.InstanceCount,
-		CreatedAt:       s.CreatedAt.UTC().Format(time.RFC3339),
-		UpdatedAt:       s.UpdatedAt.UTC().Format(time.RFC3339),
+		StripPathPrefix:  s.StripPathPrefix,
+		DisableBuffering: s.DisableBuffering,
+		EdgeHTTPS:        s.EdgeHTTPS,
+		Enabled:          s.Enabled,
+		InstanceCount:    s.InstanceCount,
+		CreatedAt:        s.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:        s.UpdatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -565,20 +568,21 @@ func aliasesOrEmpty(in []string) []string {
 
 // serviceRegServiceRequest 是创建/更新服务的请求体字段(创建时全量,更新时缺省保持)。
 type serviceRegServiceRequest struct {
-	DomainID        *string   `json:"domainId"`
-	Name            *string   `json:"name"`
-	Aliases         *[]string `json:"aliases"`
-	Path            *string   `json:"path"`
-	Protocol        *string   `json:"protocol"`
-	UpstreamKind    *string   `json:"upstreamKind"`
-	Upstream        *string   `json:"upstream"`
-	UpstreamPort    *int      `json:"upstreamPort"`
-	UpstreamPath    *string   `json:"upstreamPath"`
-	TCPListenPort   *int      `json:"tcpListenPort"`
-	PeerNodeID      *string   `json:"peerNodeId"`
-	PeerServiceID   *string   `json:"peerServiceId"`
-	StripPathPrefix *bool     `json:"stripPathPrefix"`
-	EdgeHTTPS       *bool     `json:"edgeHttps"`
+	DomainID         *string   `json:"domainId"`
+	Name             *string   `json:"name"`
+	Aliases          *[]string `json:"aliases"`
+	Path             *string   `json:"path"`
+	Protocol         *string   `json:"protocol"`
+	UpstreamKind     *string   `json:"upstreamKind"`
+	Upstream         *string   `json:"upstream"`
+	UpstreamPort     *int      `json:"upstreamPort"`
+	UpstreamPath     *string   `json:"upstreamPath"`
+	TCPListenPort    *int      `json:"tcpListenPort"`
+	PeerNodeID       *string   `json:"peerNodeId"`
+	PeerServiceID    *string   `json:"peerServiceId"`
+	StripPathPrefix  *bool     `json:"stripPathPrefix"`
+	DisableBuffering *bool     `json:"disableBuffering"`
+	EdgeHTTPS        *bool     `json:"edgeHttps"`
 }
 
 // serviceRegUpstreamKind 归一化请求的上游形态(缺省 = container)。
@@ -633,6 +637,9 @@ func (req serviceRegServiceRequest) toCreateServiceInput() (servicereg.CreateSer
 	}
 	if req.StripPathPrefix != nil {
 		in.StripPathPrefix = *req.StripPathPrefix
+	}
+	if req.DisableBuffering != nil {
+		in.DisableBuffering = *req.DisableBuffering
 	}
 	// 对外协议:指针直传(nil = 缺省 → 领域层取基域证书状态,与旧版行为一致)。
 	in.EdgeHTTPS = req.EdgeHTTPS
@@ -756,6 +763,9 @@ func makeUpdateServiceRegServiceHandler(svc servicereg.Service, aud audit.Record
 		}
 		if req.StripPathPrefix != nil {
 			in.StripPathPrefix = req.StripPathPrefix
+		}
+		if req.DisableBuffering != nil {
+			in.DisableBuffering = req.DisableBuffering
 		}
 		if req.EdgeHTTPS != nil {
 			in.EdgeHTTPS = req.EdgeHTTPS

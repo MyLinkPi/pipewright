@@ -601,6 +601,10 @@ func groupTargetComment(group *httpGroup) string {
 //
 //	实例池/转发 → $connection_upgrade(非 WS 为空 → 不发送,使 upstream keepalive 复用连接);
 //	address 单上游 → $connection_upgrade_addr(非 WS 为 close → 不复用即显式关闭)。
+//
+// DisableBuffering(SSE / 流式上游):proxy_buffering off 边收边发,读写超时放宽到 3600s;
+// 同时向下游回写 X-Accel-Buffering: no —— 本机共存模式外层入口 Nginx(或链路上的下一级
+// 反代)识别该头也会关闭自身缓冲,避免外层二次缓冲重新引入卡顿。
 func writeProxyLocation(b *strings.Builder, indent string, svc RegisteredService, r *siteRender, proto string) {
 	loc := svc.DisplayPath()
 	// 上游显式 scheme(仅 address 单上游消费;裸地址/容器名无前缀 → scheme 空)。
@@ -675,6 +679,13 @@ func writeProxyLocation(b *strings.Builder, indent string, svc RegisteredService
 		b.WriteString(indent + "    proxy_set_header Connection $connection_upgrade;\n")
 	} else {
 		b.WriteString(indent + "    proxy_set_header Connection $connection_upgrade_addr;\n")
+	}
+	if svc.DisableBuffering {
+		b.WriteString(indent + "    proxy_buffering off;\n")
+		b.WriteString(indent + "    proxy_read_timeout 3600s;\n")
+		b.WriteString(indent + "    proxy_send_timeout 3600s;\n")
+		b.WriteString(indent + "    proxy_hide_header X-Accel-Buffering;\n")
+		b.WriteString(indent + "    add_header X-Accel-Buffering \"no\" always;\n")
 	}
 	b.WriteString(indent + "}\n")
 }

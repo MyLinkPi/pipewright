@@ -81,6 +81,8 @@ export interface RegisteredService {
   peerServiceId: string
   /** 反代剥离 location 前缀(默认 false = 原样透传;static/tcp 恒 false)。 */
   stripPathPrefix: boolean
+  /** 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效,static/tcp 恒 false)。 */
+  disableBuffering: boolean
   /** 对外协议:false = 80 直连;true = 443 服务 + 80 该 path 301(仅 http 协议;需基域证书)。 */
   edgeHttps: boolean
   enabled: boolean
@@ -228,6 +230,8 @@ export interface ServiceCreateInput {
   peerServiceId?: string
   /** 反代剥离 location 前缀(默认 false = 保留前缀原样透传)。 */
   stripPathPrefix?: boolean
+  /** 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效)。 */
+  disableBuffering?: boolean
   /** 对外协议选 HTTPS(true = 443 服务 + 80 该 path 301;缺省 = 基域证书状态)。 */
   edgeHttps?: boolean
 }
@@ -246,6 +250,8 @@ export interface ServiceUpdateInput {
   peerNodeId?: string
   peerServiceId?: string
   stripPathPrefix?: boolean
+  /** 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效)。 */
+  disableBuffering?: boolean
   /** 对外协议选 HTTPS(true = 443 服务 + 80 该 path 301;缺省保持原值)。 */
   edgeHttps?: boolean
 }

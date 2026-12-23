@@ -370,6 +370,7 @@ const svcForm = ref({
   upstreamPath: '',
   tcpListenPort: 13306,
   stripPathPrefix: false,
+  disableBuffering: false,
   peerNodeId: '',
   peerServiceId: '',
 })
@@ -576,6 +577,7 @@ async function addService(): Promise<void> {
       peerNodeId: isForward ? svcForm.value.peerNodeId : undefined,
       peerServiceId: isForward ? svcForm.value.peerServiceId : undefined,
       stripPathPrefix: isStatic || isForward ? false : svcForm.value.stripPathPrefix,
+      disableBuffering: isStatic || svcForm.value.protocol !== 'http' ? false : svcForm.value.disableBuffering,
       edgeHttps: svcForm.value.protocol === 'http' ? svcForm.value.edgeHttps : undefined,
     })
     showSvcForm.value = false
@@ -739,6 +741,7 @@ const svcEditForm = ref({
   upstreamPath: '',
   tcpListenPort: 13306,
   stripPathPrefix: false,
+  disableBuffering: false,
   peerNodeId: '',
   peerServiceId: '',
 })
@@ -759,6 +762,7 @@ function startSvcEdit(s: RegisteredService): void {
     upstreamPath: s.upstreamPath || '',
     tcpListenPort: s.tcpListenPort || 13306,
     stripPathPrefix: s.stripPathPrefix,
+    disableBuffering: s.disableBuffering,
     peerNodeId: s.peerNodeId,
     peerServiceId: s.peerServiceId,
   }
@@ -801,6 +805,7 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
       peerNodeId: isForward ? f.peerNodeId : undefined,
       peerServiceId: isForward ? f.peerServiceId : undefined,
       stripPathPrefix: isStatic || isForward ? false : f.stripPathPrefix,
+      disableBuffering: isStatic || f.protocol !== 'http' ? false : f.disableBuffering,
       edgeHttps: f.protocol === 'http' ? f.edgeHttps : undefined,
     })
     editingSvcId.value = ''
@@ -1204,6 +1209,13 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
             <input v-model="svcForm.stripPathPrefix" type="checkbox" />
             <span>{{ t('serviceReg.services.stripPath') }}</span>
           </label>
+          <template v-if="svcForm.protocol === 'http' && svcForm.upstreamKind !== 'static'">
+            <label class="sreg__strip">
+              <input v-model="svcForm.disableBuffering" type="checkbox" />
+              <span>{{ t('serviceReg.services.disableBuffering') }}</span>
+            </label>
+            <p class="sreg__hint">{{ t('serviceReg.services.disableBufferingHint') }}</p>
+          </template>
           <p v-if="svcPreview" class="sreg__preview">
             <NIcon :size="13"><ExternalLink /></NIcon>&nbsp;
             <code>{{ svcPreview }}</code>
@@ -1251,6 +1263,9 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                   </span>
                   <span v-if="s.protocol === 'http' && s.stripPathPrefix" class="sreg__tag">
                     {{ t('serviceReg.services.stripTag') }}
+                  </span>
+                  <span v-if="s.protocol === 'http' && s.disableBuffering" class="sreg__tag">
+                    {{ t('serviceReg.services.noBufferTag') }}
                   </span>
                   <span v-if="hasInstancePool(s)" class="sreg__tag">
                     {{ t('serviceReg.instances.count', { n: instanceCount(s) }) }}
@@ -1468,6 +1483,13 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                 <input v-model="svcEditForm.stripPathPrefix" type="checkbox" />
                 <span>{{ t('serviceReg.services.stripPath') }}</span>
               </label>
+              <template v-if="svcEditForm.protocol === 'http' && svcEditForm.upstreamKind !== 'static'">
+                <label class="sreg__strip">
+                  <input v-model="svcEditForm.disableBuffering" type="checkbox" />
+                  <span>{{ t('serviceReg.services.disableBuffering') }}</span>
+                </label>
+                <p class="sreg__hint">{{ t('serviceReg.services.disableBufferingHint') }}</p>
+              </template>
               <p v-if="svcEditPreview(s)" class="sreg__preview">
                 <NIcon :size="13"><ExternalLink /></NIcon>&nbsp;
                 <code>{{ svcEditPreview(s) }}</code>

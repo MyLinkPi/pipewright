@@ -759,3 +759,60 @@ func srSelfSignedCert(t *testing.T, cn string) (string, string) {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
 		string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
 }
+
+// TestServiceRegDisableBufferingAPI 验证 disableBuffering 创建入参、DTO 回显与 PUT 局部更新。
+func TestServiceRegDisableBufferingAPI(t *testing.T) {
+	srv, _, _ := setupServiceRegServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	resp := doJSON(t, client, http.MethodPost, srv.URL+"/api/servicereg/domains", csrf, `{"baseDomain":"sse.example.com"}`)
+	var dom struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&dom)
+	resp.Body.Close()
+
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/servicereg/services", csrf,
+		`{"domainId":"`+dom.ID+`","name":"events","protocol":"http","upstreamKind":"address","upstream":"10.0.0.5","upstreamPort":8080,"disableBuffering":true}`)
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("创建免缓冲服务:%d %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+
+	readFlag := func() bool {
+		t.Helper()
+		r := doJSON(t, client, http.MethodGet, srv.URL+"/api/servicereg/services", "", "")
+		defer r.Body.Close()
+		var list struct {
+			Items []struct {
+				ID               string `json:"id"`
+				DisableBuffering bool   `json:"disableBuffering"`
+			} `json:"items"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&list)
+		for _, it := range list.Items {
+			if it.ID == created.ID {
+				return it.DisableBuffering
+			}
+		}
+		t.Fatalf("列表未找到服务 %s", created.ID)
+		return false
+	}
+	if !readFlag() {
+		t.Fatalf("创建后列表应回显 disableBuffering=true")
+	}
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/servicereg/services/"+created.ID, csrf, `{"disableBuffering":false}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("更新 disableBuffering:%d", resp.StatusCode)
+	}
+	if readFlag() {
+		t.Fatalf("PUT 后 disableBuffering 应为 false")
+	}
+}

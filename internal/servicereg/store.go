@@ -420,14 +420,18 @@ func (s *Store) insertService(ctx context.Context, svc *RegisteredService) error
 	if svc.EdgeHTTPS {
 		edge = 1
 	}
+	nobuf := 0
+	if svc.DisableBuffering {
+		nobuf = 1
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO service_reg_services
 		   (id, domain_id, name, aliases, path, protocol, upstream_kind, upstream, upstream_port, upstream_path,
-		    tcp_listen_port, strip_path_prefix, edge_https, enabled, peer_node_id, peer_service_id, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    tcp_listen_port, strip_path_prefix, disable_buffering, edge_https, enabled, peer_node_id, peer_service_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		svc.ID, svc.DomainID, svc.Name, joinServiceAliases(svc.Aliases), svc.Path, svc.Protocol,
 		svc.UpstreamKind, svc.Upstream, svc.UpstreamPort, svc.UpstreamPath,
-		svc.TCPListenPort, strip, edge, enabled, svc.PeerNodeID, svc.PeerServiceID,
+		svc.TCPListenPort, strip, nobuf, edge, enabled, svc.PeerNodeID, svc.PeerServiceID,
 		svc.CreatedAt.UTC().Format(time.RFC3339), svc.UpdatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
@@ -453,7 +457,7 @@ func (s *Store) getService(ctx context.Context, id string) (*RegisteredService, 
 }
 
 const serviceCols = `SELECT id, domain_id, name, aliases, path, protocol, upstream_kind, upstream, upstream_port, upstream_path,
-       tcp_listen_port, strip_path_prefix, edge_https, enabled, peer_node_id, peer_service_id, created_at, updated_at FROM service_reg_services`
+       tcp_listen_port, strip_path_prefix, disable_buffering, edge_https, enabled, peer_node_id, peer_service_id, created_at, updated_at FROM service_reg_services`
 
 // listServices 返回全部服务(创建时间倒序)。
 func (s *Store) listServices(ctx context.Context) ([]RegisteredService, error) {
@@ -478,7 +482,7 @@ func (s *Store) listServices(ctx context.Context) ([]RegisteredService, error) {
 func (s *Store) listServicesWithDomain(ctx context.Context) ([]ServiceWithDomain, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT s.id, s.domain_id, s.name, s.aliases, s.path, s.protocol, s.upstream_kind, s.upstream, s.upstream_port,
-		        s.upstream_path, s.tcp_listen_port, s.strip_path_prefix, s.edge_https, s.enabled, s.peer_node_id, s.peer_service_id,
+		        s.upstream_path, s.tcp_listen_port, s.strip_path_prefix, s.disable_buffering, s.edge_https, s.enabled, s.peer_node_id, s.peer_service_id,
 		        s.created_at, s.updated_at, d.base_domain,
 		        (SELECT COUNT(*) FROM service_reg_instances i WHERE i.service_id = s.id) AS instance_count
 		 FROM service_reg_services s
@@ -494,6 +498,7 @@ func (s *Store) listServicesWithDomain(ctx context.Context) ([]ServiceWithDomain
 			swd      ServiceWithDomain
 			enabled  int
 			strip    int
+			nobuf    int
 			edge     int
 			aliases  string
 			createdS string
@@ -501,7 +506,7 @@ func (s *Store) listServicesWithDomain(ctx context.Context) ([]ServiceWithDomain
 		)
 		if err := rows.Scan(
 			&swd.ID, &swd.DomainID, &swd.Name, &aliases, &swd.Path, &swd.Protocol, &swd.UpstreamKind,
-			&swd.Upstream, &swd.UpstreamPort, &swd.UpstreamPath, &swd.TCPListenPort, &strip, &edge, &enabled, &swd.PeerNodeID,
+			&swd.Upstream, &swd.UpstreamPort, &swd.UpstreamPath, &swd.TCPListenPort, &strip, &nobuf, &edge, &enabled, &swd.PeerNodeID,
 			&swd.PeerServiceID, &createdS, &updatedS, &swd.BaseDomain,
 			&swd.InstanceCount,
 		); err != nil {
@@ -509,6 +514,7 @@ func (s *Store) listServicesWithDomain(ctx context.Context) ([]ServiceWithDomain
 		}
 		swd.Aliases = splitServiceAliases(aliases)
 		swd.StripPathPrefix = strip != 0
+		swd.DisableBuffering = nobuf != 0
 		swd.EdgeHTTPS = edge != 0
 		swd.Enabled = enabled != 0
 		swd.CreatedAt = parseTime(createdS)
@@ -524,6 +530,10 @@ func (s *Store) updateService(ctx context.Context, svc *RegisteredService) error
 	if svc.StripPathPrefix {
 		strip = 1
 	}
+	nobuf := 0
+	if svc.DisableBuffering {
+		nobuf = 1
+	}
 	edge := 0
 	if svc.EdgeHTTPS {
 		edge = 1
@@ -531,11 +541,11 @@ func (s *Store) updateService(ctx context.Context, svc *RegisteredService) error
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE service_reg_services
 		 SET name = ?, aliases = ?, path = ?, protocol = ?, upstream_kind = ?, upstream = ?, upstream_port = ?,
-		     upstream_path = ?, tcp_listen_port = ?, strip_path_prefix = ?, edge_https = ?, peer_node_id = ?,
+		     upstream_path = ?, tcp_listen_port = ?, strip_path_prefix = ?, disable_buffering = ?, edge_https = ?, peer_node_id = ?,
 		     peer_service_id = ?, updated_at = ?
 		 WHERE id = ?`,
 		svc.Name, joinServiceAliases(svc.Aliases), svc.Path, svc.Protocol, svc.UpstreamKind, svc.Upstream,
-		svc.UpstreamPort, svc.UpstreamPath, svc.TCPListenPort, strip, edge, svc.PeerNodeID, svc.PeerServiceID,
+		svc.UpstreamPort, svc.UpstreamPath, svc.TCPListenPort, strip, nobuf, edge, svc.PeerNodeID, svc.PeerServiceID,
 		svc.UpdatedAt.UTC().Format(time.RFC3339), svc.ID,
 	)
 	if err != nil {
@@ -585,6 +595,7 @@ func scanService(sc scanner) (*RegisteredService, error) {
 		svc      RegisteredService
 		enabled  int
 		strip    int
+		nobuf    int
 		edge     int
 		aliases  string
 		createdS string
@@ -592,13 +603,14 @@ func scanService(sc scanner) (*RegisteredService, error) {
 	)
 	if err := sc.Scan(
 		&svc.ID, &svc.DomainID, &svc.Name, &aliases, &svc.Path, &svc.Protocol, &svc.UpstreamKind,
-		&svc.Upstream, &svc.UpstreamPort, &svc.UpstreamPath, &svc.TCPListenPort, &strip, &edge, &enabled, &svc.PeerNodeID,
+		&svc.Upstream, &svc.UpstreamPort, &svc.UpstreamPath, &svc.TCPListenPort, &strip, &nobuf, &edge, &enabled, &svc.PeerNodeID,
 		&svc.PeerServiceID, &createdS, &updatedS,
 	); err != nil {
 		return nil, err
 	}
 	svc.Aliases = splitServiceAliases(aliases)
 	svc.StripPathPrefix = strip != 0
+	svc.DisableBuffering = nobuf != 0
 	svc.EdgeHTTPS = edge != 0
 	svc.Enabled = enabled != 0
 	svc.CreatedAt = parseTime(createdS)

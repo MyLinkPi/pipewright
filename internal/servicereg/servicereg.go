@@ -236,6 +236,9 @@ type RegisteredService struct {
 	// StripPathPrefix 反代是否剥离 location 前缀再转发(默认 false = 原样透传完整路径);
 	// 仅 http 反代形态有效,static/tcp 恒 false。
 	StripPathPrefix bool
+	// DisableBuffering 关闭网关反代的代理缓冲(proxy_buffering off + X-Accel-Buffering: no
+	// + 3600s 读写超时),用于 SSE / 流式响应上游即时下发;仅 http 反代有效,static/tcp 恒 false。
+	DisableBuffering bool
 	// EdgeHTTPS 是服务级对外协议选择(协议下拉 HTTP/HTTPS/TCP 的 HTTPS;仅 http 协议有意义,
 	// tcp 恒 false):true = 网关以 443(基域证书)对外服务该站点,80 上该 path 301 跳 https;
 	// false = 80 直连不强制跳转(证书域下 443 仍可达)。基域须已配证书。
@@ -312,6 +315,8 @@ type CreateServiceInput struct {
 	PeerServiceID string
 	// StripPathPrefix 反代剥离 location 前缀(默认保留前缀原样透传)。
 	StripPathPrefix bool
+	// DisableBuffering 忽略代理缓冲(SSE / 流式上游即时下发;仅 http 反代有效)。
+	DisableBuffering bool
 	// EdgeHTTPS 是对外协议选择(nil = 缺省 → 取基域证书状态:与旧版「证书域全域强制
 	// https」一致,流水线 EnsureService 不传该字段时行为不变)。
 	EdgeHTTPS *bool
@@ -331,6 +336,8 @@ type UpdateServiceInput struct {
 	PeerNodeID      *string
 	PeerServiceID   *string
 	StripPathPrefix *bool
+	// DisableBuffering 忽略代理缓冲(nil = 保持不变;仅 http 反代有效)。
+	DisableBuffering *bool
 	// EdgeHTTPS 是对外协议选择(nil = 保持不变)。
 	EdgeHTTPS *bool
 }
@@ -710,9 +717,10 @@ func (s *service) CreateService(ctx context.Context, in CreateServiceInput) (*Re
 
 // EnsureService 幂等注册/刷新服务(部署节点「一键生成」):按(基域, 服务名, path)定位 ——
 // 存在 → 校验一致性后刷新上游默认与别名(kind/Upstream/UpstreamPort/StripPathPrefix/Aliases;
-// 节点侧改了别名再生成须生效);不存在 → 创建。上游基础路径(UpstreamPath)不参与刷新:两个
-// ensure 调用方(流水线服务绑定 / 应用商店一键注册)都不管理该字段,空值不能把人工在服务
-// 注册页配置的路径冲掉;仅当 ensure 入参显式带上路径(如从完整上游 URL 解析得到)才覆盖。
+// 节点侧改了别名再生成须生效);不存在 → 创建。上游基础路径(UpstreamPath)与忽略缓冲
+// (DisableBuffering)不参与刷新:两个 ensure 调用方(流水线服务绑定 / 应用商店一键注册)
+// 都不管理这些字段,不能把人工在服务注册页配置的开关冲掉;仅当 ensure 入参显式带上路径
+// (如从完整上游 URL 解析得到)才覆盖 UpstreamPath。
 // 不自动建实例(部署按目标机 EnsureInstance;static 服务无实例)。重复点击/多流水线共用同一
 // 服务均安全。
 func (s *service) EnsureService(ctx context.Context, in CreateServiceInput) (*RegisteredService, error) {
@@ -767,20 +775,21 @@ func (s *service) UpdateService(ctx context.Context, id string, in UpdateService
 	}
 	curEdge := cur.EdgeHTTPS
 	ci := CreateServiceInput{
-		DomainID:        cur.DomainID,
-		Name:            cur.Name,
-		Aliases:         cur.Aliases,
-		Path:            cur.Path,
-		Protocol:        cur.Protocol,
-		UpstreamKind:    cur.UpstreamKind,
-		Upstream:        cur.Upstream,
-		UpstreamPort:    cur.UpstreamPort,
-		UpstreamPath:    cur.UpstreamPath,
-		TCPListenPort:   cur.TCPListenPort,
-		PeerNodeID:      cur.PeerNodeID,
-		PeerServiceID:   cur.PeerServiceID,
-		StripPathPrefix: cur.StripPathPrefix,
-		EdgeHTTPS:       &curEdge,
+		DomainID:         cur.DomainID,
+		Name:             cur.Name,
+		Aliases:          cur.Aliases,
+		Path:             cur.Path,
+		Protocol:         cur.Protocol,
+		UpstreamKind:     cur.UpstreamKind,
+		Upstream:         cur.Upstream,
+		UpstreamPort:     cur.UpstreamPort,
+		UpstreamPath:     cur.UpstreamPath,
+		TCPListenPort:    cur.TCPListenPort,
+		PeerNodeID:       cur.PeerNodeID,
+		PeerServiceID:    cur.PeerServiceID,
+		StripPathPrefix:  cur.StripPathPrefix,
+		DisableBuffering: cur.DisableBuffering,
+		EdgeHTTPS:        &curEdge,
 	}
 	if in.Name != nil {
 		ci.Name = *in.Name
@@ -817,6 +826,9 @@ func (s *service) UpdateService(ctx context.Context, id string, in UpdateService
 	}
 	if in.StripPathPrefix != nil {
 		ci.StripPathPrefix = *in.StripPathPrefix
+	}
+	if in.DisableBuffering != nil {
+		ci.DisableBuffering = *in.DisableBuffering
 	}
 	if in.EdgeHTTPS != nil {
 		ci.EdgeHTTPS = in.EdgeHTTPS
@@ -1001,6 +1013,10 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 	if in.Protocol == ProtocolTCP && in.Path != "" {
 		return nil, ErrInvalidPath // tcp 透传无 URL 语义,不允许子路径
 	}
+	// 忽略缓冲仅对 http 反代有意义:static(直接发文件)/tcp(stream 透传)恒 false。
+	if in.Protocol != ProtocolHTTP || in.UpstreamKind == UpstreamKindStatic {
+		in.DisableBuffering = false
+	}
 
 	// 跨服务唯一性:同一 FQDN 下相同 path 互斥(ErrPathTaken;同 FQDN 不同 path 共存于同一
 	// server 块)、别名 label(主名 + 别名)同域互斥(别名代表整个 server 块,任何 path 都
@@ -1072,24 +1088,25 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 
 	now := time.Now().UTC()
 	svc := &RegisteredService{
-		ID:              uuid.NewString(),
-		DomainID:        in.DomainID,
-		Name:            in.Name,
-		Aliases:         in.Aliases,
-		Path:            in.Path,
-		Protocol:        in.Protocol,
-		UpstreamKind:    in.UpstreamKind,
-		Upstream:        in.Upstream,
-		UpstreamPort:    in.UpstreamPort,
-		UpstreamPath:    in.UpstreamPath,
-		TCPListenPort:   in.TCPListenPort,
-		PeerNodeID:      in.PeerNodeID,
-		PeerServiceID:   in.PeerServiceID,
-		StripPathPrefix: in.StripPathPrefix,
-		EdgeHTTPS:       *in.EdgeHTTPS,
-		Enabled:         true,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		ID:               uuid.NewString(),
+		DomainID:         in.DomainID,
+		Name:             in.Name,
+		Aliases:          in.Aliases,
+		Path:             in.Path,
+		Protocol:         in.Protocol,
+		UpstreamKind:     in.UpstreamKind,
+		Upstream:         in.Upstream,
+		UpstreamPort:     in.UpstreamPort,
+		UpstreamPath:     in.UpstreamPath,
+		TCPListenPort:    in.TCPListenPort,
+		PeerNodeID:       in.PeerNodeID,
+		PeerServiceID:    in.PeerServiceID,
+		StripPathPrefix:  in.StripPathPrefix,
+		DisableBuffering: in.DisableBuffering,
+		EdgeHTTPS:        *in.EdgeHTTPS,
+		Enabled:          true,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	if selfID != "" {
 		cur, err := s.store.getService(ctx, selfID)

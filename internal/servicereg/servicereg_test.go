@@ -3344,3 +3344,100 @@ func selfSignedCertPEM(t *testing.T, dnsNames []string) (certPEM, keyPEM string)
 	keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
 	return certPEM, keyPEM
 }
+
+// TestRenderNginxConfDisableBuffering 忽略缓冲开关只作用于目标 location,默认不渲染缓冲覆盖指令。
+func TestRenderNginxConfDisableBuffering(t *testing.T) {
+	dom := Domain{ID: "d1", BaseDomain: "efg.com"}
+	sse := RegisteredService{ID: "s1", Name: "app", DomainID: "d1", Path: "/events",
+		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		DisableBuffering: true, Enabled: true}
+	plain := RegisteredService{ID: "s2", Name: "app", DomainID: "d1", Path: "/api",
+		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		Enabled: true}
+
+	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{sse, plain}, nil, nil, 0, nil, nil).Text()
+	if strings.Count(out, "proxy_buffering off;") != 1 {
+		t.Fatalf("只有开启免缓冲的 location 应渲染 proxy_buffering off:\n%s", out)
+	}
+	for _, want := range []string{
+		"location /events {\n",
+		"proxy_read_timeout 3600s;",
+		"proxy_send_timeout 3600s;",
+		"proxy_hide_header X-Accel-Buffering;",
+		`add_header X-Accel-Buffering "no" always;`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("免缓冲 location 缺片段 %q:\n%s", want, out)
+		}
+	}
+
+	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{plain}, nil, nil, 0, nil, nil).Text()
+	if strings.Contains(out, "proxy_buffering") || strings.Contains(out, "X-Accel-Buffering") {
+		t.Fatalf("默认服务不应改变代理缓冲行为:\n%s", out)
+	}
+}
+
+// TestServiceDisableBuffering 持久化/更新/形态归一化,以及 EnsureService 不冲掉人工开关。
+func TestServiceDisableBuffering(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, _ := newTestService(t, st.DB)
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "sse.example.com")
+		if err != nil {
+			t.Fatalf("注册基域:%v", err)
+		}
+		rs, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "events", Path: "/sse", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+			DisableBuffering: true,
+		})
+		if err != nil {
+			t.Fatalf("建服务:%v", err)
+		}
+		got, err := NewStore(st.DB).getService(ctx, rs.ID)
+		if err != nil || !got.DisableBuffering {
+			t.Fatalf("落库读取 DisableBuffering 应为 true,got=%+v err=%v", got, err)
+		}
+		list, err := svc.ListServices(ctx)
+		if err != nil || len(list) != 1 || !list[0].DisableBuffering {
+			t.Fatalf("列表应带出 DisableBuffering:true,list=%+v err=%v", list, err)
+		}
+		swd, err := NewStore(st.DB).listServicesWithDomain(ctx)
+		if err != nil || len(swd) != 1 || !swd[0].DisableBuffering {
+			t.Fatalf("WithDomain 列表应带出 DisableBuffering:true,swd=%+v err=%v", swd, err)
+		}
+
+		// ensure 不带开关 → 保留人工设置。
+		ensured, err := svc.EnsureService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "events", Path: "/sse", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		})
+		if err != nil || !ensured.DisableBuffering {
+			t.Fatalf("ensure 不应冲掉 DisableBuffering,ensured=%+v err=%v", ensured, err)
+		}
+
+		off := false
+		got, err = svc.UpdateService(ctx, rs.ID, UpdateServiceInput{DisableBuffering: &off})
+		if err != nil || got.DisableBuffering {
+			t.Fatalf("更新关闭 DisableBuffering 失败,got=%+v err=%v", got, err)
+		}
+		on := true
+		tcpOn, err := svc.UpdateService(ctx, rs.ID, UpdateServiceInput{Protocol: strPtr(ProtocolTCP), Path: strPtr(""), TCPListenPort: intPtr(18081), DisableBuffering: &on})
+		if err != nil {
+			t.Fatalf("切 TCP:%v", err)
+		}
+		if tcpOn.DisableBuffering {
+			t.Fatalf("TCP 服务 DisableBuffering 应恒为 false:%+v", tcpOn)
+		}
+		stStatic, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "files", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindStatic, DisableBuffering: true,
+		})
+		if err != nil {
+			t.Fatalf("建静态服务:%v", err)
+		}
+		if stStatic.DisableBuffering {
+			t.Fatalf("静态服务 DisableBuffering 应恒为 false:%+v", stStatic)
+		}
+	})
+}
