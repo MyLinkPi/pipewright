@@ -376,6 +376,26 @@ const svcForm = ref({
 })
 const addingSvc = ref(false)
 
+// 编辑表单须在 editAddrPort 的 watch 之前声明:watch 首次同步求值会立即读取 svcEditForm。
+const editingSvcId = ref('')
+const svcEditBusy = ref(false)
+const svcEditForm = ref({
+  name: '',
+  aliases: '',
+  path: '',
+  protocol: 'http' as ServiceProtocol,
+  edgeHttps: false,
+  upstreamKind: 'container' as UpstreamKind,
+  upstream: '',
+  upstreamPort: 8080,
+  upstreamPath: '',
+  tcpListenPort: 13306,
+  stripPathPrefix: false,
+  disableBuffering: false,
+  peerNodeId: '',
+  peerServiceId: '',
+})
+
 // ─── 协议三选(HTTP / HTTPS / TCP ↔ protocol + edgeHttps 两字段) ──────────────
 type ProtocolChoice = 'http' | 'https' | 'tcp'
 
@@ -727,24 +747,6 @@ function instServerName(inst: ServiceInstance): string {
 
 // ─── 服务编辑(改定义 → apply 收敛;基域不可换) ───────────────────────────────
 // 字段与创建表单同构(无 domain);名称/路径/协议/上游/端口均可改 —— 静态直连改上游地址就在这里。
-const editingSvcId = ref('')
-const svcEditBusy = ref(false)
-const svcEditForm = ref({
-  name: '',
-  aliases: '',
-  path: '',
-  protocol: 'http' as ServiceProtocol,
-  edgeHttps: false,
-  upstreamKind: 'container' as UpstreamKind,
-  upstream: '',
-  upstreamPort: 8080,
-  upstreamPath: '',
-  tcpListenPort: 13306,
-  stripPathPrefix: false,
-  disableBuffering: false,
-  peerNodeId: '',
-  peerServiceId: '',
-})
 
 function startSvcEdit(s: RegisteredService): void {
   expandedSvc.value = ''
