@@ -20,6 +20,7 @@ package platformhttps
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -56,6 +57,34 @@ type GatewayEntrySpec struct {
 	LoopbackHTTPSPort int
 	// Certs 是证书就绪的基域集合(就绪门由调用方把关;空 = 无可发布 → 调用方应走 RemoveGateway)。
 	Certs []GatewayEntryCert
+	// ClientMaxBodySize 是入口 vhost 的客户端最大请求体(client_max_body_size,如 512m / 2g;
+	// "0" = 不限制;空 = 回落默认 "512m")。须与服务注册网关容器的同名限制一致,避免外层先 413。
+	ClientMaxBodySize string
+	// ClientBodyTimeout / SendTimeout 是由 servicereg 按 ClientMaxBodySize 三档联动算出的
+	// 传输超时(如 "60s"/"300s"/"600s";空 = 回落 "60s")。只作用外层入口对客户端一侧,
+	// location 内既有的 proxy_send_timeout 3600s(SSE 保护)保持不变。
+	ClientBodyTimeout string
+	SendTimeout       string
+}
+
+// gatewayClientMaxBodySizeRe 限制 client_max_body_size 字符集('0' 或正整数 + k/m/g),防指令注入。
+var (
+	gatewayClientMaxBodySizeRe = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,5}[kKmMgG]?)$`)
+	gatewayTimeoutRe           = regexp.MustCompile(`^[1-9][0-9]{0,4}s$`)
+)
+
+func gatewayTimeoutOrDefault(v string) string {
+	if v == "" {
+		return "60s"
+	}
+	return v
+}
+
+func gatewayBodySizeOrDefault(v string) string {
+	if v == "" {
+		return "512m"
+	}
+	return strings.ToLower(v)
 }
 
 // renderGatewayConf 纯函数渲染(golden 单测直接断言文本)。每基域一组 server 块:
@@ -75,6 +104,7 @@ func renderGatewayConf(spec GatewayEntrySpec) string {
 	b.WriteString("}\n\n")
 
 	target := "https://127.0.0.1:" + strconv.Itoa(spec.LoopbackHTTPSPort)
+	bodySize := gatewayBodySizeOrDefault(spec.ClientMaxBodySize)
 	for _, c := range spec.Certs {
 		dir := certDir(c.BaseDomain)
 		b.WriteString("server {\n")
@@ -83,7 +113,9 @@ func renderGatewayConf(spec GatewayEntrySpec) string {
 		b.WriteString("    ssl_certificate     " + dir + "/fullchain.pem;\n")
 		b.WriteString("    ssl_certificate_key " + dir + "/privkey.pem;\n")
 		b.WriteString("    ssl_protocols TLSv1.2 TLSv1.3;\n\n")
-		b.WriteString("    client_max_body_size 512m;\n\n")
+		b.WriteString("    client_max_body_size " + bodySize + ";\n")
+		b.WriteString("    client_body_timeout " + gatewayTimeoutOrDefault(spec.ClientBodyTimeout) + ";\n")
+		b.WriteString("    send_timeout " + gatewayTimeoutOrDefault(spec.SendTimeout) + ";\n\n")
 		b.WriteString("    location / {\n")
 		b.WriteString("        # 再加密转发网关容器 443 回环端口(网关自身 80 块是 301 跳转,转发 80 会死循环)。\n")
 		b.WriteString("        proxy_pass " + target + ";\n")
@@ -125,6 +157,21 @@ func (s *service) ApplyGateway(ctx context.Context, spec GatewayEntrySpec) error
 	if spec.LoopbackHTTPPort < 1 || spec.LoopbackHTTPPort > 65535 ||
 		spec.LoopbackHTTPSPort < 1 || spec.LoopbackHTTPSPort > 65535 {
 		return fmt.Errorf("%w:回环端口非法(%d/%d)", ErrApply, spec.LoopbackHTTPPort, spec.LoopbackHTTPSPort)
+	}
+	if bodySize := strings.ToLower(strings.TrimSpace(spec.ClientMaxBodySize)); bodySize != "" &&
+		!gatewayClientMaxBodySizeRe.MatchString(bodySize) {
+		return fmt.Errorf("%w:client_max_body_size 非法(%s)", ErrApply, spec.ClientMaxBodySize)
+	}
+	spec.ClientMaxBodySize = gatewayBodySizeOrDefault(strings.ToLower(strings.TrimSpace(spec.ClientMaxBodySize)))
+	for _, p := range []*string{&spec.ClientBodyTimeout, &spec.SendTimeout} {
+		v := strings.ToLower(strings.TrimSpace(*p))
+		if v == "" {
+			v = "60s"
+		}
+		if !gatewayTimeoutRe.MatchString(v) {
+			return fmt.Errorf("%w:传输超时非法(%s)", ErrApply, *p)
+		}
+		*p = v
 	}
 	if _, _, code, err := s.host.Run(ctx, "nginx", []string{"-v"}); err != nil || code != 0 {
 		return ErrNoNginx

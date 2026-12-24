@@ -816,3 +816,37 @@ func TestServiceRegDisableBufferingAPI(t *testing.T) {
 		t.Fatalf("PUT 后 disableBuffering 应为 false")
 	}
 }
+
+// TestServiceRegClientMaxBodySizeAPI 验证网关设置接口 clientMaxBodySize 的写入、回显与非法值拒绝。
+func TestServiceRegClientMaxBodySizeAPI(t *testing.T) {
+	srv, _, _ := setupServiceRegServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	resp := doJSON(t, client, http.MethodPut, srv.URL+"/api/servicereg/settings", csrf, `{"clientMaxBodySize":"2g"}`)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("保存 clientMaxBodySize:%d %s", resp.StatusCode, body)
+	}
+	var st struct {
+		ClientMaxBodySize string `json:"clientMaxBodySize"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st.ClientMaxBodySize != "2g" {
+		t.Fatalf("PUT 应回显 2g,得 %q", st.ClientMaxBodySize)
+	}
+
+	resp = doJSON(t, client, http.MethodGet, srv.URL+"/api/servicereg/settings", "", "")
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st.ClientMaxBodySize != "2g" {
+		t.Fatalf("GET 应回读 2g,得 %q", st.ClientMaxBodySize)
+	}
+
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/servicereg/settings", csrf, `{"clientMaxBodySize":"1m; bad"}`)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Fatal("非法 clientMaxBodySize 不应返回 200")
+	}
+}

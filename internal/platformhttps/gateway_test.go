@@ -163,3 +163,68 @@ func TestApplyGatewayThenRemoveGateway(t *testing.T) {
 		t.Fatalf("未尝试清理基域证书目录:\n%v", h.calls)
 	}
 }
+
+// TestGatewayClientMaxBodySize 入口 vhost 请求体上限跟随网关设置,非法值在触网前拒绝。
+func TestGatewayClientMaxBodySize(t *testing.T) {
+	def := renderGatewayConf(GatewayEntrySpec{
+		LoopbackHTTPPort: 18080, LoopbackHTTPSPort: 18443,
+		Certs: []GatewayEntryCert{{BaseDomain: "efg.com"}},
+	})
+	if !strings.Contains(def, "client_max_body_size 512m;") {
+		t.Fatalf("空值应渲染默认 512m:\n%s", def)
+	}
+	custom := renderGatewayConf(GatewayEntrySpec{
+		LoopbackHTTPPort: 18080, LoopbackHTTPSPort: 18443, ClientMaxBodySize: "2g",
+		Certs: []GatewayEntryCert{{BaseDomain: "efg.com"}},
+	})
+	if !strings.Contains(custom, "client_max_body_size 2g;") || strings.Contains(custom, "512m") {
+		t.Fatalf("自定义 2g 应生效且不带默认 512m:\n%s", custom)
+	}
+
+	h := &fakeHost{}
+	svc := New(nil, h, nil, 8080)
+	badSpec := gatewayEntrySpec()
+	badSpec.ClientMaxBodySize = "2m; proxy_pass http://evil;"
+	if err := svc.ApplyGateway(context.Background(), badSpec); err == nil {
+		t.Fatal("非法 client_max_body_size 应拒绝")
+	}
+	if len(h.calls) != 0 {
+		t.Fatalf("非法 body 限制不应触网:%v", h.calls)
+	}
+}
+
+// TestGatewayTransferTimeouts 入口 vhost 只下发外层 client_body_timeout / send_timeout,
+// 保留 location 内 SSE 的 proxy_send_timeout 3600s;非法超时不触网拒绝。
+func TestGatewayTransferTimeouts(t *testing.T) {
+	conf := renderGatewayConf(GatewayEntrySpec{
+		LoopbackHTTPPort: 18080, LoopbackHTTPSPort: 18443,
+		ClientMaxBodySize: "2g", ClientBodyTimeout: "600s", SendTimeout: "600s",
+		Certs: []GatewayEntryCert{{BaseDomain: "efg.com"}},
+	})
+	for _, want := range []string{
+		"client_max_body_size 2g;", "client_body_timeout 600s;", "send_timeout 600s;", "proxy_send_timeout 3600s;",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Fatalf("入口 vhost 缺片段 %q:\n%s", want, conf)
+		}
+	}
+	if strings.Contains(conf, "proxy_send_timeout 600s;") || strings.Contains(conf, "proxy_send_timeout 300s;") {
+		t.Fatalf("入口 vhost 不应把 SSE 的 proxy_send_timeout 3600s 改掉:\n%s", conf)
+	}
+
+	h := &fakeHost{}
+	svc := New(nil, h, nil, 8080)
+	bad := gatewayEntrySpec()
+	bad.ClientBodyTimeout = "600s; #"
+	if err := svc.ApplyGateway(context.Background(), bad); err == nil {
+		t.Fatal("非法 ClientBodyTimeout 应拒绝")
+	}
+	bad2 := gatewayEntrySpec()
+	bad2.SendTimeout = "0"
+	if err := svc.ApplyGateway(context.Background(), bad2); err == nil {
+		t.Fatal("非法 SendTimeout 应拒绝")
+	}
+	if len(h.calls) != 0 {
+		t.Fatalf("非法超时不应触网:%v", h.calls)
+	}
+}

@@ -31,6 +31,8 @@ export default {
     volume: "Volume",
     staticRoot: 'Static release root',
     staticRootHint: 'Same path on every gateway host; static dist releases land under <root>/<serviceID> (mounted read-only into the gateway container).',
+    clientMaxBodySize: 'Max request body size',
+    clientMaxBodySizeHint: 'Maximum client request/upload body (client_max_body_size), e.g. 512m or 2g; 0 means unlimited. Auto-synced to the gateway container and local entry Nginx on save.',
     lastApply: "Last sync",
     deploy: "Deploy gateway",
     viewConf: "View config",

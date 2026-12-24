@@ -33,6 +33,8 @@ export default {
     volume: '卷名',
     staticRoot: '静态发布根目录',
     staticRootHint: '各网关主机上的同一路径约定;静态服务的 dist 发布到 <根>/<服务ID> 下,只读挂进网关容器。',
+    clientMaxBodySize: '最大请求体',
+    clientMaxBodySizeHint: '允许的最大上传/请求体(client_max_body_size),如 512m、2g;填 0 表示不限制。保存后自动同步到网关容器与本机入口 Nginx。',
     lastApply: '上次同步',
     deploy: '部署网关',
     viewConf: '查看配置',

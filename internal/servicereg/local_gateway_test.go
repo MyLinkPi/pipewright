@@ -223,3 +223,40 @@ func TestSyncGatewayEntryGuards(t *testing.T) {
 		}
 	})
 }
+
+type fakeGatewayCertSource struct{}
+
+func (fakeGatewayCertSource) GatewayEntryCert(_ context.Context, base string) (string, string, string, bool, error) {
+	return "cert-1", "FC", "KEY", true, nil
+}
+
+func TestSyncGatewayEntryPassesBodyTimeouts(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		ctx := context.Background()
+		pub := &fakeGatewayPublisher{}
+		svc := New(st.DB, &fakeTarget{}, nil)
+		svc.SetLocalGatewayHooks(LocalGatewayHooks{
+			GatewayEnabled: func() bool { return true },
+			Coexistence:    func() bool { return true },
+			Publisher:      pub,
+			Source:         fakeGatewayCertSource{},
+		})
+		if _, err := svc.CreateDomain(ctx, "efg.com"); err != nil {
+			t.Fatalf("建基域:%v", err)
+		}
+		spec := &Settings{
+			ServerIDs: []string{target.LocalHostID}, LocalHTTPPort: 18080, LocalHTTPSPort: 18443,
+			ClientMaxBodySize: "2g",
+		}
+		if err := svc.syncGatewayEntry(ctx, spec); err != nil {
+			t.Fatalf("syncGatewayEntry:%v", err)
+		}
+		if len(pub.applied) != 1 {
+			t.Fatalf("应发布一次入口 vhost,got %d", len(pub.applied))
+		}
+		got := pub.applied[0]
+		if got.ClientMaxBodySize != "2g" || got.ClientBodyTimeout != "600s" || got.SendTimeout != "600s" {
+			t.Fatalf("入口 vhost 未透传 2g 及 600s 传输超时:%+v", got)
+		}
+	})
+}

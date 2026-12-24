@@ -148,6 +148,8 @@ var (
 	servicePathRe = regexp.MustCompile(`^/[A-Za-z0-9._~/-]+$`)
 	// staticRootRe:静态发布根目录(绝对路径,路径安全字符集,无尾斜杠)。
 	staticRootRe = regexp.MustCompile(`^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
+	// clientMaxBodySizeRe:nginx client_max_body_size('0' = 不限制;或 ≤6 位正整数 + 可选 k/m/g 后缀)。
+	clientMaxBodySizeRe = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,5}[kKmMgG]?)$`)
 )
 
 // Settings 是网关设置(单例行;已剥离敏感字段——只有 token 哈希存库,哈希也不出本包)。
@@ -171,9 +173,13 @@ type Settings struct {
 	VolumeName     string
 	// StaticRoot 是各网关主机上的静态发布根目录(bind mount 只读挂进网关容器的
 	// /etc/pipewright/static;全部网关主机使用同一路径约定)。
-	StaticRoot     string
-	LastApplyAt    time.Time
-	LastApplyError string // 最近一轮聚合错误文案(逐台明细见 LastApplyErrors)
+	StaticRoot string
+	// ClientMaxBodySize 是网关反代的客户端最大请求体(client_max_body_size,如 512m / 2g;
+	// "0" = 不限制;空值在读取/归一化时回落 defaultClientMaxBodySize)。同时下发到本机共存
+	// 入口 vhost,避免外层入口 Nginx 先于网关返回 413。
+	ClientMaxBodySize string
+	LastApplyAt       time.Time
+	LastApplyError    string // 最近一轮聚合错误文案(逐台明细见 LastApplyErrors)
 	// LastApplyErrors 是最近一轮逐台错误(serverID → 文案,仅失败项;nil = 全部成功)。
 	LastApplyErrors map[string]string
 	CreatedAt       time.Time
@@ -294,6 +300,8 @@ type SettingsUpdate struct {
 	ContainerName  *string
 	VolumeName     *string
 	StaticRoot     *string
+	// ClientMaxBodySize 客户端最大请求体(nil = 不变;空串重置默认;"0" = 不限制)。
+	ClientMaxBodySize *string
 }
 
 // CreateServiceInput 是注册服务的入参。
@@ -559,6 +567,13 @@ func (s *service) UpdateSettings(ctx context.Context, in SettingsUpdate) (*Setti
 			next.StaticRoot = defaultStaticRoot
 		}
 	}
+	bodySizeChanged := false
+	if in.ClientMaxBodySize != nil {
+		v := normalizeClientMaxBodySize(*in.ClientMaxBodySize)
+		bodySizeChanged = v != normalizeClientMaxBodySize(next.ClientMaxBodySize)
+		next.ClientMaxBodySize = v
+	}
+	next.ClientMaxBodySize = normalizeClientMaxBodySize(next.ClientMaxBodySize)
 	// 本机网关角色门禁(specs 7.1):ServerIDs 含 __local__ 而 gateway_enabled=false → 显式
 	// 拒绝(422 local_role_disabled),避免「包装存在即生效」。钩子未注入(单测/未装配)时
 	// 同样拒绝 —— 哨兵 id 必须走显式开启的通道,不存在默认放行。
@@ -571,6 +586,17 @@ func (s *service) UpdateSettings(ctx context.Context, in SettingsUpdate) (*Setti
 	if err := s.store.updateSettings(ctx, &next); err != nil {
 		return nil, err
 	}
+	// client_max_body_size 只改主配置 http 指令(不涉及容器端口/镜像重建),保存即全量收敛
+	// 热加载生效;配置态(未选网关主机)applyBestEffort 静默跳过。
+	if bodySizeChanged {
+		if aerr := s.applyBestEffort(ctx); aerr != nil {
+			return nil, aerr
+		}
+		// 回读 apply 结果时间戳,避免返回值仍是 apply 前的快照。
+		if fresh, rerr := s.store.getOrCreateSettings(ctx); rerr == nil {
+			next.LastApplyAt, next.LastApplyError, next.LastApplyErrors = fresh.LastApplyAt, fresh.LastApplyError, fresh.LastApplyErrors
+		}
+	}
 	// 本机网关入口 vhost 联动(specs 7.3):设置变更(基域/回环端口/本机进出 ServerIDs)后
 	// 重算 GatewayEntrySpec 并发布;本机移出 → RemoveGateway。失败向上传播(配置保存成功
 	// 但入口 vhost 未收敛,必须可见)。
@@ -578,6 +604,62 @@ func (s *service) UpdateSettings(ctx context.Context, in SettingsUpdate) (*Setti
 		return nil, gerr
 	}
 	return &next, nil
+}
+
+// normalizeClientMaxBodySize 归一化 client_max_body_size:trim + 小写(k/m/g 后缀统一小写);
+// 空串回落默认值 defaultClientMaxBodySize。
+func normalizeClientMaxBodySize(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return defaultClientMaxBodySize
+	}
+	return s
+}
+
+// bodyTransferTimeouts 按请求体上限计算三档传输超时(client_body_timeout / proxy_send_timeout /
+// send_timeout):
+//   - ≤64m:60s(Nginx 默认;小 body 不拉长僵尸连接占用);
+//   - >64m 且 ≤1g:300s;
+//   - >1g 或 "0"(不限):600s。
+//
+// 只联动客户端上传、往上游写请求体、给客户端写响应体三个传输超时;不碰 proxy_read_timeout
+// (等上游响应计算,与 body 大小无关)。返回值为纯 "<数字>s" 形式,可直接进白名单校验。
+func bodyTransferTimeouts(size string) (clientBodyTimeout, proxySendTimeout, sendTimeout string) {
+	const (
+		tier1Max = uint64(64 << 20) // 64 MiB
+		tier2Max = uint64(1 << 30)  // 1 GiB
+	)
+	n, unlimited := bodySizeBytes(normalizeClientMaxBodySize(size))
+	v := "60s"
+	switch {
+	case unlimited || n > tier2Max:
+		v = "600s"
+	case n > tier1Max:
+		v = "300s"
+	}
+	return v, v, v
+}
+
+// bodySizeBytes 解析已归一化的 client_max_body_size('0' → unlimited=true);溢出/异常按最大档处理。
+func bodySizeBytes(s string) (n uint64, unlimited bool) {
+	if s == "0" {
+		return 0, true
+	}
+	mult := uint64(1)
+	digits := s
+	switch s[len(s)-1] {
+	case 'k':
+		mult, digits = 1<<10, s[:len(s)-1]
+	case 'm':
+		mult, digits = 1<<20, s[:len(s)-1]
+	case 'g':
+		mult, digits = 1<<30, s[:len(s)-1]
+	}
+	v, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil || v > (^uint64(0))/mult {
+		return ^uint64(0), true
+	}
+	return v * mult, false
 }
 
 // SetCertSyncHook 注入「拉取证书管理侧既有证书」的钩子(main.go 晚绑接线,避免包间依赖)。
@@ -1471,8 +1553,8 @@ func (s *service) applyWith(ctx context.Context, st *Settings) map[string]string
 	plans, conflicts := s.buildForwardPlans(ctx, enabled)
 	// 同一产物渲染两份主配置:live 的 include 指向正式 conf.d,test 指向下发中转目录
 	// (nginx -t 先测后换的沙箱;conf.d 文件内容两者完全一致)。
-	confLive := renderNginxConf(nginxConfDir, domains, enabled, allInstances, serverAddr, skipped, plans, conflicts)
-	confTest := renderNginxConf(nginxStageDir+"/conf.d", domains, enabled, allInstances, serverAddr, skipped, plans, conflicts)
+	confLive := renderNginxConf(nginxConfDir, st.ClientMaxBodySize, domains, enabled, allInstances, serverAddr, skipped, plans, conflicts)
+	confTest := renderNginxConf(nginxStageDir+"/conf.d", st.ClientMaxBodySize, domains, enabled, allInstances, serverAddr, skipped, plans, conflicts)
 
 	serverErrs := make(map[string]string)
 	for _, sid := range st.ServerIDs {
@@ -1678,6 +1760,9 @@ func validateSettings(st Settings) error {
 	// 静态根目录:绝对路径,无尾斜杠,路径安全字符集(bind mount 目标;渲染不回显进配置,
 	// 仅部署侧拼 <root>/<serviceID>,serviceID 为 uuid,无注入面)。
 	if st.StaticRoot == "" || len(st.StaticRoot) > 255 || !staticRootRe.MatchString(st.StaticRoot) {
+		return ErrInvalidSetting
+	}
+	if st.ClientMaxBodySize != "" && !clientMaxBodySizeRe.MatchString(st.ClientMaxBodySize) {
 		return ErrInvalidSetting
 	}
 	return nil

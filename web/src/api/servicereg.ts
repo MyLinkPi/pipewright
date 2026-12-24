@@ -42,6 +42,8 @@ export interface Settings {
   volumeName: string
   /** 静态发布根目录(各网关主机同一路径约定,只读挂进网关容器)。 */
   staticRoot: string
+  /** 客户端最大请求体(如 512m / 2g,"0" = 不限制)。 */
+  clientMaxBodySize: string
   lastApplyAt: string
   lastApplyError: string
   /** 逐台收敛错误(serverId → 文案,仅失败项)。 */
@@ -207,6 +209,8 @@ export interface SettingsUpdate {
   containerName?: string
   volumeName?: string
   staticRoot?: string
+  /** 客户端最大请求体(如 512m / 2g,"0" = 不限制;空串重置默认)。 */
+  clientMaxBodySize?: string
 }
 
 export interface ServiceCreateInput {

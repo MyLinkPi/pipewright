@@ -36,20 +36,22 @@ const (
 // serviceRegSettingsDTO 是网关设置对外响应体(冻结契约)。
 // 多机:serverIds 为全部网关主机;serverId = 第一台(兼容保留)。
 type serviceRegSettingsDTO struct {
-	ServerID        string            `json:"serverId"`
-	ServerIDs       []string          `json:"serverIds"`
-	HTTPPort        int               `json:"httpPort"`
-	HTTPSPort       int               `json:"httpsPort"`
-	LocalHTTPPort   int               `json:"localHttpPort"`  // 本机共存回环端口(specs 7.3)
-	LocalHTTPSPort  int               `json:"localHttpsPort"` // 同上
-	Image           string            `json:"image"`
-	Network         string            `json:"network"`
-	ContainerName   string            `json:"containerName"`
-	VolumeName      string            `json:"volumeName"`
-	StaticRoot      string            `json:"staticRoot"`
-	LastApplyAt     string            `json:"lastApplyAt"`
-	LastApplyError  string            `json:"lastApplyError"`
-	LastApplyErrors map[string]string `json:"lastApplyErrors"`
+	ServerID       string   `json:"serverId"`
+	ServerIDs      []string `json:"serverIds"`
+	HTTPPort       int      `json:"httpPort"`
+	HTTPSPort      int      `json:"httpsPort"`
+	LocalHTTPPort  int      `json:"localHttpPort"`  // 本机共存回环端口(specs 7.3)
+	LocalHTTPSPort int      `json:"localHttpsPort"` // 同上
+	Image          string   `json:"image"`
+	Network        string   `json:"network"`
+	ContainerName  string   `json:"containerName"`
+	VolumeName     string   `json:"volumeName"`
+	StaticRoot     string   `json:"staticRoot"`
+	// ClientMaxBodySize 客户端最大请求体(如 512m / 2g,"0" = 不限制)。
+	ClientMaxBodySize string            `json:"clientMaxBodySize"`
+	LastApplyAt       string            `json:"lastApplyAt"`
+	LastApplyError    string            `json:"lastApplyError"`
+	LastApplyErrors   map[string]string `json:"lastApplyErrors"`
 }
 
 func toServiceRegSettingsDTO(st *servicereg.Settings) serviceRegSettingsDTO {
@@ -66,7 +68,7 @@ func toServiceRegSettingsDTO(st *servicereg.Settings) serviceRegSettingsDTO {
 		HTTPPort: st.HTTPPort, HTTPSPort: st.HTTPSPort,
 		LocalHTTPPort: st.LocalHTTPPort, LocalHTTPSPort: st.LocalHTTPSPort,
 		Image: st.Image, Network: st.Network, ContainerName: st.ContainerName,
-		VolumeName: st.VolumeName, StaticRoot: st.StaticRoot,
+		VolumeName: st.VolumeName, StaticRoot: st.StaticRoot, ClientMaxBodySize: st.ClientMaxBodySize,
 		LastApplyAt: last, LastApplyError: st.LastApplyError, LastApplyErrors: st.LastApplyErrors,
 	}
 }
@@ -312,17 +314,18 @@ func makeGetServiceRegSettingsHandler(svc servicereg.Service) http.HandlerFunc {
 // makeUpdateServiceRegSettingsHandler 返回 PUT /api/servicereg/settings。
 func makeUpdateServiceRegSettingsHandler(svc servicereg.Service, aud audit.Recorder) http.HandlerFunc {
 	type request struct {
-		ServerIDs      *[]string `json:"serverIds"`
-		ServerID       *string   `json:"serverId"` // 旧版单机入口,兼容保留
-		HTTPPort       *int      `json:"httpPort"`
-		HTTPSPort      *int      `json:"httpsPort"`
-		LocalHTTPPort  *int      `json:"localHttpPort"`  // 本机共存回环端口(specs 7.3,仅 __local__ 消费)
-		LocalHTTPSPort *int      `json:"localHttpsPort"` // 同上
-		Image          *string   `json:"image"`
-		Network        *string   `json:"network"`
-		ContainerName  *string   `json:"containerName"`
-		VolumeName     *string   `json:"volumeName"`
-		StaticRoot     *string   `json:"staticRoot"`
+		ServerIDs         *[]string `json:"serverIds"`
+		ServerID          *string   `json:"serverId"` // 旧版单机入口,兼容保留
+		HTTPPort          *int      `json:"httpPort"`
+		HTTPSPort         *int      `json:"httpsPort"`
+		LocalHTTPPort     *int      `json:"localHttpPort"`  // 本机共存回环端口(specs 7.3,仅 __local__ 消费)
+		LocalHTTPSPort    *int      `json:"localHttpsPort"` // 同上
+		Image             *string   `json:"image"`
+		Network           *string   `json:"network"`
+		ContainerName     *string   `json:"containerName"`
+		VolumeName        *string   `json:"volumeName"`
+		StaticRoot        *string   `json:"staticRoot"`
+		ClientMaxBodySize *string   `json:"clientMaxBodySize"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -339,7 +342,7 @@ func makeUpdateServiceRegSettingsHandler(svc servicereg.Service, aud audit.Recor
 			ServerIDs: req.ServerIDs, ServerID: req.ServerID, HTTPPort: req.HTTPPort, HTTPSPort: req.HTTPSPort,
 			LocalHTTPPort: req.LocalHTTPPort, LocalHTTPSPort: req.LocalHTTPSPort,
 			Image: req.Image, Network: req.Network, ContainerName: req.ContainerName, VolumeName: req.VolumeName,
-			StaticRoot: req.StaticRoot,
+			StaticRoot: req.StaticRoot, ClientMaxBodySize: req.ClientMaxBodySize,
 		})
 		if err != nil {
 			writeServiceRegError(w, err)

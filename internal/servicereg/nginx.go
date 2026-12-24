@@ -140,7 +140,7 @@ func (r *nginxConfRender) Text() string {
 // forward(跨环境转发):forward 服务无本地实例,upstream 成员来自 forwardPlans(对端
 // 网关 IP:端口,经 mesh 服务目录解析);无规划/无可渲染成员 → 503 维护态。forwardConflicts
 // 是网关 IP 冲突告警(渲染进主配置头部注释,便于运维从配置文件侧定位)。
-func renderNginxConf(confDir string, domains []Domain, services []RegisteredService, instances []Instance, serverAddr map[string]string, skipped int, forwardPlans map[string]ForwardPlan, forwardConflicts []string) *nginxConfRender {
+func renderNginxConf(confDir, clientMaxBodySize string, domains []Domain, services []RegisteredService, instances []Instance, serverAddr map[string]string, skipped int, forwardPlans map[string]ForwardPlan, forwardConflicts []string) *nginxConfRender {
 	// 基域索引(domain_id → Domain)。
 	byID := make(map[string]Domain, len(domains))
 	for _, d := range domains {
@@ -385,6 +385,15 @@ func renderNginxConf(confDir string, domains []Domain, services []RegisteredServ
 	b.WriteString("    default_type application/octet-stream;\n")
 	b.WriteString("    access_log /var/log/nginx/access.log;\n")
 	b.WriteString("    sendfile on;\n")
+	// client_max_body_size 全局下发(http 块):nginx 默认 1m 会让稍大的上传/请求 413;
+	// 值已由领域层白名单校验(0 = 不限制,或正整数 + k/m/g),空值兜底默认。
+	b.WriteString("    client_max_body_size " + normalizeClientMaxBodySize(clientMaxBodySize) + ";\n")
+	// 传输超时三档随 body 上限联动(只写 http 块);location 级同名指令(如 SSE 免缓冲的
+	// proxy_send_timeout 3600s)优先级更高,不会被这里的全局值覆盖。
+	cbTimeout, pSendTimeout, sTimeout := bodyTransferTimeouts(clientMaxBodySize)
+	b.WriteString("    client_body_timeout " + cbTimeout + ";\n")
+	b.WriteString("    proxy_send_timeout " + pSendTimeout + ";\n")
+	b.WriteString("    send_timeout " + sTimeout + ";\n")
 	b.WriteString("    # 下游(客户端)长连接超时;上游长连接池见各 upstream 块的 keepalive 指令。\n")
 	b.WriteString("    keepalive_timeout 65;\n\n")
 	b.WriteString("    # Docker 内嵌 DNS:address 上游 / TCP 透传的运行期动态解析。\n")

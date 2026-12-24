@@ -84,7 +84,7 @@ describe('ServiceRegistry — 页面挂载与端口跟随', () => {
       serverIds: [], serverId: '', httpPort: 80, httpsPort: 443,
       localHttpPort: 18080, localHttpsPort: 18443,
       image: 'nginx:1.27-alpine', network: 'pw-sreg', containerName: 'pw-sreg', volumeName: 'pw-sreg',
-      staticRoot: '/opt/pw/static', lastApplyAt: '', lastApplyError: '', lastApplyErrors: null,
+      staticRoot: '/opt/pw/static', clientMaxBodySize: '512m', lastApplyAt: '', lastApplyError: '', lastApplyErrors: null,
     })
     api.getGateway.mockResolvedValue({ configured: false, installed: false, running: false, servers: [] })
     api.listDomains.mockResolvedValue({

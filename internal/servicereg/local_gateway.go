@@ -120,7 +120,13 @@ func (s *service) syncGatewayEntry(ctx context.Context, st *Settings) error {
 	spec := platformhttps.GatewayEntrySpec{
 		LoopbackHTTPPort:  st.LocalHTTPPort,
 		LoopbackHTTPSPort: st.LocalHTTPSPort,
+		ClientMaxBodySize: st.ClientMaxBodySize,
 	}
+	// 外层入口 Nginx 同步三档 client_body_timeout / send_timeout;proxy_send_timeout 保持入口
+	// 原有 3600s(SSE 长连接),不随 body 档位改动。
+	cbTimeout, _, sTimeout := bodyTransferTimeouts(st.ClientMaxBodySize)
+	spec.ClientBodyTimeout = cbTimeout
+	spec.SendTimeout = sTimeout
 	for _, d := range domains {
 		certID, fc, key, ok, err := s.gatewayEntryCert(ctx, d)
 		if err != nil {

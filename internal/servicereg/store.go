@@ -24,6 +24,8 @@ const (
 	// defaultStaticRoot 是静态发布根目录(各网关主机上的同一路径约定,bind mount 只读挂进
 	// 网关容器;每个静态服务占 <root>/<serviceID>/ 一级,releases/ + current 软链切换)。
 	defaultStaticRoot = "/var/lib/pipewright-nginx/static"
+	// defaultClientMaxBodySize 默认请求体上限(与平台 HTTPS vhost 一致;nginx 原生默认 1m 太小)。
+	defaultClientMaxBodySize = "512m"
 )
 
 // storedSettings 是 settings 的内部存储表示(目前与 Settings 同形,保留包装以便将来扩展)。
@@ -54,10 +56,10 @@ func (s *Store) getOrCreateSettings(ctx context.Context) (*Settings, error) {
 	_, ierr := s.db.ExecContext(ctx,
 		`INSERT INTO service_reg_settings
 		   (id, server_id, http_port, https_port, local_http_port, local_https_port, image, network, container_name, volume_name,
-		    static_root, last_apply_at, last_apply_error, created_at, updated_at)
-		 VALUES (?, '', 80, 443, 18080, 18443, ?, ?, ?, ?, ?, '', '', ?, ?)`,
+		    static_root, client_max_body_size, last_apply_at, last_apply_error, created_at, updated_at)
+		 VALUES (?, '', 80, 443, 18080, 18443, ?, ?, ?, ?, ?, ?, '', '', ?, ?)`,
 		settingsID, defaultNginxImage, defaultNetwork, defaultContainerName, defaultVolumeName,
-		defaultStaticRoot, now, now,
+		defaultStaticRoot, defaultClientMaxBodySize, now, now,
 	)
 	if ierr != nil {
 		// 并发初始化撞唯一键 → 回读即可。
@@ -76,7 +78,7 @@ func (s *Store) getOrCreateSettings(ctx context.Context) (*Settings, error) {
 func (s *Store) getSettings(ctx context.Context) (*storedSettings, error) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT server_id, server_ids, http_port, https_port, COALESCE(local_http_port,18080), COALESCE(local_https_port,18443), image, network, container_name, volume_name,
-		        static_root, last_apply_at, last_apply_error, last_apply_errors, created_at, updated_at
+		        static_root, COALESCE(client_max_body_size, '512m'), last_apply_at, last_apply_error, last_apply_errors, created_at, updated_at
 		 FROM service_reg_settings WHERE id = ?`, settingsID)
 	return scanSettings(row)
 }
@@ -88,10 +90,11 @@ func (s *Store) updateSettings(ctx context.Context, st *Settings) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE service_reg_settings
 		 SET server_id = ?, server_ids = ?, http_port = ?, https_port = ?, local_http_port = ?, local_https_port = ?, image = ?, network = ?,
-		     container_name = ?, volume_name = ?, static_root = ?, updated_at = ?
+		     container_name = ?, volume_name = ?, static_root = ?, client_max_body_size = ?, updated_at = ?
 		 WHERE id = ?`,
 		primaryServerID(st.ServerIDs), marshalStrings(st.ServerIDs), st.HTTPPort, st.HTTPSPort,
-		st.LocalHTTPPort, st.LocalHTTPSPort, st.Image, st.Network, st.ContainerName, st.VolumeName, st.StaticRoot, now, settingsID,
+		st.LocalHTTPPort, st.LocalHTTPSPort, st.Image, st.Network, st.ContainerName, st.VolumeName, st.StaticRoot,
+		normalizeClientMaxBodySize(st.ClientMaxBodySize), now, settingsID,
 	)
 	if err != nil {
 		return fmt.Errorf("servicereg: update settings: %w", err)
@@ -124,7 +127,7 @@ func scanSettings(sc scanner) (*storedSettings, error) {
 	if err := sc.Scan(
 		&st.ServerID, &srvIDs, &st.HTTPPort, &st.HTTPSPort, &st.LocalHTTPPort, &st.LocalHTTPSPort,
 		&st.Image, &st.Network, &st.ContainerName,
-		&st.VolumeName, &st.StaticRoot, &lastApply, &lastErr, &lastSrvErrs, &createdStr, &updatedStr,
+		&st.VolumeName, &st.StaticRoot, &st.ClientMaxBodySize, &lastApply, &lastErr, &lastSrvErrs, &createdStr, &updatedStr,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -133,6 +136,9 @@ func scanSettings(sc scanner) (*storedSettings, error) {
 	}
 	if st.StaticRoot == "" {
 		st.StaticRoot = defaultStaticRoot // 旧行/坏行自愈
+	}
+	if st.ClientMaxBodySize == "" {
+		st.ClientMaxBodySize = defaultClientMaxBodySize
 	}
 	if lastApply.String != "" {
 		if t, err := time.Parse(time.RFC3339, lastApply.String); err == nil {

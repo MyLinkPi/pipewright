@@ -123,7 +123,7 @@ const busy = ref(false)
 const editing = ref(false)
 // 多机网关:每台部署完全一致的网关;serverIds 为选中的全部网关主机。
 const localNodeRoles = ref<LocalNodeRoles | null>(null)
-const form = ref({ serverIds: [] as string[], httpPort: 80, httpsPort: 443, localHttpPort: 18080, localHttpsPort: 18443, image: '', network: '', containerName: '', volumeName: '', staticRoot: '' })
+const form = ref({ serverIds: [] as string[], httpPort: 80, httpsPort: 443, localHttpPort: 18080, localHttpsPort: 18443, image: '', network: '', containerName: '', volumeName: '', staticRoot: '', clientMaxBodySize: '512m' })
 
 function toggleHost(id: string): void {
   form.value.serverIds = form.value.serverIds.includes(id)
@@ -159,6 +159,7 @@ function startEdit(): void {
     containerName: settings.value.containerName,
     volumeName: settings.value.volumeName,
     staticRoot: settings.value.staticRoot,
+    clientMaxBodySize: settings.value.clientMaxBodySize || '512m',
   }
   editing.value = true
 }
@@ -177,6 +178,7 @@ async function saveSettings(): Promise<void> {
       containerName: form.value.containerName,
       volumeName: form.value.volumeName,
       staticRoot: form.value.staticRoot.trim(),
+      clientMaxBodySize: form.value.clientMaxBodySize.trim(),
     })
     editing.value = false
     gateway.value = await getGateway()
@@ -995,6 +997,11 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
             <span class="field__lbl">{{ t('serviceReg.gateway.staticRoot') }}</span>
             <input v-model="form.staticRoot" class="field__in" type="text" />
             <span class="sreg__hint">{{ t('serviceReg.gateway.staticRootHint') }}</span>
+          </label>
+          <label class="field">
+            <span class="field__lbl">{{ t('serviceReg.gateway.clientMaxBodySize') }}</span>
+            <input v-model="form.clientMaxBodySize" class="field__in" type="text" placeholder="512m" />
+            <span class="sreg__hint">{{ t('serviceReg.gateway.clientMaxBodySizeHint') }}</span>
           </label>
           <div class="sreg__form-actions">
             <AppButton variant="primary" type="submit" :loading="busy">{{ t('serviceReg.btn.save') }}</AppButton>

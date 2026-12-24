@@ -30,7 +30,7 @@ import (
 // --- 渲染单测(纯函数) ----------------------------------------------------
 
 func TestRenderNginxConfEmpty(t *testing.T) {
-	out := renderNginxConf(nginxConfDir, nil, nil, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, nil, nil, nil, nil, 0, nil, nil).Text()
 	if strings.Contains(out, "ssl_certificate") || strings.Contains(out, "stream {") {
 		t.Fatalf("空输入不应渲染证书/流块:\n%s", out)
 	}
@@ -47,7 +47,7 @@ func TestRenderNginxConfHTTPS(t *testing.T) {
 	svc := RegisteredService{ID: "s1", Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindContainer, Upstream: "web", UpstreamPort: 8080, EdgeHTTPS: true, Enabled: true}
 	inst := Instance{ID: "i1", ServiceID: "s1", ServerID: "sv1", Container: "web", Port: 8080, HostPort: 20001, Attached: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
 
 	mustContain := []string{
 		"server_name abc.efg.com;",
@@ -91,7 +91,7 @@ func TestRenderNginxConfDomainMember(t *testing.T) {
 		{ID: "i1", ServiceID: "s1", ServerID: "sv1", Container: "web", Port: 8080, HostPort: 20000, Attached: true},
 		{ID: "i2", ServiceID: "s1", ServerID: "sv2", Container: "web", Port: 8080, HostPort: 20000, Attached: true},
 	}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, insts,
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, insts,
 		map[string]string{"sv1": "node-a.example.com", "sv2": "192.168.68.247"}, 0, nil, nil).Text()
 
 	if !strings.Contains(out, "server node-a.example.com:20000 max_fails=2 fail_timeout=10s;") {
@@ -118,7 +118,7 @@ func TestRenderNginxConfAliases(t *testing.T) {
 		{ID: "i1", ServiceID: "s1", ServerID: "sv1", Container: "web", Port: 8080, HostPort: 20001, Attached: true},
 		{ID: "i2", ServiceID: "s2", ServerID: "sv1", Container: "app", Port: 8080, HostPort: 20002, Attached: true},
 	}
-	out := renderNginxConf(nginxConfDir, []Domain{dom, plain}, []RegisteredService{svc, svc2, tcp}, insts, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom, plain}, []RegisteredService{svc, svc2, tcp}, insts, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
 
 	// server_name 多值:主 FQDN 恒首位,别名按字典序随后。
 	for _, want := range []string{
@@ -158,7 +158,7 @@ func TestRenderNginxConfMultiInstance(t *testing.T) {
 		{ID: "i6", ServiceID: "s1", ServerID: "sv2", Container: "abc-6", Port: 8080, Attached: true}, // 容器实例无宿主端口 → 跳过(死成员)
 	}
 	addrs := map[string]string{"sv1": "10.0.0.1", "sv2": "10.0.0.2"}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, insts, addrs, 3, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, insts, addrs, 3, nil, nil).Text()
 	if !strings.Contains(out, "upstream pw_abc {") {
 		t.Fatalf("应渲染 upstream 块:\n%s", out)
 	}
@@ -194,7 +194,7 @@ func TestRenderNginxConfAllInstancesDetached503(t *testing.T) {
 	dom := Domain{ID: "d1", BaseDomain: "efg.com", HasCert: false}
 	svc := RegisteredService{ID: "s1", Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindContainer, Upstream: "abc-1", UpstreamPort: 8080, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
 	if !strings.Contains(out, "server_name abc.efg.com;") {
 		t.Fatalf("server 块应保留:\n%s", out)
 	}
@@ -214,7 +214,7 @@ func TestRenderNginxConfAddressServiceWithInstances(t *testing.T) {
 	plain := RegisteredService{ID: "s2", Name: "plain", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.9", UpstreamPort: 3001, Enabled: true}
 	insts := []Instance{{ID: "i1", ServiceID: "s1", ServerID: "app1", Container: "", Port: 8080, HostPort: 8080, Attached: true}}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc, plain}, insts, map[string]string{"app1": "10.0.0.7"}, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc, plain}, insts, map[string]string{"app1": "10.0.0.7"}, 0, nil, nil).Text()
 	if !strings.Contains(out, "upstream pw_abc {") || !strings.Contains(out, "server 10.0.0.7:8080 max_fails=2 fail_timeout=10s;") {
 		t.Fatalf("非容器实例应进集群实例池:\n%s", out)
 	}
@@ -236,7 +236,7 @@ func TestRenderNginxConfAddressHTTPSUpstream(t *testing.T) {
 		UpstreamKind: UpstreamKindAddress, Upstream: "https://master.test.mylinkpi.com", UpstreamPort: 443, Enabled: true}
 	plain := RegisteredService{ID: "s2", Name: "plain", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.9", UpstreamPort: 3001, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{https, plain}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{https, plain}, nil, nil, 0, nil, nil).Text()
 	for _, want := range []string{
 		"set $up_pve master.test.mylinkpi.com:443;",
 		"proxy_pass https://$up_pve;",
@@ -269,7 +269,7 @@ func TestRenderNginxConfEdgeHTTPSMixedGroup(t *testing.T) {
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 3000, EdgeHTTPS: true, Enabled: true}
 	direct := RegisteredService{ID: "s2", Name: "app", Path: "/api", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.9", UpstreamPort: 3001, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{force, direct}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{force, direct}, nil, nil, 0, nil, nil).Text()
 	for _, want := range []string{
 		// 80 块:/ 301 跳转;/api 直连(set + proxy_pass)。
 		"location / {\n        return 301 https://$host$request_uri;\n    }",
@@ -298,7 +298,7 @@ func TestRenderNginxConfEdgeHTTPSNoCertFallback(t *testing.T) {
 	dom := Domain{ID: "d1", BaseDomain: "efg.com", HasCert: false}
 	svc := RegisteredService{ID: "s1", Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 3000, EdgeHTTPS: true, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
 	if strings.Contains(out, "listen 443") || strings.Contains(out, "return 301") {
 		t.Fatalf("无证书域不应渲染 443/301:\n%s", out)
 	}
@@ -313,7 +313,7 @@ func TestRenderNginxConfAddressEmptyUpstreamMaintenance(t *testing.T) {
 	dom := Domain{ID: "d1", BaseDomain: "efg.com", HasCert: false}
 	svc := RegisteredService{ID: "s1", Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "", UpstreamPort: 8080, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
 	if !strings.Contains(out, "return 503;") {
 		t.Fatalf("空上游 address 服务应维护态:\n%s", out)
 	}
@@ -322,7 +322,7 @@ func TestRenderNginxConfAddressEmptyUpstreamMaintenance(t *testing.T) {
 	}
 	// 有 attached 实例后恢复正常反代(非容器实例 HostPort=0 继承 Port)。
 	inst := Instance{ID: "i1", ServiceID: "s1", ServerID: "app1", Port: 8080, Attached: true}
-	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, []Instance{inst}, map[string]string{"app1": "10.0.0.7"}, 0, nil, nil).Text()
+	out = renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, []Instance{inst}, map[string]string{"app1": "10.0.0.7"}, 0, nil, nil).Text()
 	if !strings.Contains(out, "server 10.0.0.7:8080 max_fails=2 fail_timeout=10s;") {
 		t.Fatalf("实例上线后应进实例池:\n%s", out)
 	}
@@ -335,14 +335,14 @@ func TestRenderNginxConfIPv6Bracketed(t *testing.T) {
 	svc := RegisteredService{ID: "s1", Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindContainer, Upstream: "web", UpstreamPort: 8080, Enabled: true}
 	inst := Instance{ID: "i1", ServiceID: "s1", ServerID: "sv6", Container: "web", HostPort: 20001, Attached: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, []Instance{inst}, map[string]string{"sv6": "fd00::1"}, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, []Instance{inst}, map[string]string{"sv6": "fd00::1"}, 0, nil, nil).Text()
 	if !strings.Contains(out, "server [fd00::1]:20001 max_fails=2 fail_timeout=10s;") {
 		t.Fatalf("IPv6 实例成员应加方括号:\n%s", out)
 	}
 	// address 形态的 IPv6 上游同样加方括号。
 	v6 := RegisteredService{ID: "s2", Name: "v6", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "fd00::9", UpstreamPort: 3000, Enabled: true}
-	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{v6}, nil, nil, 0, nil, nil).Text()
+	out = renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{v6}, nil, nil, 0, nil, nil).Text()
 	if !strings.Contains(out, "set $up_v6 [fd00::9]:3000;") {
 		t.Fatalf("IPv6 上游应加方括号:\n%s", out)
 	}
@@ -352,7 +352,7 @@ func TestRenderNginxConfHTTPOnlyNoCert(t *testing.T) {
 	dom := Domain{ID: "d1", BaseDomain: "efg.com", HasCert: false}
 	svc := RegisteredService{Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 3000, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
 	if strings.Contains(out, "listen 443") {
 		t.Fatalf("无证书基域不应渲染 443:\n%s", out)
 	}
@@ -372,7 +372,7 @@ func TestRenderNginxConfTCP(t *testing.T) {
 	svc := RegisteredService{Name: "my-db", DomainID: "d1", Protocol: ProtocolTCP,
 		UpstreamKind: UpstreamKindContainer, Upstream: "mysql", UpstreamPort: 3306,
 		TCPListenPort: 13306, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
 	for _, want := range []string{
 		"load_module /usr/lib/nginx/modules/ngx_stream_module.so;",
 		"stream {",
@@ -399,11 +399,11 @@ func TestRenderNginxConfSortedDeterministic(t *testing.T) {
 	}
 	addrs := map[string]string{"sv1": "10.0.0.1", "sv2": "10.0.0.2"}
 	services := []RegisteredService{mk("zeta", "d2"), mk("alpha", "d1")}
-	a := renderNginxConf(nginxConfDir, []Domain{dom1, dom2}, services, insts, addrs, 0, nil, nil).Text()
+	a := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom1, dom2}, services, insts, addrs, 0, nil, nil).Text()
 	// 输入顺序无关:打乱后重渲染结果应逐字节一致。
 	services2 := []RegisteredService{mk("alpha", "d1"), mk("zeta", "d2")}
 	insts2 := []Instance{insts[1], insts[0]}
-	b := renderNginxConf(nginxConfDir, []Domain{dom2, dom1}, services2, insts2, addrs, 0, nil, nil).Text()
+	b := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom2, dom1}, services2, insts2, addrs, 0, nil, nil).Text()
 	if a != b {
 		t.Fatalf("渲染应确定性(输入顺序无关):\n--- a ---\n%s\n--- b ---\n%s", a, b)
 	}
@@ -418,7 +418,7 @@ func TestRenderNginxConfDisabledSkipped(t *testing.T) {
 	dom := Domain{ID: "d1", BaseDomain: "efg.com", HasCert: true}
 	svc := RegisteredService{Name: "abc", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindContainer, Upstream: "web", UpstreamPort: 8080, Enabled: false}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{svc}, nil, nil, 0, nil, nil).Text()
 	if strings.Contains(out, "abc.efg.com") {
 		t.Fatalf("禁用服务不应渲染:\n%s", out)
 	}
@@ -437,7 +437,7 @@ func TestRenderNginxConfPerServiceFiles(t *testing.T) {
 	db := RegisteredService{ID: "s-db", Name: "db", DomainID: "d1", Protocol: ProtocolTCP,
 		UpstreamKind: UpstreamKindContainer, Upstream: "mysql", UpstreamPort: 3306, TCPListenPort: 13306, Enabled: true}
 	inst := Instance{ID: "i1", ServiceID: "s-api", ServerID: "sv1", Container: "app-1", Port: 8080, HostPort: 20001, Attached: true}
-	r := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{web, api, db}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil)
+	r := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{web, api, db}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil)
 
 	if len(r.Files) != 2 {
 		t.Fatalf("应为 2 个文件(http 站点 + tcp 服务),得 %d:%v", len(r.Files), r.Files)
@@ -474,7 +474,7 @@ func TestRenderNginxConfPerServiceFiles(t *testing.T) {
 		t.Fatalf("tcp 文件缺监听/转发:\n%s", r.Files[1].Content)
 	}
 	// 沙箱变体:仅 include 目录不同,服务文件内容一致。
-	test := renderNginxConf(nginxStageDir+"/conf.d", []Domain{dom}, []RegisteredService{web, api, db}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil)
+	test := renderNginxConf(nginxStageDir+"/conf.d", defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{web, api, db}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil)
 	if !strings.Contains(test.Main, "include "+nginxStageDir+"/conf.d/app.efg.com.conf;") {
 		t.Fatalf("沙箱主配置应指向中转 conf.d:\n%s", test.Main)
 	}
@@ -2879,7 +2879,7 @@ func TestRenderNginxConfPathMergeAndStatic(t *testing.T) {
 		UpstreamKind: UpstreamKindContainer, Upstream: "app-1", UpstreamPort: 8080,
 		StripPathPrefix: true, Enabled: true}
 	inst := Instance{ID: "i1", ServiceID: "s-api", ServerID: "sv1", Container: "app-1", Port: 8080, HostPort: 20001, Attached: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{web, api}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{web, api}, []Instance{inst}, map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
 
 	for _, want := range []string{
 		// 同 FQDN 合并:server_name 只出现一次;两个 location 共存。
@@ -2914,7 +2914,7 @@ func TestRenderNginxConfPathKeepPrefix(t *testing.T) {
 		UpstreamKind: UpstreamKindStatic, Enabled: true}
 	api := RegisteredService{ID: "s-api", Name: "app", Path: "/api", DomainID: "d1", Protocol: ProtocolHTTP,
 		UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.9", UpstreamPort: 9000, Enabled: true}
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{admin, api}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{admin, api}, nil, nil, 0, nil, nil).Text()
 
 	for _, want := range []string{
 		"location /admin {",
@@ -3282,7 +3282,7 @@ func TestRenderNginxConfUpstreamBasePath(t *testing.T) {
 		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress,
 		Upstream: "http://10.101.16.33", UpstreamPort: 3100, UpstreamPath: "/test", Enabled: true}
 
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{addr}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{addr}, nil, nil, 0, nil, nil).Text()
 	for _, want := range []string{
 		"location /api {",
 		"rewrite ^(.*)$ /test$1 break;",
@@ -3296,7 +3296,7 @@ func TestRenderNginxConfUpstreamBasePath(t *testing.T) {
 
 	strip := addr
 	strip.StripPathPrefix = true
-	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{strip}, nil, nil, 0, nil, nil).Text()
+	out = renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{strip}, nil, nil, 0, nil, nil).Text()
 	if !strings.Contains(out, "rewrite ^/api(/.*)?$ /test$1 break;") {
 		t.Fatalf("剥离前缀应重写为 基础路径+去前缀路径:\n%s", out)
 	}
@@ -3305,7 +3305,7 @@ func TestRenderNginxConfUpstreamBasePath(t *testing.T) {
 	}
 
 	inst := Instance{ID: "i1", ServiceID: "s1", ServerID: "sv1", Container: "web", Port: 8080, HostPort: 20001, Attached: true}
-	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{addr}, []Instance{inst},
+	out = renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{addr}, []Instance{inst},
 		map[string]string{"sv1": "10.0.0.5"}, 0, nil, nil).Text()
 	if !strings.Contains(out, "rewrite ^(.*)$ /test$1 break;") {
 		t.Fatalf("实例池也应重写基础路径:\n%s", out)
@@ -3355,7 +3355,7 @@ func TestRenderNginxConfDisableBuffering(t *testing.T) {
 		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
 		Enabled: true}
 
-	out := renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{sse, plain}, nil, nil, 0, nil, nil).Text()
+	out := renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{sse, plain}, nil, nil, 0, nil, nil).Text()
 	if strings.Count(out, "proxy_buffering off;") != 1 {
 		t.Fatalf("只有开启免缓冲的 location 应渲染 proxy_buffering off:\n%s", out)
 	}
@@ -3371,7 +3371,7 @@ func TestRenderNginxConfDisableBuffering(t *testing.T) {
 		}
 	}
 
-	out = renderNginxConf(nginxConfDir, []Domain{dom}, []RegisteredService{plain}, nil, nil, 0, nil, nil).Text()
+	out = renderNginxConf(nginxConfDir, defaultClientMaxBodySize, []Domain{dom}, []RegisteredService{plain}, nil, nil, 0, nil, nil).Text()
 	if strings.Contains(out, "proxy_buffering") || strings.Contains(out, "X-Accel-Buffering") {
 		t.Fatalf("默认服务不应改变代理缓冲行为:\n%s", out)
 	}
@@ -3440,4 +3440,124 @@ func TestServiceDisableBuffering(t *testing.T) {
 			t.Fatalf("静态服务 DisableBuffering 应恒为 false:%+v", stStatic)
 		}
 	})
+}
+
+// TestClientMaxBodySizeSettingsAndRender 验证默认 512m、落库归一化、非法值拒绝与 nginx 主配置渲染。
+func TestClientMaxBodySizeSettingsAndRender(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, _ := newTestService(t, st.DB)
+		ctx := context.Background()
+		cur, err := svc.GetSettings(ctx)
+		if err != nil || cur.ClientMaxBodySize != "512m" {
+			t.Fatalf("默认请求体上限应为 512m,got=%+v err=%v", cur, err)
+		}
+		defConf := renderNginxConf(nginxConfDir, "", nil, nil, nil, nil, 0, nil, nil).Main
+		if !strings.Contains(defConf, "client_max_body_size 512m;") {
+			t.Fatalf("空值应兜底渲染 512m:\n%s", defConf)
+		}
+
+		for _, tc := range []struct{ in, want string }{
+			{"2G", "2g"},
+			{"0", "0"},
+			{"1024m", "1024m"},
+			{"", "512m"},
+		} {
+			got, uerr := svc.UpdateSettings(ctx, SettingsUpdate{ClientMaxBodySize: &tc.in})
+			if uerr != nil {
+				t.Fatalf("UpdateSettings(%q) 失败:%v", tc.in, uerr)
+			}
+			if got.ClientMaxBodySize != tc.want {
+				t.Fatalf("UpdateSettings(%q) 归一化应为 %q,得 %q", tc.in, tc.want, got.ClientMaxBodySize)
+			}
+			reload, _ := svc.GetSettings(ctx)
+			if reload.ClientMaxBodySize != tc.want {
+				t.Fatalf("落库重读应为 %q,得 %q", tc.want, reload.ClientMaxBodySize)
+			}
+			conf := renderNginxConf(nginxConfDir, got.ClientMaxBodySize, nil, nil, nil, nil, 0, nil, nil).Main
+			if !strings.Contains(conf, "client_max_body_size "+tc.want+";") {
+				t.Fatalf("渲染应包含 %s 指令:\n%s", tc.want, conf)
+			}
+		}
+
+		for _, bad := range []string{"1m; return 200;", "-1", "0m", "10t", "1 m", "1gb"} {
+			if _, berr := svc.UpdateSettings(ctx, SettingsUpdate{ClientMaxBodySize: &bad}); !errors.Is(berr, ErrInvalidSetting) {
+				t.Fatalf("非法值 %q 应返回 ErrInvalidSetting,得 %v", bad, berr)
+			}
+		}
+		after, _ := svc.GetSettings(ctx)
+		if after.ClientMaxBodySize != "512m" {
+			t.Fatalf("非法更新不应落库,当前 %q", after.ClientMaxBodySize)
+		}
+
+		// 已配置网关主机:改 body 上限应顺带触发一次 apply 收敛,无需再手动点同步。
+		sids := []string{"srv1"}
+		auto, aerr := svc.UpdateSettings(ctx, SettingsUpdate{ServerIDs: &sids, ClientMaxBodySize: strPtr("3g")})
+		if aerr != nil {
+			t.Fatalf("配置网关后修改 body 上限自动 apply 失败:%v", aerr)
+		}
+		if auto.LastApplyAt.IsZero() || auto.ClientMaxBodySize != "3g" {
+			t.Fatalf("自动 apply 后应记录同步时间且值为 3g:%+v", auto)
+		}
+	})
+}
+
+// TestBodyTransferTimeouts 验证三档边界值,以及 http 块联动不覆盖 SSE location 的 3600s。
+func TestBodyTransferTimeouts(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "300s"}, // 空值回落默认 512m
+		{"1m", "60s"},
+		{"64m", "60s"},
+		{"65536k", "60s"},
+		{"65537k", "300s"},
+		{"65m", "300s"},
+		{"512m", "300s"},
+		{"1g", "300s"},
+		{"1024m", "300s"},
+		{"1025m", "600s"},
+		{"2g", "600s"},
+		{"0", "600s"},
+		{"999999g", "600s"}, // 溢出保护 → 最大档
+	}
+	for _, tc := range cases {
+		cb, ps, st := bodyTransferTimeouts(tc.in)
+		if cb != tc.want || ps != tc.want || st != tc.want {
+			t.Fatalf("bodyTransferTimeouts(%q) = (%s,%s,%s), want 全 %s", tc.in, cb, ps, st, tc.want)
+		}
+	}
+
+	dom := Domain{ID: "d1", BaseDomain: "efg.com"}
+	sse := RegisteredService{ID: "s1", Name: "events", DomainID: "d1",
+		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		DisableBuffering: true, Enabled: true}
+	r := renderNginxConf(nginxConfDir, "2g", []Domain{dom}, []RegisteredService{sse}, nil, nil, 0, nil, nil)
+	// http 块全局只出现一次 600s 的 proxy_send_timeout。
+	if strings.Count(r.Main, " client_body_timeout 600s;") != 1 ||
+		strings.Count(r.Main, " send_timeout 600s;") != 1 ||
+		strings.Count(r.Main, " proxy_send_timeout 600s;") != 1 {
+		t.Fatalf("2g 应在 http 块下发 600s 三档超时:\n%s", r.Main)
+	}
+	var locConf string
+	for _, f := range r.Files {
+		if strings.Contains(f.Content, "location / {") {
+			locConf = f.Content
+		}
+	}
+	if locConf == "" {
+		t.Fatalf("缺 SSE 服务 location 文件:%+v", r.Files)
+	}
+	// 抽出 location / { ... } 段断言内部仍是 SSE 3600s,未被 600s 覆盖。
+	start := strings.Index(locConf, "location / {")
+	seg := locConf[start:]
+	if end := strings.Index(seg, "\n    }\n"); end >= 0 {
+		seg = seg[:end]
+	}
+	if !strings.Contains(seg, "proxy_send_timeout 3600s;") || !strings.Contains(seg, "proxy_read_timeout 3600s;") {
+		t.Fatalf("SSE location 应保持 3600s 超时:\n%s", seg)
+	}
+	if strings.Contains(seg, "proxy_send_timeout 600s;") || strings.Contains(seg, "proxy_read_timeout 600s;") {
+		t.Fatalf("SSE location 不应被 body 档位超时覆盖:\n%s", seg)
+	}
 }
