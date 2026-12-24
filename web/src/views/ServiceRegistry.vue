@@ -373,6 +373,7 @@ const svcForm = ref({
   tcpListenPort: 13306,
   stripPathPrefix: false,
   disableBuffering: false,
+  clientMaxBodySize: '',
   peerNodeId: '',
   peerServiceId: '',
 })
@@ -394,6 +395,7 @@ const svcEditForm = ref({
   tcpListenPort: 13306,
   stripPathPrefix: false,
   disableBuffering: false,
+  clientMaxBodySize: '',
   peerNodeId: '',
   peerServiceId: '',
 })
@@ -600,6 +602,7 @@ async function addService(): Promise<void> {
       peerServiceId: isForward ? svcForm.value.peerServiceId : undefined,
       stripPathPrefix: isStatic || isForward ? false : svcForm.value.stripPathPrefix,
       disableBuffering: isStatic || svcForm.value.protocol !== 'http' ? false : svcForm.value.disableBuffering,
+      clientMaxBodySize: isStatic || svcForm.value.protocol !== 'http' ? '' : svcForm.value.clientMaxBodySize.trim(),
       edgeHttps: svcForm.value.protocol === 'http' ? svcForm.value.edgeHttps : undefined,
     })
     showSvcForm.value = false
@@ -767,6 +770,7 @@ function startSvcEdit(s: RegisteredService): void {
     tcpListenPort: s.tcpListenPort || 13306,
     stripPathPrefix: s.stripPathPrefix,
     disableBuffering: s.disableBuffering,
+    clientMaxBodySize: s.clientMaxBodySize || '',
     peerNodeId: s.peerNodeId,
     peerServiceId: s.peerServiceId,
   }
@@ -810,6 +814,7 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
       peerServiceId: isForward ? f.peerServiceId : undefined,
       stripPathPrefix: isStatic || isForward ? false : f.stripPathPrefix,
       disableBuffering: isStatic || f.protocol !== 'http' ? false : f.disableBuffering,
+      clientMaxBodySize: isStatic || f.protocol !== 'http' ? '' : f.clientMaxBodySize.trim(),
       edgeHttps: f.protocol === 'http' ? f.edgeHttps : undefined,
     })
     editingSvcId.value = ''
@@ -1224,6 +1229,16 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
               <span>{{ t('serviceReg.services.disableBuffering') }}</span>
             </label>
             <p class="sreg__hint">{{ t('serviceReg.services.disableBufferingHint') }}</p>
+            <label class="field">
+              <span class="field__lbl">{{ t('serviceReg.services.clientMaxBodySize') }}</span>
+              <input
+                v-model="svcForm.clientMaxBodySize"
+                class="field__in"
+                type="text"
+                :placeholder="t('serviceReg.services.clientMaxBodySizePlaceholder', { def: settings?.clientMaxBodySize || '512m' })"
+              />
+              <span class="sreg__hint">{{ t('serviceReg.services.clientMaxBodySizeHint') }}</span>
+            </label>
           </template>
           <p v-if="svcPreview" class="sreg__preview">
             <NIcon :size="13"><ExternalLink /></NIcon>&nbsp;
@@ -1275,6 +1290,9 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                   </span>
                   <span v-if="s.protocol === 'http' && s.disableBuffering" class="sreg__tag">
                     {{ t('serviceReg.services.noBufferTag') }}
+                  </span>
+                  <span v-if="s.protocol === 'http' && s.clientMaxBodySize" class="sreg__tag">
+                    {{ t('serviceReg.services.bodySizeTag', { v: s.clientMaxBodySize }) }}
                   </span>
                   <span v-if="hasInstancePool(s)" class="sreg__tag">
                     {{ t('serviceReg.instances.count', { n: instanceCount(s) }) }}
@@ -1498,6 +1516,16 @@ async function saveSvcEdit(s: RegisteredService): Promise<void> {
                   <span>{{ t('serviceReg.services.disableBuffering') }}</span>
                 </label>
                 <p class="sreg__hint">{{ t('serviceReg.services.disableBufferingHint') }}</p>
+                <label class="field sreg__svc-body-size">
+                  <span class="field__lbl">{{ t('serviceReg.services.clientMaxBodySize') }}</span>
+                  <input
+                    v-model="svcEditForm.clientMaxBodySize"
+                    class="field__in"
+                    type="text"
+                    :placeholder="t('serviceReg.services.clientMaxBodySizePlaceholder', { def: settings?.clientMaxBodySize || '512m' })"
+                  />
+                  <span class="sreg__hint">{{ t('serviceReg.services.clientMaxBodySizeHint') }}</span>
+                </label>
               </template>
               <p v-if="svcEditPreview(s)" class="sreg__preview">
                 <NIcon :size="13"><ExternalLink /></NIcon>&nbsp;

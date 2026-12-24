@@ -850,3 +850,65 @@ func TestServiceRegClientMaxBodySizeAPI(t *testing.T) {
 		t.Fatal("非法 clientMaxBodySize 不应返回 200")
 	}
 }
+
+// TestServiceRegServiceClientMaxBodySizeAPI 服务级最大请求体创建、列表回显与 PUT 置空恢复默认。
+func TestServiceRegServiceClientMaxBodySizeAPI(t *testing.T) {
+	srv, _, _ := setupServiceRegServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	resp := doJSON(t, client, http.MethodPost, srv.URL+"/api/servicereg/domains", csrf, `{"baseDomain":"up.example.com"}`)
+	var dom struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&dom)
+	resp.Body.Close()
+
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/servicereg/services", csrf,
+		`{"domainId":"`+dom.ID+`","name":"upload","protocol":"http","upstreamKind":"address","upstream":"10.0.0.5","upstreamPort":8080,"clientMaxBodySize":"2g"}`)
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("创建服务级 body 上限服务:%d %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+
+	readVal := func() string {
+		t.Helper()
+		r := doJSON(t, client, http.MethodGet, srv.URL+"/api/servicereg/services", "", "")
+		defer r.Body.Close()
+		var list struct {
+			Items []struct {
+				ID                string `json:"id"`
+				ClientMaxBodySize string `json:"clientMaxBodySize"`
+			} `json:"items"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&list)
+		for _, it := range list.Items {
+			if it.ID == created.ID {
+				return it.ClientMaxBodySize
+			}
+		}
+		t.Fatalf("列表未找到 %s", created.ID)
+		return ""
+	}
+	if got := readVal(); got != "2g" {
+		t.Fatalf("列表应回显 clientMaxBodySize=2g,得 %q", got)
+	}
+
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/servicereg/services/"+created.ID, csrf, `{"clientMaxBodySize":""}`)
+	resp.Body.Close()
+	if got := readVal(); got != "" {
+		t.Fatalf("PUT 置空后应恢复跟随网关(''),得 %q", got)
+	}
+
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/servicereg/services", csrf,
+		`{"domainId":"`+dom.ID+`","name":"bad","protocol":"http","upstreamKind":"address","upstream":"10.0.0.5","upstreamPort":8080,"clientMaxBodySize":"1m; bad"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法服务级 body 上限应 400,得 %d", resp.StatusCode)
+	}
+}

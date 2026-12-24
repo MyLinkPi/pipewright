@@ -689,6 +689,17 @@ func writeProxyLocation(b *strings.Builder, indent string, svc RegisteredService
 	} else {
 		b.WriteString(indent + "    proxy_set_header Connection $connection_upgrade_addr;\n")
 	}
+	if v := strings.ToLower(strings.TrimSpace(svc.ClientMaxBodySize)); v != "" {
+		// 服务级最大请求体覆盖(http 块 client_max_body_size 的继承由 location 同名指令覆盖)。
+		// 传输超时同步按服务级档位下发;SSE 免缓冲已有 3600s proxy_send_timeout 时不重复写。
+		cbT, psT, sT := bodyTransferTimeouts(v)
+		b.WriteString(indent + "    client_max_body_size " + v + ";\n")
+		b.WriteString(indent + "    client_body_timeout " + cbT + ";\n")
+		b.WriteString(indent + "    send_timeout " + sT + ";\n")
+		if !svc.DisableBuffering {
+			b.WriteString(indent + "    proxy_send_timeout " + psT + ";\n")
+		}
+	}
 	if svc.DisableBuffering {
 		b.WriteString(indent + "    proxy_buffering off;\n")
 		b.WriteString(indent + "    proxy_read_timeout 3600s;\n")

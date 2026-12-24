@@ -70,6 +70,7 @@ function makeService(): RegisteredService {
     peerServiceId: '',
     stripPathPrefix: false,
     disableBuffering: true,
+    clientMaxBodySize: '2g',
     edgeHttps: false,
     enabled: true,
     instanceCount: 0,
@@ -101,6 +102,7 @@ describe('ServiceRegistry — 页面挂载与端口跟随', () => {
     expect(w.text()).not.toContain('无法加载服务注册数据')
     expect(w.text()).toContain('events.efg.com')
     expect(w.text()).toContain('免缓冲')
+    expect(w.text()).toContain('请求体 2g')
 
     const editBtn = w.find('li.sreg__svc').findAll('button').find((b) => b.text().trim() === '编辑')
     expect(editBtn).toBeTruthy()
@@ -114,6 +116,12 @@ describe('ServiceRegistry — 页面挂载与端口跟随', () => {
     expect(nobufLabel).toBeTruthy()
     const checkbox = nobufLabel!.find('input[type="checkbox"]')
     expect((checkbox.element as HTMLInputElement).checked).toBe(true)
+
+    const bodySizeInput = editForm.find('input[placeholder*="跟随网关默认"]')
+    expect(bodySizeInput.exists()).toBe(true)
+    expect((bodySizeInput.element as HTMLInputElement).value).toBe('2g')
+    await bodySizeInput.setValue('3g')
+    expect((bodySizeInput.element as HTMLInputElement).value).toBe('3g')
 
     // 地址上游端口自动跟随(此前 watch 在 svcEditForm 声明前同步求值导致 TDZ)。
     const addrInput = editForm.find('input[placeholder*="http://10.0.0.5"]')

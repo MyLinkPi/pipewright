@@ -85,6 +85,8 @@ export interface RegisteredService {
   stripPathPrefix: boolean
   /** 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效,static/tcp 恒 false)。 */
   disableBuffering: boolean
+  /** 服务级最大请求体覆盖('' = 跟随网关默认;仅 http 反代有效,如 512m / 2g / 0)。 */
+  clientMaxBodySize: string
   /** 对外协议:false = 80 直连;true = 443 服务 + 80 该 path 301(仅 http 协议;需基域证书)。 */
   edgeHttps: boolean
   enabled: boolean
@@ -236,6 +238,8 @@ export interface ServiceCreateInput {
   stripPathPrefix?: boolean
   /** 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效)。 */
   disableBuffering?: boolean
+  /** 服务级最大请求体覆盖('' / 缺省 = 跟随网关默认)。 */
+  clientMaxBodySize?: string
   /** 对外协议选 HTTPS(true = 443 服务 + 80 该 path 301;缺省 = 基域证书状态)。 */
   edgeHttps?: boolean
 }
@@ -256,6 +260,8 @@ export interface ServiceUpdateInput {
   stripPathPrefix?: boolean
   /** 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效)。 */
   disableBuffering?: boolean
+  /** 服务级最大请求体覆盖('' / 缺省 = 跟随网关默认)。 */
+  clientMaxBodySize?: string
   /** 对外协议选 HTTPS(true = 443 服务 + 80 该 path 301;缺省保持原值)。 */
   edgeHttps?: boolean
 }

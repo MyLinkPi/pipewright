@@ -123,6 +123,8 @@ type serviceRegServiceDTO struct {
 	StripPathPrefix bool `json:"stripPathPrefix"`
 	// DisableBuffering 忽略代理缓冲(SSE/流式上游即时下发;仅 http 反代有效)。
 	DisableBuffering bool `json:"disableBuffering"`
+	// ClientMaxBodySize 服务级最大请求体覆盖('' = 跟随网关默认;如 512m / 2g / 0)。
+	ClientMaxBodySize string `json:"clientMaxBodySize"`
 	// EdgeHTTPS 是对外协议选择(false = 80 直连;true = 443 服务 + 80 该 path 301)。
 	EdgeHTTPS     bool   `json:"edgeHttps"`
 	Enabled       bool   `json:"enabled"`
@@ -138,13 +140,14 @@ func toServiceRegServiceDTO(s servicereg.ServiceWithDomain) serviceRegServiceDTO
 		Path: s.Path, Protocol: s.Protocol, UpstreamKind: s.UpstreamKind,
 		Upstream: s.Upstream, UpstreamPort: s.UpstreamPort, UpstreamPath: s.UpstreamPath, TCPListenPort: s.TCPListenPort,
 		PeerNodeID: s.PeerNodeID, PeerServiceID: s.PeerServiceID,
-		StripPathPrefix:  s.StripPathPrefix,
-		DisableBuffering: s.DisableBuffering,
-		EdgeHTTPS:        s.EdgeHTTPS,
-		Enabled:          s.Enabled,
-		InstanceCount:    s.InstanceCount,
-		CreatedAt:        s.CreatedAt.UTC().Format(time.RFC3339),
-		UpdatedAt:        s.UpdatedAt.UTC().Format(time.RFC3339),
+		StripPathPrefix:   s.StripPathPrefix,
+		DisableBuffering:  s.DisableBuffering,
+		ClientMaxBodySize: s.ClientMaxBodySize,
+		EdgeHTTPS:         s.EdgeHTTPS,
+		Enabled:           s.Enabled,
+		InstanceCount:     s.InstanceCount,
+		CreatedAt:         s.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:         s.UpdatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -250,6 +253,8 @@ func writeServiceRegError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "forward_service", "转发服务不支持实例等本地上游操作(成员来自对端服务目录)")
 	case errors.Is(err, servicereg.ErrInvalidPort):
 		writeError(w, http.StatusBadRequest, "invalid_service_reg", "端口必须在 1..65535 之间")
+	case errors.Is(err, servicereg.ErrInvalidBodySize):
+		writeError(w, http.StatusBadRequest, "invalid_service_reg", "最大请求体格式非法:填 0(不限)或正整数加 k/m/g 后缀(如 512m、2g),留空跟随网关默认")
 	case errors.Is(err, servicereg.ErrInstanceTaken):
 		writeError(w, http.StatusConflict, "instance_taken", "该服务下此实例容器名已被占用")
 	case errors.Is(err, servicereg.ErrInvalidInstance):
@@ -571,21 +576,22 @@ func aliasesOrEmpty(in []string) []string {
 
 // serviceRegServiceRequest 是创建/更新服务的请求体字段(创建时全量,更新时缺省保持)。
 type serviceRegServiceRequest struct {
-	DomainID         *string   `json:"domainId"`
-	Name             *string   `json:"name"`
-	Aliases          *[]string `json:"aliases"`
-	Path             *string   `json:"path"`
-	Protocol         *string   `json:"protocol"`
-	UpstreamKind     *string   `json:"upstreamKind"`
-	Upstream         *string   `json:"upstream"`
-	UpstreamPort     *int      `json:"upstreamPort"`
-	UpstreamPath     *string   `json:"upstreamPath"`
-	TCPListenPort    *int      `json:"tcpListenPort"`
-	PeerNodeID       *string   `json:"peerNodeId"`
-	PeerServiceID    *string   `json:"peerServiceId"`
-	StripPathPrefix  *bool     `json:"stripPathPrefix"`
-	DisableBuffering *bool     `json:"disableBuffering"`
-	EdgeHTTPS        *bool     `json:"edgeHttps"`
+	DomainID          *string   `json:"domainId"`
+	Name              *string   `json:"name"`
+	Aliases           *[]string `json:"aliases"`
+	Path              *string   `json:"path"`
+	Protocol          *string   `json:"protocol"`
+	UpstreamKind      *string   `json:"upstreamKind"`
+	Upstream          *string   `json:"upstream"`
+	UpstreamPort      *int      `json:"upstreamPort"`
+	UpstreamPath      *string   `json:"upstreamPath"`
+	TCPListenPort     *int      `json:"tcpListenPort"`
+	PeerNodeID        *string   `json:"peerNodeId"`
+	PeerServiceID     *string   `json:"peerServiceId"`
+	StripPathPrefix   *bool     `json:"stripPathPrefix"`
+	DisableBuffering  *bool     `json:"disableBuffering"`
+	ClientMaxBodySize *string   `json:"clientMaxBodySize"`
+	EdgeHTTPS         *bool     `json:"edgeHttps"`
 }
 
 // serviceRegUpstreamKind 归一化请求的上游形态(缺省 = container)。
@@ -643,6 +649,9 @@ func (req serviceRegServiceRequest) toCreateServiceInput() (servicereg.CreateSer
 	}
 	if req.DisableBuffering != nil {
 		in.DisableBuffering = *req.DisableBuffering
+	}
+	if req.ClientMaxBodySize != nil {
+		in.ClientMaxBodySize = *req.ClientMaxBodySize
 	}
 	// 对外协议:指针直传(nil = 缺省 → 领域层取基域证书状态,与旧版行为一致)。
 	in.EdgeHTTPS = req.EdgeHTTPS
@@ -769,6 +778,9 @@ func makeUpdateServiceRegServiceHandler(svc servicereg.Service, aud audit.Record
 		}
 		if req.DisableBuffering != nil {
 			in.DisableBuffering = req.DisableBuffering
+		}
+		if req.ClientMaxBodySize != nil {
+			in.ClientMaxBodySize = req.ClientMaxBodySize
 		}
 		if req.EdgeHTTPS != nil {
 			in.EdgeHTTPS = req.EdgeHTTPS

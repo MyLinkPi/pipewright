@@ -3561,3 +3561,104 @@ func TestBodyTransferTimeouts(t *testing.T) {
 		t.Fatalf("SSE location 不应被 body 档位超时覆盖:\n%s", seg)
 	}
 }
+
+// TestRenderNginxConfServiceClientMaxBodySize 服务级 location 覆盖全局 client_max_body_size;
+// 与 SSE 免缓冲同时开启时不重复写 proxy_send_timeout。
+func TestRenderNginxConfServiceClientMaxBodySize(t *testing.T) {
+	dom := Domain{ID: "d1", BaseDomain: "efg.com"}
+	sseBig := RegisteredService{ID: "s1", Name: "events", DomainID: "d1", Path: "/events",
+		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		DisableBuffering: true, ClientMaxBodySize: "2g", Enabled: true}
+	inherit := RegisteredService{ID: "s2", Name: "api", DomainID: "d1", Path: "/api",
+		Protocol: ProtocolHTTP, UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		ClientMaxBodySize: "1g", Enabled: true}
+	r := renderNginxConf(nginxConfDir, "512m", []Domain{dom}, []RegisteredService{sseBig, inherit}, nil, nil, 0, nil, nil)
+
+	// http 块仍是网关默认 512m。
+	if !strings.Contains(r.Main, " client_max_body_size 512m;") {
+		t.Fatalf("http 块应保留网关默认 512m:\n%s", r.Main)
+	}
+	var eventsConf, apiConf string
+	for _, f := range r.Files {
+		if strings.Contains(f.Content, "location /events {") {
+			eventsConf = f.Content
+		}
+		if strings.Contains(f.Content, "location /api {") {
+			apiConf = f.Content
+		}
+	}
+	for name, conf := range map[string]string{"events": eventsConf, "api": apiConf} {
+		if conf == "" {
+			t.Fatalf("缺 %s location 配置", name)
+		}
+	}
+	// events location:2g + 600s client_body_timeout,同时 proxy_send_timeout 只有一条 3600s(无重复指令)。
+	for _, want := range []string{"client_max_body_size 2g;", "client_body_timeout 600s;", "send_timeout 600s;", "proxy_send_timeout 3600s;"} {
+		if !strings.Contains(eventsConf, want) {
+			t.Fatalf("events location 缺 %q:\n%s", want, eventsConf)
+		}
+	}
+	if strings.Count(eventsConf, "proxy_send_timeout ") != 1 {
+		t.Fatalf("非证书域只有 1 个 location,proxy_send_timeout 应恰好 1 条(3600s),不能重复:\n%s", eventsConf)
+	}
+	if !strings.Contains(apiConf, "client_max_body_size 1g;") || strings.Contains(apiConf, "client_max_body_size 512m;") {
+		t.Fatalf("/api 应被服务级 1g 覆盖而不是 512m:\n%s", apiConf)
+	}
+}
+
+// TestServiceClientMaxBodySize 服务级覆盖的落库/继承语义/非法拒绝与形态归一化。
+func TestServiceClientMaxBodySize(t *testing.T) {
+	storetest.ForEachDialect(t, func(t *testing.T, st *store.Store) {
+		svc, _ := newTestService(t, st.DB)
+		ctx := context.Background()
+		dom, err := svc.CreateDomain(ctx, "up.example.com")
+		if err != nil {
+			t.Fatalf("注册基域:%v", err)
+		}
+		rs, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "upload", Path: "/up", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+			ClientMaxBodySize: " 2G ",
+		})
+		if err != nil || rs.ClientMaxBodySize != "2g" {
+			t.Fatalf("创建应归一化为 2g,got=%q err=%v", rs.ClientMaxBodySize, err)
+		}
+		got, err := NewStore(st.DB).getService(ctx, rs.ID)
+		if err != nil || got.ClientMaxBodySize != "2g" {
+			t.Fatalf("落库读取应为 2g,got=%q err=%v", got.ClientMaxBodySize, err)
+		}
+		swd, err := NewStore(st.DB).listServicesWithDomain(ctx)
+		if err != nil || len(swd) != 1 || swd[0].ClientMaxBodySize != "2g" {
+			t.Fatalf("WithDomain 列表应带出 2g,swd=%+v err=%v", swd, err)
+		}
+
+		// ensure 不带该字段 → 保留人工服务级覆盖。
+		ens, err := svc.EnsureService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "upload", Path: "/up", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindAddress, Upstream: "10.0.0.5", UpstreamPort: 8080,
+		})
+		if err != nil || ens.ClientMaxBodySize != "2g" {
+			t.Fatalf("ensure 不应冲掉服务级 ClientMaxBodySize,ens=%+v err=%v", ens, err)
+		}
+
+		// 非法值拒绝;空串恢复跟随网关('')。
+		bad := "1m; break"
+		if _, uerr := svc.UpdateService(ctx, rs.ID, UpdateServiceInput{ClientMaxBodySize: &bad}); !errors.Is(uerr, ErrInvalidBodySize) {
+			t.Fatalf("非法值应报 ErrInvalidBodySize,得 %v", uerr)
+		}
+		empty := ""
+		cleared, uerr := svc.UpdateService(ctx, rs.ID, UpdateServiceInput{ClientMaxBodySize: &empty})
+		if uerr != nil || cleared.ClientMaxBodySize != "" {
+			t.Fatalf("置空应回到跟随网关,got=%q err=%v", cleared.ClientMaxBodySize, uerr)
+		}
+
+		// 静态服务恒空。
+		stSvc, err := svc.CreateService(ctx, CreateServiceInput{
+			DomainID: dom.ID, Name: "static1", Protocol: ProtocolHTTP,
+			UpstreamKind: UpstreamKindStatic, ClientMaxBodySize: "3g",
+		})
+		if err != nil || stSvc.ClientMaxBodySize != "" {
+			t.Fatalf("静态服务 ClientMaxBodySize 应恒空,got=%q err=%v", stSvc.ClientMaxBodySize, err)
+		}
+	})
+}
