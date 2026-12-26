@@ -11,6 +11,7 @@
  * GET    /api/certmgmt/certs/{id}            → Cert
  * PUT    /api/certmgmt/certs/{id}            → Cert               (CSRF;手动导入证书上传新证书原位替换)
  * POST   /api/certmgmt/certs/{id}/renew      → Cert               (CSRF;acme 异步重签 / manual 同步重新下发;可选 {keyType} 切换加密算法重新申请)
+ * POST   /api/certmgmt/certs/{id}/domains    → Cert               (CSRF;acme 追加附加域名 = 单域名升级双域名,异步按新 SAN 集全新重签,id 不变)
  * POST   /api/certmgmt/certs/{id}/auto-renew → Cert               (CSRF)
  * DELETE /api/certmgmt/certs/{id}            → { ok }             (CSRF)
  * GET    /api/certmgmt/engine                → CertEngine
@@ -100,6 +101,10 @@ export interface CertRenewInput {
 
 export const renewCert = (id: string, input?: CertRenewInput): Promise<Cert> =>
   http.post(`/api/certmgmt/certs/${encodeURIComponent(id)}/renew`, input?.keyType ? input : undefined)
+
+/** 追加附加域名(仅 acme;单域名 → 双域名升级):证书 id 与既有引用不变,异步按新 SAN 集全新重签。 */
+export const addCertDomains = (id: string, domains: string[]): Promise<Cert> =>
+  http.post(`/api/certmgmt/certs/${encodeURIComponent(id)}/domains`, { domains })
 
 export const deleteCert = (id: string): Promise<{ ok: boolean }> =>
   http.delete(`/api/certmgmt/certs/${encodeURIComponent(id)}`)

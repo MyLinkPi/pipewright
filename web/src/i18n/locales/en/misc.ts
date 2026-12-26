@@ -28,6 +28,7 @@ export default {
     verbApply: 'Applied',
     verbImport: 'Imported',
     verbRenew: 'Renewed',
+    verbUpgrade: 'Upgraded',
     verbVerify: 'Verified',
     verbEnable: 'Enabled',
     verbDisable: 'Disabled',

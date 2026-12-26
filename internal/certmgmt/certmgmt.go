@@ -112,6 +112,10 @@ var (
 	ErrInvalidCert = errors.New("certmgmt: invalid certificate or key")
 	// ErrNotManual 表示非导入证书(acme 签发)试图手动上传替换。
 	ErrNotManual = errors.New("certmgmt: only manually imported certificates can be replaced by upload")
+	// ErrNotACME 表示非 acme.sh 签发证书试图追加域名升级(导入证书请上传含所需域名的新证书)。
+	ErrNotACME = errors.New("certmgmt: only acme.sh issued certificates support adding domains")
+	// ErrNoNewDomains 表示追加域名列表整形后为空(全部与现有域名重复或空白)。
+	ErrNoNewDomains = errors.New("certmgmt: no new domains to add")
 	// ErrBusy 表示该证书已有签发/续期在进行中。
 	ErrBusy = errors.New("certmgmt: operation already in progress")
 	// ErrCertInUse 表示证书正被平台 HTTPS 使用(删除前须先在设置中更换或关闭)。
@@ -244,6 +248,10 @@ type Service interface {
 	// Renew 立即续期(acme:--force 重签;keyType 非空且与现值不同 → 先切换加密算法再
 	// 全新签发;manual:按密文重新下发网关,同步执行,keyType 忽略),异步执行,立即返回。
 	Renew(ctx context.Context, id, keyType string) (*Certificate, error)
+	// AddDomains 给既有 acme 证书追加附加域名(单域名 → 双域名升级;id 与既有引用不变):
+	// 校验(格式/根区覆盖/SAN 上限/去重)→ 落库合并后的目标域名集 → 异步按新 SAN 集全新
+	// 签发并原位替换。非 acme → ErrNotACME;追加列表整形后为空 → ErrNoNewDomains。
+	AddDomains(ctx context.Context, id string, addDomains []string) (*Certificate, error)
 	// Delete 删除证书(acme 先 acme.sh --remove 停续期;正被某基域使用(内容一致)则清空该基域)。
 	Delete(ctx context.Context, id string) error
 	// SetAutoRenew 开/关自动续期。
@@ -542,6 +550,72 @@ func (s *service) Renew(ctx context.Context, id, keyType string) (*Certificate, 
 	return s.store.get(ctx, id)
 }
 
+// ---------- 追加域名(单域名 → 双域名升级) ----------
+
+// AddDomains 给既有 acme 证书追加附加域名(单域名 → 双域名升级):证书 id 与既有引用
+// (平台 HTTPS / 部署目标 / 基域)不变,主域不动。目标域名集落库后异步签发;签发协程按
+// 「库内证书 SAN ≠ 目标域名集」全新签发(续期走的 acme home 里持久化的是旧域名配置,
+// 追加了域名绝不能走续期)。签发失败则现有证书继续生效,之后的续期仍按该判定重试,直到
+// 成功 —— 与切换加密算法同构。
+func (s *service) AddDomains(ctx context.Context, id string, addDomains []string) (*Certificate, error) {
+	c, err := s.store.get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if c.Source != SourceACME {
+		return nil, ErrNotACME
+	}
+	if c.DNSProviderID == "" || s.dns == nil {
+		return nil, ErrNoDNSProvider
+	}
+	// 整形追加域名:小写去空白去重,剔除与现有 SAN(含主域)重复项。
+	existing := make(map[string]struct{}, len(c.Domains)+len(addDomains))
+	for _, d := range c.Domains {
+		existing[d] = struct{}{}
+	}
+	add := make([]string, 0, len(addDomains))
+	for _, d := range addDomains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" {
+			continue
+		}
+		if _, dup := existing[d]; dup {
+			continue
+		}
+		existing[d] = struct{}{}
+		add = append(add, d)
+	}
+	if len(add) == 0 {
+		return nil, ErrNoNewDomains
+	}
+	if len(c.Domains)+len(add) > maxDomains {
+		return nil, ErrTooManyDomains
+	}
+	for _, d := range add {
+		if err := validateDomainName(d); err != nil {
+			return nil, err
+		}
+	}
+	// DNS-01 挑战只对新增域名查根区覆盖(既有域名签发时已通过)。
+	if err := s.validateZoneCoverage(ctx, c.DNSProviderID, add); err != nil {
+		return nil, err
+	}
+	next := append(append([]string{}, c.Domains...), add...)
+	// 原子占位 → 落库目标域名集 → 异步签发(同切换算法模式:被拒的请求绝不留下半截改动,
+	// 落库失败则释放占位,不让证书卡成「进行中」)。
+	if !s.inflightAdd(id) {
+		return nil, ErrBusy
+	}
+	if err := s.store.setDomains(ctx, id, next); err != nil {
+		s.inflightRemove(id)
+		return nil, err
+	}
+	s.startAsync(id, "追加域名重新申请中…", func(ctx context.Context) error {
+		return s.issueCert(ctx, id)
+	})
+	return s.store.get(ctx, id)
+}
+
 // ---------- 删除 / 自动续期开关 ----------
 
 func (s *service) Delete(ctx context.Context, id string) error {
@@ -656,8 +730,9 @@ func (s *service) issueCert(ctx context.Context, id string) error {
 	if s.vault == nil {
 		return target.ErrVaultUnconfigured
 	}
-	// 库内证书现用算法(空 = 尚无证书):与目标算法不同 = 本次是切换加密算法,全新签发。
-	prev := s.storedKeyType(ctx, id)
+	// 库内证书实况(算法 + SAN;has=false = 尚无证书):与库列目标值不一致 = 本次是切换
+	// 加密算法或追加域名(升级双域名),全新签发。
+	prev := s.storedFacts(ctx, id)
 	pt, apiID, secret, ok, err := s.dns.Resolve(ctx, c.DNSProviderID)
 	if err != nil {
 		return switchFail(prev, c, err)
@@ -678,10 +753,10 @@ func (s *service) issueCert(ctx context.Context, id string) error {
 	return s.ingestIssued(ctx, c, prev)
 }
 
-// ingestIssued 读回本地签发产物并入库:校验配对与算法 → 密文落库(issued)→ 同步网关 /
-// 平台 HTTPS / 部署目标。prev 是本次执行前库内证书的算法(空 = 此前无证书):非空且 ≠
-// 目标算法 = 本次是切换加密算法。
-func (s *service) ingestIssued(ctx context.Context, c *Certificate, prev string) error {
+// ingestIssued 读回本地签发产物并入库:校验配对/算法/域名集 → 密文落库(issued)→ 同步
+// 网关 / 平台 HTTPS / 部署目标。prev 是本次执行前库内证书的实况(算法 + SAN;has=false =
+// 此前无证书):与目标值不一致 = 本次是切换加密算法或追加域名(升级双域名)。
+func (s *service) ingestIssued(ctx context.Context, c *Certificate, prev storedFacts) error {
 	certPEM, keyPEM, err := s.readBackCert(c.PrimaryDomain, c.KeyType)
 	if err != nil {
 		return switchFail(prev, c, err)
@@ -696,6 +771,12 @@ func (s *service) ingestIssued(ctx context.Context, c *Certificate, prev string)
 		return switchFail(prev, c, fmt.Errorf("%w:acme.sh 产物算法与目标不符(目标 %s,实际 %s)",
 			ErrReadBack, c.KeyType, keyTypeOrUnknown(got)))
 	}
+	// 读回的证书必须就是目标域名集:残留旧产物(同算法、旧 SAN)时上方算法校验拦不住,
+	// 绝不当成新签发入库(否则 domains 列与实际证书不符,升级双域名会假成功)。
+	if got := lowerUnique(leaf.DNSNames); !sameDomainSet(got, c.Domains) {
+		return switchFail(prev, c, fmt.Errorf("%w:acme.sh 产物域名与目标不符(目标 %s)",
+			ErrReadBack, strings.Join(c.Domains, ",")))
+	}
 	meta := leafMeta(leaf)
 	sealedCert, err := s.vault.SealSecret([]byte(certPEM))
 	if err != nil {
@@ -706,9 +787,12 @@ func (s *service) ingestIssued(ctx context.Context, c *Certificate, prev string)
 		return switchFail(prev, c, err)
 	}
 	detail := "签发成功"
+	added := subtractDomains(c.Domains, prev.domains)
 	switch {
-	case prev != "" && prev != c.KeyType:
-		detail = fmt.Sprintf("已切换加密算法(%s → %s)并重新签发", prev, c.KeyType)
+	case prev.keyType != "" && prev.keyType != c.KeyType:
+		detail = fmt.Sprintf("已切换加密算法(%s → %s)并重新签发", prev.keyType, c.KeyType)
+	case prev.has && len(added) > 0:
+		detail = fmt.Sprintf("已追加域名(%s)并重新签发", strings.Join(added, "、"))
 	case !c.LastIssuedAt.IsZero():
 		detail = "续期成功"
 	}
@@ -730,12 +814,16 @@ func (s *service) ingestIssued(ctx context.Context, c *Certificate, prev string)
 	return nil
 }
 
-// switchFail 给切换加密算法过程中的失败包一层人话:现有证书仍在生效(非切换场景原样返回)。
-func switchFail(prev string, c *Certificate, err error) error {
-	if prev == "" || prev == c.KeyType {
-		return err
+// switchFail 给「原位变更」(切换加密算法 / 追加域名升级双域名)过程中的失败包一层人话:
+// 现有证书仍在生效(非变更场景原样返回)。
+func switchFail(prev storedFacts, c *Certificate, err error) error {
+	switch {
+	case prev.keyType != "" && prev.keyType != c.KeyType:
+		return fmt.Errorf("切换加密算法(%s → %s)未成功,现有证书继续生效:%w", prev.keyType, c.KeyType, err)
+	case prev.has && len(subtractDomains(c.Domains, prev.domains)) > 0:
+		return fmt.Errorf("追加域名未成功,现有证书继续生效:%w", err)
 	}
-	return fmt.Errorf("切换加密算法(%s → %s)未成功,现有证书继续生效:%w", prev, c.KeyType, err)
+	return err
 }
 
 // syncGateway 把证书下发给所有被覆盖的网关基域(解密 → sink.UploadCert,其内部 apply+reload)。
@@ -858,6 +946,41 @@ func domainCoversAny(sans []string, base string) bool {
 		}
 	}
 	return false
+}
+
+// sameDomainSet 报告两个域名集是否为同一集合(顺序无关;双方均为空集视为相同)。
+func sameDomainSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(a))
+	for _, d := range a {
+		seen[d] = struct{}{}
+	}
+	for _, d := range b {
+		if _, ok := seen[d]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// subtractDomains 返回 a 中不在 b 里的域名(保序;追加域名场景求「本次新增的域名」)。
+func subtractDomains(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]struct{}, len(b))
+	for _, d := range b {
+		seen[d] = struct{}{}
+	}
+	out := make([]string, 0, len(a))
+	for _, d := range a {
+		if _, ok := seen[d]; !ok {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // clearOwningDomains 删除证书时,清空所有「当前证书内容 == 本证书」的基域(best-effort)。
@@ -1263,20 +1386,32 @@ func keyTypeOrUnknown(keyType string) string {
 	return keyType
 }
 
-// storedKeyType 返回库内密文证书实际使用的密钥类型(空串 = 无密文 / 解密失败 / 无法归类)。
-func (s *service) storedKeyType(ctx context.Context, id string) string {
+// storedFacts 是库内密文证书的实况快照:签发/续期判据是「库列(key_type/domains)为目标
+// 值,密文证书为实况」,两者不一致(切换加密算法、追加域名)即全新签发。
+type storedFacts struct {
+	has     bool     // 库内是否已有密文证书
+	keyType string   // 实际密钥类型(无法归类 = 空串)
+	domains []string // 实际 SAN 集(小写去重)
+}
+
+// storedFacts 读取库内密文证书的实况(无密文 / 解密失败 / 解析失败时 has=false)。
+func (s *service) storedFacts(ctx context.Context, id string) storedFacts {
 	if s.vault == nil {
-		return ""
+		return storedFacts{}
 	}
 	sealed, _, ok, err := s.store.getSealed(ctx, id)
 	if err != nil || !ok {
-		return ""
+		return storedFacts{}
 	}
 	certPEM, err := s.vault.OpenSecret(sealed)
 	if err != nil {
-		return ""
+		return storedFacts{}
 	}
-	return keyTypeOfLeaf(leafFromPEM(string(certPEM)))
+	leaf := leafFromPEM(string(certPEM))
+	if leaf == nil {
+		return storedFacts{}
+	}
+	return storedFacts{has: true, keyType: keyTypeOfLeaf(leaf), domains: lowerUnique(leaf.DNSNames)}
 }
 
 // leafMeta 提取叶子证书元数据(subject/issuer CN 优先,有效期 UTC)。

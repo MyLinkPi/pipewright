@@ -29,6 +29,7 @@ export default {
     verbApply: '应用',
     verbImport: '导入',
     verbRenew: '续期',
+    verbUpgrade: '升级',
     verbVerify: '验证',
     verbEnable: '启用',
     verbDisable: '停用',

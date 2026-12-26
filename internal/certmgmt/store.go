@@ -239,6 +239,22 @@ func (s *Store) setKeyType(ctx context.Context, id, keyType string) error {
 	return nil
 }
 
+// setDomains 更新目标域名集(追加域名/升级双域名;行不存在 → ErrNotFound)。与 setKeyType
+// 同一手法:domains 列是期望状态,签发协程见「库内证书 SAN ≠ 目标域名集」即全新签发;
+// 若签发失败,库内旧证书继续生效,之后的续期仍按该判定重试升级,直到成功。
+func (s *Store) setDomains(ctx context.Context, id string, domains []string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE certificates SET domains = ?, updated_at = ? WHERE id = ?`,
+		joinDomains(domains), time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("certmgmt: set domains: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // delete 删除证书行;不存在 → ErrNotFound。
 func (s *Store) delete(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM certificates WHERE id = ?`, id)

@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
   importCert: vi.fn(),
   updateCert: vi.fn(),
   renewCert: vi.fn(),
+  addCertDomains: vi.fn(),
   deleteCert: vi.fn(),
   setCertAutoRenew: vi.fn(),
   listDnsProviders: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock('../api/certMgmt', () => ({
   importCert: api.importCert,
   updateCert: api.updateCert,
   renewCert: api.renewCert,
+  addCertDomains: api.addCertDomains,
   deleteCert: api.deleteCert,
   setCertAutoRenew: api.setCertAutoRenew,
 }))
@@ -142,5 +144,64 @@ describe('Certificates — 导入证书上传新证书更新', () => {
     await fillPemAndSubmit(wrapper, '导入', 'CERT', 'KEY')
     expect(api.importCert).toHaveBeenCalledWith({ certPem: 'CERT', keyPem: 'KEY' })
     expect(api.updateCert).not.toHaveBeenCalled()
+  })
+})
+
+describe('Certificates — 单域名证书升级双域名', () => {
+  it('仅单域名 acme 证书显示「升级双域名」按钮:manual 与已有多域名证书不显示', async () => {
+    const dual = { ...makeCert('c-dual', 'acme', 'b.example.com'), domains: ['b.example.com', 'www.b.example.com'] }
+    const wrapper = await mountPage([
+      makeCert('c-single', 'acme', 'a.example.com'),
+      makeCert('c-manual', 'manual', '*.zhejianglab.com'),
+      dual,
+    ])
+    const rows = wrapper.findAll('tbody tr.datarow')
+    expect(rows).toHaveLength(3)
+    expect(rows[0]!.find('[data-testid="cert-upgrade-dual"]').exists()).toBe(true)
+    expect(rows[0]!.find('[data-testid="cert-upgrade-dual"]').attributes('title')).toBe('升级双域名')
+    expect(rows[1]!.find('[data-testid="cert-upgrade-dual"]').exists()).toBe(false)
+    expect(rows[2]!.find('[data-testid="cert-upgrade-dual"]').exists()).toBe(false)
+  })
+
+  it('点按钮打开「升级双域名」弹窗,填第二域名提交调用 addCertDomains 并提示成功', async () => {
+    api.addCertDomains.mockResolvedValue({
+      ...makeCert('c-single', 'acme', 'a.example.com'),
+      domains: ['a.example.com', 'www.a.example.com'],
+    })
+    const wrapper = await mountPage([makeCert('c-single', 'acme', 'a.example.com')])
+
+    await wrapper.get('[data-testid="cert-upgrade-dual"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.modal__title').text()).toBe('升级双域名')
+    expect(wrapper.text()).toContain('当前主域名')
+
+    await wrapper.get('[data-testid="upgrade-second-domain"]').setValue('  www.a-example.com ')
+    const btn = wrapper.findAll('.modal__foot button').find((b) => b.text().trim() === '升级并重新签发')
+    expect(btn, '找不到提交按钮「升级并重新签发」').toBeTruthy()
+    await btn!.trigger('click')
+    await flushPromises()
+
+    expect(api.addCertDomains).toHaveBeenCalledTimes(1)
+    // 前端只 trim,小写归一在后端完成。
+    expect(api.addCertDomains).toHaveBeenCalledWith('c-single', ['www.a-example.com'])
+    expect(toastFns.success).toHaveBeenCalledWith('已提交升级,签发进行中', { detail: 'a.example.com' })
+    // 成功后关闭弹窗并刷新列表
+    expect(wrapper.find('.modal').exists()).toBe(false)
+    expect(api.listCerts).toHaveBeenCalledTimes(2)
+  })
+
+  it('升级接口报错时弹出失败提示并保留弹窗', async () => {
+    api.addCertDomains.mockRejectedValue(new Error('boom'))
+    const wrapper = await mountPage([makeCert('c-single', 'acme', 'a.example.com')])
+
+    await wrapper.get('[data-testid="cert-upgrade-dual"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="upgrade-second-domain"]').setValue('www.a.example.com')
+    const btn = wrapper.findAll('.modal__foot button').find((b) => b.text().trim() === '升级并重新签发')
+    await btn!.trigger('click')
+    await flushPromises()
+
+    expect(toastFns.error).toHaveBeenCalledWith('升级双域名失败', { detail: 'a.example.com' })
+    expect(wrapper.find('.modal').exists()).toBe(true)
   })
 })

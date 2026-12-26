@@ -435,6 +435,108 @@ func TestCertMgmtRenewKeyType(t *testing.T) {
 	waitCertSettled(t, client, certURL)
 }
 
+// TestCertMgmtAddDomains:POST /certs/{id}/domains 追加域名(单域名 → 双域名升级)——
+// manual 行 409 cert_not_acme;入参校验(非法域名/根区外/全重复/行不存在);acme 行
+// 成功 → 200 且目标域名集合并(小写去重、主域在前)。
+func TestCertMgmtAddDomains(t *testing.T) {
+	srv, _, _ := setupCertMgmtServer(t)
+	client, csrf := loginSR(t, srv.URL)
+
+	// 导入一张 manual 证书(升级只对 acme 行开放)。
+	certPEM, keyPEM := srSelfSignedCert(t, "*.efg.com")
+	resp := doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs/import", csrf,
+		mustJSON(t, map[string]string{"certPem": certPEM, "keyPem": keyPEM}))
+	var imported struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&imported)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || imported.ID == "" {
+		t.Fatalf("导入应 201:%d %+v", resp.StatusCode, imported)
+	}
+	// manual 行 → 409 cert_not_acme。
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs/"+imported.ID+"/domains", csrf,
+		`{"domains":["efg.com"]}`)
+	code := certErrCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || code != "cert_not_acme" {
+		t.Fatalf("manual 行应 409/cert_not_acme:%d/%s", resp.StatusCode, code)
+	}
+
+	// 建 ACME 证书(fake resolver 不真签发;zones = example.com)。
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs", csrf,
+		`{"primaryDomain":"a.example.com","dnsProviderId":"prov-1"}`)
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || created.ID == "" {
+		t.Fatalf("创建应 201:%d %+v", resp.StatusCode, created)
+	}
+	certURL := srv.URL + "/api/certmgmt/certs/" + created.ID
+	domainsURL := certURL + "/domains"
+
+	// 入参校验:非法域名 / 根区外 / 全重复 → 400(各错误码)。
+	for _, tc := range []struct{ name, body, want string }{
+		{"非法域名", `{"domains":["not a domain"]}`, "invalid_cert_domain"},
+		{"根区外", `{"domains":["b.other.com"]}`, "zone_uncovered"},
+		{"全重复", `{"domains":["a.example.com","A.EXAMPLE.COM"]}`, "cert_no_new_domains"},
+	} {
+		resp = doJSON(t, client, http.MethodPost, domainsURL, csrf, tc.body)
+		code = certErrCode(t, resp)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || code != tc.want {
+			t.Fatalf("%s:应 400/%s,得 %d/%s", tc.name, tc.want, resp.StatusCode, code)
+		}
+	}
+	// 行不存在 → 404 cert_not_found。
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/certmgmt/certs/cert-nope/domains", csrf,
+		`{"domains":["b.example.com"]}`)
+	goneCode := certErrCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || goneCode != "cert_not_found" {
+		t.Fatalf("不存在证书应 404/cert_not_found:%d/%s", resp.StatusCode, goneCode)
+	}
+
+	// create 的异步签发协程持有 in-flight 锁:不等它落定就追加域名会 409 cert_busy。
+	waitCertSettled(t, client, certURL)
+
+	// 成功追加 → 200,返回行目标域名集已合并(小写去重、主域在前、追加保序)。
+	resp = postDomainsUntilIdle(t, client, csrf, domainsURL, `{"domains":[" WWW.EXAMPLE.COM ","api.example.com"]}`)
+	var upgraded struct {
+		Domains []string `json:"domains"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&upgraded)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(upgraded.Domains) != 3 ||
+		upgraded.Domains[0] != "a.example.com" || upgraded.Domains[1] != "www.example.com" ||
+		upgraded.Domains[2] != "api.example.com" {
+		t.Fatalf("追加域名应 200 且域名集合并:%d %+v", resp.StatusCode, upgraded)
+	}
+	// 收尾:等升级的异步协程落定,不让它写到测试清理后已关闭的库。
+	waitCertSettled(t, client, certURL)
+}
+
+// postDomainsUntilIdle 发追加域名请求并返回 200 的响应(响应体留给调用方);409 cert_busy
+// 则重试(理由同 postRenewUntilIdle:失败协程的 markFailed 落库在 in-flight 锁释放之前)。
+func postDomainsUntilIdle(t *testing.T, client *http.Client, csrf, domainsURL, body string) *http.Response {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp := doJSON(t, client, http.MethodPost, domainsURL, csrf, body)
+		if resp.StatusCode == http.StatusOK {
+			return resp
+		}
+		status := resp.StatusCode
+		resp.Body.Close()
+		if status != http.StatusConflict || time.Now().After(deadline) {
+			t.Fatalf("追加域名应 200,得 %d", status)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // waitCertSettled 轮询 GET 直到证书稳定在终态(fake resolver 下签发协程必以 failed 落定):
 // 连续 3 次读到非 pending 才算数 —— renew 刚返回时读到的可能是上一轮留下的 failed,新协程
 // 还没把它改回 pending。异步签发/续期协程持有 in-flight 锁,未落定时发 renew 会 409 cert_busy。

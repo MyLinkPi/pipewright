@@ -94,9 +94,23 @@ func TestCertStoreRoundtrip(t *testing.T) {
 		if err := s.setKeyType(ctx, "cert-nope", KeyTypeRSA4096); err != ErrNotFound {
 			t.Fatalf("setKeyType 行不存在应 ErrNotFound, got %v", err)
 		}
+		// 追加域名(升级双域名)目标域名集。
+		if err := s.setDomains(ctx, c.ID, []string{"*.efg.com", "efg.com", "www.efg.com"}); err != nil {
+			t.Fatalf("setDomains: %v", err)
+		}
+		if err := s.setDomains(ctx, "cert-nope", []string{"efg.com"}); err != ErrNotFound {
+			t.Fatalf("setDomains 行不存在应 ErrNotFound, got %v", err)
+		}
 		list, err := s.list(ctx)
-		if err != nil || len(list) != 1 || list[0].AutoRenew || list[0].KeyType != KeyTypeRSA3072 {
-			t.Fatalf("list/setAutoRenew/setKeyType 不符: %v %+v", err, list)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 || list[0].AutoRenew || list[0].KeyType != KeyTypeRSA3072 {
+			t.Fatalf("list/setAutoRenew/setKeyType 不符: %+v", list)
+		}
+		if len(list[0].Domains) != 3 || list[0].Domains[0] != "*.efg.com" ||
+			list[0].Domains[1] != "efg.com" || list[0].Domains[2] != "www.efg.com" {
+			t.Fatalf("setDomains 域名集不符: %q", list[0].Domains)
 		}
 
 		// 删除。

@@ -85,6 +85,7 @@ const ACTION_META: Record<string, ActionMeta> = {
   'certmgmt.cert.import': { dot: 'add', verb: 'verbImport', noun: 'nounCert' },
   'certmgmt.cert.replace': { dot: 'cfg', verb: 'verbUpdate', noun: 'nounCert' },
   'certmgmt.cert.renew': { dot: 'use', verb: 'verbRenew', noun: 'nounCert' },
+  'certmgmt.cert.adddomains': { dot: 'cfg', verb: 'verbUpgrade', noun: 'nounCert' },
   'certmgmt.cert.delete': { dot: 'del', verb: 'verbDelete', noun: 'nounCert' },
   'certmgmt.cert.autorenew': { dot: 'cfg', verb: 'verbEnable', offVerb: 'verbDisable', toggle: 'enabled', noun: 'nounAutoRenew' },
   'certmgmt.engine.deploy': { dot: 'cfg', verb: 'verbDeploy', noun: 'nounCertEngine' },

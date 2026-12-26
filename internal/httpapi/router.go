@@ -1437,6 +1437,7 @@ func New(webFS fs.FS, authn auth.Authenticator, opts ...Option) http.Handler {
 		ar.Get("/certmgmt/certs/{id}", makeGetCertHandler(cm))
 		ar.Put("/certmgmt/certs/{id}", makeReplaceCertHandler(cm, aud))
 		ar.Post("/certmgmt/certs/{id}/renew", makeRenewCertHandler(cm, aud))
+		ar.Post("/certmgmt/certs/{id}/domains", makeAddCertDomainsHandler(cm, aud))
 		ar.Post("/certmgmt/certs/{id}/auto-renew", makeSetCertAutoRenewHandler(cm, aud))
 		ar.Delete("/certmgmt/certs/{id}", makeDeleteCertHandler(cm, aud))
 		// 签发引擎(acme.sh 宿主机脚本):GET 探测状态(auth);POST 显式部署/更新(auth + CSRF + 审计)。

@@ -79,6 +79,19 @@ export default {
     hint: 'All domains will be re-issued with the new algorithm and the existing certificate replaced; the current certificate keeps serving during issuance, and the gateway and deploy targets are updated automatically on success.',
   },
 
+  // Upgrade to dual-domain (append a second domain to a single-domain acme cert in place)
+  upgrade: {
+    title: 'Upgrade to dual-domain',
+    primary: 'Current primary domain',
+    second: 'Second domain',
+    secondPh: 'www.efg.com or *.efg.com',
+    submit: 'Upgrade & re-issue',
+    submitting: 'Submitting…',
+    submitted: 'Upgrade submitted — issuance in progress',
+    fail: 'Failed to upgrade to dual-domain',
+    hint: 'A second domain is appended and the certificate is re-issued for both domains, replacing the existing one in place (the certificate ID and its references — platform HTTPS, deploy targets — stay unchanged). The second domain must sit in a zone hosted by the bound DNS provider, just like the primary; the current certificate keeps serving during issuance, and the gateway and deploy targets are updated automatically on success.',
+  },
+
   pollHint: 'Certificates are being issued/renewed — refreshing automatically…',
 
   create: {

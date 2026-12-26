@@ -243,14 +243,16 @@ func removeArgs(primary string, ecc bool) []string {
 	return args
 }
 
-// runIssue 执行一次签发/续期(同一条路径,状态机驱动)。storedKeyType 是库内证书现用的
-// 密钥类型(空串 = 库内尚无证书):
-//   - 从未签发成功,或库内证书算法 ≠ 目标算法(切换加密算法,或上次切换未完成)→ 全新签发;
+// runIssue 执行一次签发/续期(同一条路径,状态机驱动)。prev 是库内证书的实况(密钥
+// 类型 + SAN 集;has=false = 库内尚无证书):
+//   - 从未签发成功,或库内证书算法 ≠ 目标算法(切换加密算法,或上次切换未完成),或
+//     库内证书 SAN ≠ 目标域名集(追加域名/升级双域名,或上次升级未完成)→ 全新签发
+//     (续期走的 home 里持久化的旧域名配置,追加了域名绝不能走续期);
 //   - 其余 → 续期。
 //
 // 续期被跳过(errRenewSkip)= home 里没有该域名的配置(无从续期)→ 全新签发补回。
-func (s *service) runIssue(ctx context.Context, c *Certificate, storedKeyType, dnsAPI string, dnsEnv [][2]string) error {
-	if c.LastIssuedAt.IsZero() || storedKeyType != c.KeyType {
+func (s *service) runIssue(ctx context.Context, c *Certificate, prev storedFacts, dnsAPI string, dnsEnv [][2]string) error {
+	if c.LastIssuedAt.IsZero() || prev.keyType != c.KeyType || !sameDomainSet(prev.domains, c.Domains) {
 		_, err := s.runAcmesh(ctx, issueArgs(c, dnsAPI), dnsEnv)
 		return err
 	}

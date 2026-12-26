@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"os/exec"
@@ -320,7 +321,8 @@ const recordAcmeshScript = "#!/bin/sh\n" +
 // TestRunIssueDecision 锁定「签发还是续期」的决策(走真实 exec 路径,假脚本记录参数):
 //   - 从未签发成功 → --issue(带 --force);
 //   - 库内证书算法 ≠ 目标算法(切换算法)→ --issue(纯数字位数 + --force);
-//   - 算法一致 → --renew(EC 带 --ecc);
+//   - 库内证书 SAN ≠ 目标域名集(追加域名/升级双域名)→ --issue(全部 -d + --force);
+//   - 算法一致且 SAN 集相同(顺序无关)→ --renew(EC 带 --ecc);
 //   - 续期被跳过(home 无配置)→ 改 --issue 补回。
 //
 // 无 sh 的环境跳过。
@@ -334,7 +336,7 @@ func TestRunIssueDecision(t *testing.T) {
 	if err := os.WriteFile(svc.scriptPath(), []byte(recordAcmeshScript), 0o700); err != nil {
 		t.Fatalf("写假脚本:%v", err)
 	}
-	run := func(c *Certificate, stored string, renewExit string) []string {
+	run := func(c *Certificate, stored storedFacts, renewExit string) []string {
 		t.Helper()
 		env := [][2]string{{"ACME_RECORD", record}, {"ACME_RENEW_EXIT", renewExit}}
 		if err := svc.runIssue(context.Background(), c, stored, "dns_cf", env); err != nil {
@@ -347,6 +349,10 @@ func TestRunIssueDecision(t *testing.T) {
 		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 		return lines[2:] // 头两行是 runAcmesh 固定加的 --home <home>
 	}
+	// fact 快捷构造「库内证书实况」。
+	fact := func(keyType string, domains ...string) storedFacts {
+		return storedFacts{has: true, keyType: keyType, domains: domains}
+	}
 	issued := &Certificate{
 		PrimaryDomain: "efg.com", Domains: []string{"efg.com"}, CA: CALetsEncrypt,
 		KeyType: KeyTypeRSA3072, LastIssuedAt: time.Now(),
@@ -357,51 +363,49 @@ func TestRunIssueDecision(t *testing.T) {
 	}
 
 	// 切换算法:库内是 EC-256,目标 RSA-3072 → 全新签发(不是 --renew)。
-	if got := run(issued, KeyTypeEC256, "0"); !slicesEqual(got, wantIssue) {
+	if got := run(issued, fact(KeyTypeEC256, "efg.com"), "0"); !slicesEqual(got, wantIssue) {
 		t.Fatalf("切换算法应全新签发: got %v", got)
 	}
 	// 算法一致 → 续期;RSA 不带 --ecc。
-	if got := run(issued, KeyTypeRSA3072, "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force"}) {
+	if got := run(issued, fact(KeyTypeRSA3072, "efg.com"), "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force"}) {
 		t.Fatalf("算法一致应续期: got %v", got)
 	}
 	// 从未签发成功 → 即便算法一致也全新签发。
 	fresh := *issued
 	fresh.LastIssuedAt = time.Time{}
-	if got := run(&fresh, KeyTypeRSA3072, "0"); !slicesEqual(got, wantIssue) {
+	if got := run(&fresh, fact(KeyTypeRSA3072, "efg.com"), "0"); !slicesEqual(got, wantIssue) {
 		t.Fatalf("从未签发应全新签发: got %v", got)
 	}
 	// EC 续期带 --ecc。
 	ec := *issued
 	ec.KeyType = KeyTypeEC384
-	if got := run(&ec, KeyTypeEC384, "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force", "--ecc"}) {
+	if got := run(&ec, fact(KeyTypeEC384, "efg.com"), "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force", "--ecc"}) {
 		t.Fatalf("EC 续期应带 --ecc: got %v", got)
 	}
 	// 续期被跳过(home 无配置)→ 改全新签发补回。
-	if got := run(issued, KeyTypeRSA3072, "2"); !slicesEqual(got, wantIssue) {
+	if got := run(issued, fact(KeyTypeRSA3072, "efg.com"), "2"); !slicesEqual(got, wantIssue) {
 		t.Fatalf("续期被跳过应改全新签发: got %v", got)
+	}
+	// 追加域名(升级双域名):库内 SAN 只有主域,目标域名集含附加域名 → 全新签发
+	// (续期走的是 home 里持久化的旧域名配置,必须重走签发把全部 -d 传全)。
+	dual := *issued
+	dual.Domains = []string{"efg.com", "www.efg.com"}
+	wantDualIssue := []string{
+		"--issue", "--dns", "dns_cf", "-d", "efg.com", "-d", "www.efg.com",
+		"--keylength", "3072", "--server", caServerURL[CALetsEncrypt], "--force",
+	}
+	if got := run(&dual, fact(KeyTypeRSA3072, "efg.com"), "0"); !slicesEqual(got, wantDualIssue) {
+		t.Fatalf("追加域名应全新签发: got %v", got)
+	}
+	// SAN 集相同(仅顺序不同)→ 仍是续期,不误判。
+	if got := run(&dual, fact(KeyTypeRSA3072, "www.efg.com", "efg.com"), "0"); !slicesEqual(got, []string{"--renew", "-d", "efg.com", "--force"}) {
+		t.Fatalf("SAN 集相同应续期: got %v", got)
 	}
 }
 
-// genSelfSigned 用给定签名器生成一张自签名证书,返回 (certPEM, keyPEM)。
+// genSelfSigned 用给定签名器生成一张自签名证书(SAN 固定 efg.com),返回 (certPEM, keyPEM)。
 func genSelfSigned(t *testing.T, signer crypto.Signer) (string, string) {
-	t.Helper()
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: "efg.com"},
-		DNSNames:     []string{"efg.com"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, signer.Public(), signer)
-	if err != nil {
-		t.Fatalf("生成自签名证书:%v", err)
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(signer)
-	if err != nil {
-		t.Fatalf("序列化私钥:%v", err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
-		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+	return genSelfSignedWithSANs(t, signer, 1, "efg.com")
 }
 
 // genSelfSignedSANs 用新的 P-256 私钥生成指定 SAN(首 SAN 为主域)/有效天数(天)的自签证书。
@@ -411,6 +415,12 @@ func genSelfSignedSANs(t *testing.T, notAfterDays int, sans ...string) (string, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return genSelfSignedWithSANs(t, key, notAfterDays, sans...)
+}
+
+// genSelfSignedWithSANs 用给定签名器生成指定 SAN(首 SAN 为主域)/有效天数(天)的自签证书。
+func genSelfSignedWithSANs(t *testing.T, signer crypto.Signer, notAfterDays int, sans ...string) (string, string) {
+	t.Helper()
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: sans[0]},
@@ -418,11 +428,11 @@ func genSelfSignedSANs(t *testing.T, notAfterDays int, sans ...string) (string, 
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Duration(notAfterDays) * 24 * time.Hour),
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, signer.Public(), signer)
 	if err != nil {
 		t.Fatalf("生成自签名证书:%v", err)
 	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(signer)
 	if err != nil {
 		t.Fatalf("序列化私钥:%v", err)
 	}
@@ -599,8 +609,7 @@ func TestIngestIssuedVerifiesKeyType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldCert, oldKey := genSelfSigned(t, p256Key) // 库内现用:P-256
-	newCert, newKey := genSelfSigned(t, p384Key) // 新签发:P-384
+	oldCert, oldKey := genSelfSigned(t, p256Key) // 库内现用:P-256(SAN efg.com)
 
 	// seed 落一张「库内是 P-256、目标算法为 target」的证书行(即切换算法刚落库后的状态)。
 	seed := func(id, domain, target string) *Certificate {
@@ -631,24 +640,25 @@ func TestIngestIssuedVerifiesKeyType(t *testing.T) {
 		}
 	}
 
-	// 切换成功:库内 P-256,目标 ec-384,_ecc 目录里是新签的 P-384。
+	// 切换成功:库内 P-256,目标 ec-384,_ecc 目录里是新签的 P-384(SAN 与目标域名集一致)。
 	seed("c-ok", "ok.efg.com", KeyTypeEC384)
-	if got := svc.storedKeyType(ctx, "c-ok"); got != KeyTypeEC256 {
-		t.Fatalf("库内证书现用算法应为 ec-256,得 %q", got)
+	if got := svc.storedFacts(ctx, "c-ok"); !got.has || got.keyType != KeyTypeEC256 {
+		t.Fatalf("库内证书现用算法应为 ec-256,得 %+v", got)
 	}
-	writeArtifacts(filepath.Join(svc.homeDir(), "ok.efg.com_ecc"), newCert, newKey, "ok.efg.com")
+	newOKCert, newOKKey := genSelfSignedWithSANs(t, p384Key, 1, "ok.efg.com")
+	writeArtifacts(filepath.Join(svc.homeDir(), "ok.efg.com_ecc"), newOKCert, newOKKey, "ok.efg.com")
 	c, err := svc.store.get(ctx, "c-ok")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ingestIssued(ctx, c, KeyTypeEC256); err != nil {
+	if err := svc.ingestIssued(ctx, c, storedFacts{has: true, keyType: KeyTypeEC256, domains: []string{"efg.com"}}); err != nil {
 		t.Fatalf("ingestIssued(切换成功): %v", err)
 	}
 	got, _ := svc.store.get(ctx, "c-ok")
 	if got.Status != StatusIssued || !strings.HasPrefix(got.StatusDetail, "已切换加密算法(ec-256 → ec-384)并重新签发") {
 		t.Fatalf("切换成功应 issued 且 detail 写明切换:%s / %q", got.Status, got.StatusDetail)
 	}
-	if certPEM, _, _ := svc.OpenCertPEM(ctx, "c-ok"); certPEM != strings.TrimSpace(newCert) {
+	if certPEM, _, _ := svc.OpenCertPEM(ctx, "c-ok"); certPEM != strings.TrimSpace(newOKCert) {
 		t.Fatalf("库内证书应已被新签的 P-384 证书替换")
 	}
 
@@ -659,7 +669,7 @@ func TestIngestIssuedVerifiesKeyType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = svc.ingestIssued(ctx, c, KeyTypeEC256)
+	err = svc.ingestIssued(ctx, c, storedFacts{has: true, keyType: KeyTypeEC256, domains: []string{"efg.com"}})
 	if !errors.Is(err, ErrReadBack) || !strings.Contains(err.Error(), "算法与目标不符") || !strings.Contains(err.Error(), "现有证书继续生效") {
 		t.Fatalf("算法不符应报 ErrReadBack 并写明旧证书仍在生效,得 %v", err)
 	}
@@ -669,6 +679,38 @@ func TestIngestIssuedVerifiesKeyType(t *testing.T) {
 	// 与封存时的原文逐字节相同(含结尾换行),证明库内旧证书一个字节都没被动过。
 	if certPEM, _, _ := svc.OpenCertPEM(ctx, "c-bad"); certPEM != oldCert {
 		t.Fatalf("算法不符时库内旧证书应原样保留")
+	}
+
+	// 域名不符:升级双域名后目标域名集是 [san.efg.com, www.san.efg.com],但产物目录里躺着
+	// 同算法(P-256)、旧 SAN 的残留证书 —— 算法校验拦不住,必须被域名集校验拒绝,否则
+	// domains 列与实际证书不符,升级会假成功。
+	seedDual := func(id, domain string) *Certificate {
+		t.Helper()
+		c := &Certificate{
+			ID: id, PrimaryDomain: domain, Domains: []string{domain, "www." + domain},
+			Source: SourceACME, CA: CALetsEncrypt, Validation: ValidationDNS, DNSProviderID: "p",
+			KeyType: KeyTypeEC256, AutoRenew: true, Status: StatusFailed,
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}
+		sealedCert, _ := svc.vault.SealSecret([]byte(oldCert))
+		sealedKey, _ := svc.vault.SealSecret([]byte(oldKey))
+		if err := svc.store.insertWithPEM(ctx, c, sealedCert, sealedKey); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+		return c
+	}
+	seedDual("c-san", "san.efg.com")
+	writeArtifacts(filepath.Join(svc.homeDir(), "san.efg.com_ecc"), oldCert, oldKey, "san.efg.com")
+	c, err = svc.store.get(ctx, "c-san")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = svc.ingestIssued(ctx, c, storedFacts{has: true, keyType: KeyTypeEC256, domains: []string{"efg.com"}})
+	if !errors.Is(err, ErrReadBack) || !strings.Contains(err.Error(), "域名与目标不符") || !strings.Contains(err.Error(), "追加域名未成功,现有证书继续生效") {
+		t.Fatalf("域名不符应报 ErrReadBack 并写明升级未成功,得 %v", err)
+	}
+	if got, _ = svc.store.get(ctx, "c-san"); got.Status != StatusFailed {
+		t.Fatalf("域名不符不应被标记为成功:%s", got.Status)
 	}
 }
 
@@ -809,6 +851,117 @@ func TestCoveredBaseDomains(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].ID != "d1" {
 		t.Fatalf("应只覆盖 efg.com: %+v", got)
+	}
+}
+
+// ---------- sameDomainSet(签发/续期判据) ----------
+
+func TestSameDomainSet(t *testing.T) {
+	if !sameDomainSet(nil, nil) || !sameDomainSet(nil, []string{}) {
+		t.Fatalf("双方空集应视为相同")
+	}
+	if !sameDomainSet([]string{"a.com", "b.com"}, []string{"b.com", "a.com"}) {
+		t.Fatalf("顺序不同应视为相同")
+	}
+	if sameDomainSet([]string{"a.com"}, []string{"a.com", "b.com"}) {
+		t.Fatalf("子集不应视为相同")
+	}
+	if sameDomainSet([]string{"a.com", "a.com"}, []string{"a.com", "b.com"}) {
+		t.Fatalf("重复元素拼出等长的不同集不应视为相同")
+	}
+}
+
+// ---------- 追加域名(升级双域名) ----------
+
+// TestAddDomains 锁定 AddDomains 的校验与原子落库:非 acme 拒绝、整形去重、域名格式、
+// 根区覆盖、SAN 上限;成功路径目标域名集已合并入库并异步签发(vault 未配置 → 确定性
+// 失败收尾,顺带证明 in-flight 锁随协程退出释放)。
+func TestAddDomains(t *testing.T) {
+	db := storetest.OpenDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, nil).(*service)
+	svc.SetCredentialsResolver(&fakeResolver{zones: []string{"efg.com"}, provider: "cloudflare"})
+
+	mk := func(id, primary string, mutate func(*Certificate)) {
+		t.Helper()
+		c := &Certificate{
+			ID: id, PrimaryDomain: primary, Domains: []string{primary},
+			Source: SourceACME, CA: CALetsEncrypt, Validation: ValidationDNS,
+			DNSProviderID: "p", KeyType: KeyTypeEC256, AutoRenew: true, Status: StatusIssued,
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}
+		if mutate != nil {
+			mutate(c)
+		}
+		if err := svc.store.insert(ctx, c); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	mk("c-1", "efg.com", nil)
+	mk("c-manual", "manual.com", func(c *Certificate) { c.Source = SourceManual })
+
+	// 非 acme → ErrNotACME。
+	if _, err := svc.AddDomains(ctx, "c-manual", []string{"www.efg.com"}); !errors.Is(err, ErrNotACME) {
+		t.Fatalf("manual 证书应 ErrNotACME, got %v", err)
+	}
+	// 整形后为空(全重复/空白)→ ErrNoNewDomains。
+	if _, err := svc.AddDomains(ctx, "c-1", []string{"efg.com", " EFG.COM ", " "}); !errors.Is(err, ErrNoNewDomains) {
+		t.Fatalf("全重复应 ErrNoNewDomains, got %v", err)
+	}
+	// 域名格式非法。
+	if _, err := svc.AddDomains(ctx, "c-1", []string{"bad domain"}); !errors.Is(err, ErrInvalidDomain) {
+		t.Fatalf("非法域名应 ErrInvalidDomain, got %v", err)
+	}
+	// 根区不覆盖。
+	if _, err := svc.AddDomains(ctx, "c-1", []string{"other.io"}); !errors.Is(err, ErrZoneUncovered) {
+		t.Fatalf("根区外域名应 ErrZoneUncovered, got %v", err)
+	}
+	// SAN 上限:已满 32 个,再追加 → ErrTooManyDomains。
+	full := make([]string, 0, maxDomains)
+	full = append(full, "full.com")
+	for i := 0; i < maxDomains-1; i++ {
+		full = append(full, fmt.Sprintf("d%02d.full.com", i))
+	}
+	mk("c-full", "full.com", func(c *Certificate) { c.Domains = full })
+	if _, err := svc.AddDomains(ctx, "c-full", []string{"www.full.com"}); !errors.Is(err, ErrTooManyDomains) {
+		t.Fatalf("超 SAN 上限应 ErrTooManyDomains, got %v", err)
+	}
+
+	// 成功:小写去重、按「主域在前 + 追加序」合并,立即返回合并后的目标域名集。
+	c, err := svc.AddDomains(ctx, "c-1", []string{" www.EFG.com ", "api.efg.com", "api.efg.com"})
+	if err != nil {
+		t.Fatalf("AddDomains: %v", err)
+	}
+	if len(c.Domains) != 3 || c.Domains[0] != "efg.com" || c.Domains[1] != "www.efg.com" || c.Domains[2] != "api.efg.com" {
+		t.Fatalf("目标域名集应按序合并: %v", c.Domains)
+	}
+	// 异步签发协程以 vault 未配置确定性失败收尾;等 in-flight 锁释放(markFailed 先于
+	// 释放执行)后再追加一个域名,不应再报 ErrBusy。
+	deadline := time.Now().Add(5 * time.Second)
+	for svc.inflightHas("c-1") {
+		if time.Now().After(deadline) {
+			t.Fatalf("in-flight 锁未在期限内释放")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got, _ := svc.Get(ctx, "c-1")
+	if got.Status != StatusFailed || len(got.Domains) != 3 {
+		t.Fatalf("收尾后应 failed 且落库域名集保持合并结果: %s %v", got.Status, got.Domains)
+	}
+	if _, err := svc.AddDomains(ctx, "c-1", []string{"m.efg.com"}); err != nil {
+		t.Fatalf("协程退出后 in-flight 应已释放,再追加不应报错: %v", err)
+	}
+	// 收尾:等第二次追加的协程落定,不让它写到测试清理后已关闭的库。
+	deadline = time.Now().Add(5 * time.Second)
+	for svc.inflightHas("c-1") {
+		if time.Now().After(deadline) {
+			t.Fatalf("in-flight 锁未在期限内释放")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// 行不存在 → ErrNotFound。
+	if _, err := svc.AddDomains(ctx, "cert-nope", []string{"www.efg.com"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("行不存在应 ErrNotFound, got %v", err)
 	}
 }
 

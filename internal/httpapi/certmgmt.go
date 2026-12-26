@@ -19,6 +19,7 @@ const (
 	auditActionCertImport    = "certmgmt.cert.import"
 	auditActionCertReplace   = "certmgmt.cert.replace"
 	auditActionCertRenew     = "certmgmt.cert.renew"
+	auditActionCertAddDomain = "certmgmt.cert.adddomains"
 	auditActionCertDelete    = "certmgmt.cert.delete"
 	auditActionCertAutoRenew = "certmgmt.cert.autorenew"
 	auditActionCertEngineDep = "certmgmt.engine.deploy"
@@ -107,6 +108,10 @@ func writeCertMgmtError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_cert", "证书/私钥 PEM 非法或两者不配对")
 	case errors.Is(err, certmgmt.ErrNotManual):
 		writeError(w, http.StatusConflict, "cert_not_manual", "仅手动导入的证书支持上传更新;acme.sh 签发的证书请使用「立即续期」")
+	case errors.Is(err, certmgmt.ErrNotACME):
+		writeError(w, http.StatusConflict, "cert_not_acme", "仅 acme.sh 签发的证书支持升级双域名;导入证书请上传包含双域名的新证书")
+	case errors.Is(err, certmgmt.ErrNoNewDomains):
+		writeError(w, http.StatusBadRequest, "cert_no_new_domains", "没有可追加的新域名(与现有域名重复或为空)")
 	case errors.Is(err, certmgmt.ErrBusy):
 		writeError(w, http.StatusConflict, "cert_busy", "该证书已有签发/续期操作进行中,请稍候")
 	case errors.Is(err, certmgmt.ErrCertInUse):
@@ -315,6 +320,41 @@ func makeRenewCertHandler(svc certmgmt.Service, aud audit.Recorder) http.Handler
 		recordAudit(r.Context(), aud, audit.Entry{
 			Actor: auditActor, Action: auditActionCertRenew, TargetType: auditTargetCertMgmt,
 			TargetID: id, Detail: map[string]any{"ok": true, "primaryDomain": c.PrimaryDomain, "keyType": c.KeyType}, IP: clientIP(r),
+		})
+		writeJSON(w, http.StatusOK, toCertDTO(*c))
+	}
+}
+
+// makeAddCertDomainsHandler 返回 POST /api/certmgmt/certs/{id}/domains(200,异步:立即返回
+// pending 行)。body {"domains":[...]} 是要追加的附加域名(单域名 → 双域名升级),非全量。
+func makeAddCertDomainsHandler(svc certmgmt.Service, aud audit.Recorder) http.HandlerFunc {
+	type request struct {
+		Domains []string `json:"domains"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusServiceUnavailable, "internal", "证书管理未初始化")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "请求体格式错误")
+			return
+		}
+		c, err := svc.AddDomains(r.Context(), id, req.Domains)
+		if err != nil {
+			recordAudit(r.Context(), aud, audit.Entry{
+				Actor: auditActor, Action: auditActionCertAddDomain, TargetType: auditTargetCertMgmt,
+				TargetID: id, Detail: map[string]any{"ok": false, "domains": req.Domains}, IP: clientIP(r),
+			})
+			writeCertMgmtError(w, err)
+			return
+		}
+		recordAudit(r.Context(), aud, audit.Entry{
+			Actor: auditActor, Action: auditActionCertAddDomain, TargetType: auditTargetCertMgmt,
+			TargetID: id, Detail: map[string]any{"ok": true, "primaryDomain": c.PrimaryDomain, "domains": c.Domains}, IP: clientIP(r),
 		})
 		writeJSON(w, http.StatusOK, toCertDTO(*c))
 	}

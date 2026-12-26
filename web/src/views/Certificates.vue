@@ -9,19 +9,21 @@
   - 签发/续期结果自动同步到被 SAN 覆盖的网关基域(nginx -t + reload)。
 
   页面结构:引擎状态卡 → 摘要卡(总数/已签发/处理中/最近到期)→ 表格(状态三态徽章 +
-  到期高亮 + 自动续期开关 + 上传新证书更新(导入)/切换算法重新申请/立即续期/删除)
-  → 签发 / 导入(兼上传新证书更新) / 切换算法三个模态。存在 pending 证书时 3s 轮询。
+  到期高亮 + 自动续期开关 + 上传新证书更新(导入)/切换算法重新申请/升级双域名(acme 单域名)/
+  立即续期/删除)→ 签发 / 导入(兼上传新证书更新) / 切换算法 / 升级双域名四个模态。
+  存在 pending 证书时 3s 轮询。
 */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NIcon } from 'naive-ui'
-import { Certificate as CertIcon, Lock, LockOpen, AlertTriangle, Refresh, Plus, Download, Trash, Rotate, Rocket, Server, Exchange, Upload } from '@vicons/tabler'
+import { Certificate as CertIcon, Lock, LockOpen, AlertTriangle, Refresh, Plus, Download, Trash, Rotate, Rocket, Server, Exchange, Upload, Link } from '@vicons/tabler'
 import {
   listCerts,
   createCert,
   importCert,
   updateCert,
   renewCert,
+  addCertDomains,
   deleteCert,
   setCertAutoRenew,
   getCertEngine,
@@ -264,6 +266,38 @@ async function submitRekey(): Promise<void> {
   } finally {
     markBusy(c.id, false)
     rekeying.value = false
+  }
+}
+
+// ─── 升级双域名(acme 单域名证书追加第二域名,原位重签) ──────────────────────────
+// 仅「domains 只含主域」的 acme 证书提供入口(严格单 → 双)。
+const upgradeFor = ref<Cert | null>(null)
+const upgradeDomain = ref('')
+const upgrading = ref(false)
+function isSingleDomain(c: Cert): boolean {
+  return c.domains.filter((d) => d !== c.primaryDomain).length === 0
+}
+function openUpgrade(r: Row): void {
+  upgradeDomain.value = ''
+  upgradeFor.value = r.cert
+}
+async function submitUpgrade(): Promise<void> {
+  const c = upgradeFor.value
+  const domain = upgradeDomain.value.trim()
+  if (!c || !domain || isBusy(c.id)) return
+  markBusy(c.id, true)
+  upgrading.value = true
+  try {
+    await addCertDomains(c.id, [domain])
+    upgradeFor.value = null
+    toast.success(t('certMgmt.upgrade.submitted'), { detail: c.primaryDomain })
+    syncPolling()
+    await loadAndSync()
+  } catch (err) {
+    toast.error(errMsg(err, t('certMgmt.upgrade.fail')), { detail: c.primaryDomain })
+  } finally {
+    markBusy(c.id, false)
+    upgrading.value = false
   }
 }
 
@@ -610,6 +644,16 @@ async function submitImport(): Promise<void> {
                 >
                   <NIcon :size="14"><Exchange /></NIcon>
                 </button>
+                <button
+                  v-if="r.cert.source === 'acme' && isSingleDomain(r.cert)"
+                  class="rowbtn"
+                  data-testid="cert-upgrade-dual"
+                  :disabled="isBusy(r.cert.id) || r.cert.status === 'pending'"
+                  :title="t('certMgmt.upgrade.title')"
+                  @click="openUpgrade(r)"
+                >
+                  <NIcon :size="14"><Link /></NIcon>
+                </button>
                 <button class="rowbtn rowbtn--danger" :disabled="isBusy(r.cert.id)" :title="t('certMgmt.deleteTitle')" @click="deleteRow(r)">
                   <NIcon :size="14"><Trash /></NIcon>
                 </button>
@@ -730,6 +774,32 @@ async function submitImport(): Promise<void> {
           <AppButton variant="default" :disabled="rekeying" @click="rekeyFor = null">{{ t('certMgmt.cancel') }}</AppButton>
           <AppButton variant="primary" :loading="rekeying" :disabled="!rekeyType" @click="submitRekey">
             {{ rekeying ? t('certMgmt.rekey.submitting') : t('certMgmt.rekey.submit') }}
+          </AppButton>
+        </footer>
+      </div>
+    </div>
+    <!-- 升级双域名模态(acme 单域名证书追加第二域名,原位重签,id 与引用不变) -->
+    <div v-if="upgradeFor" class="scrim" @click.self="upgradeFor = null">
+      <div class="modal" role="dialog" :aria-label="t('certMgmt.upgrade.title')">
+        <header class="modal__head">
+          <h3 class="modal__title">{{ t('certMgmt.upgrade.title') }}</h3>
+          <button class="modal__close" :aria-label="t('certMgmt.close')" @click="upgradeFor = null">✕</button>
+        </header>
+        <div class="modal__body">
+          <label class="field">
+            <span class="field__lbl">{{ t('certMgmt.upgrade.primary') }}</span>
+            <input class="field__in mono" type="text" :value="upgradeFor.primaryDomain" readonly />
+          </label>
+          <label class="field">
+            <span class="field__lbl">{{ t('certMgmt.upgrade.second') }}</span>
+            <input v-model="upgradeDomain" data-testid="upgrade-second-domain" class="field__in mono" type="text" :placeholder="t('certMgmt.upgrade.secondPh')" />
+          </label>
+          <p class="modal__hint">{{ t('certMgmt.upgrade.hint') }}</p>
+        </div>
+        <footer class="modal__foot">
+          <AppButton variant="default" :disabled="upgrading" @click="upgradeFor = null">{{ t('certMgmt.cancel') }}</AppButton>
+          <AppButton variant="primary" :loading="upgrading" :disabled="!upgradeDomain.trim()" @click="submitUpgrade">
+            {{ upgrading ? t('certMgmt.upgrade.submitting') : t('certMgmt.upgrade.submit') }}
           </AppButton>
         </footer>
       </div>
