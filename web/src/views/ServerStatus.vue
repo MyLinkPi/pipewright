@@ -36,6 +36,7 @@ import { HttpError } from '../api/http'
 import { aliyunServerPower, getAliyunPowerStatus } from '../api/aliyunEcs'
 import { isServerTight } from '../lib/serverTight'
 import { useConfirm } from '../composables/useConfirm'
+import { useMasonryLayout } from '../composables/useMasonryLayout'
 import { useToast } from '../composables/useToast'
 import ServerMetricsCard from '../components/ops/ServerMetricsCard.vue'
 import BatchCommandModal from '../components/ops/BatchCommandModal.vue'
@@ -77,6 +78,15 @@ const nameById = ref<Map<string, string>>(new Map())
 const serverById = ref<Map<string, Server>>(new Map())
 /** serverId → 构建池信息(卡片标签 chips 展示用)。 */
 const poolById = ref<Map<string, ServerPoolInfo>>(new Map())
+
+// 卡片瀑布流:卡片高度随磁盘行/算力卡数量变化,用实测高度自动铺排消除行内空白;
+// 2 列宽卡(>3 张算力卡)跨相邻两列;本机卡固定首位,其余按高度分组尽量同排。
+const metricsGridRef = ref<HTMLElement | null>(null)
+const {
+  height: masonryHeight,
+  laidOut: masonryLaidOut,
+  cardStyle: masonryCardStyle,
+} = useMasonryLayout(metricsGridRef, { minColumnWidth: 280, gap: 16, sortByHeight: true, pinKey: LOCAL_HOST_ID })
 
 // ─── 本机(控制节点)角色(specs/local-node-roles.md;构建机/部署目标/网关主机三开关)───
 
@@ -604,12 +614,21 @@ onUnmounted(() => {
     />
 
     <!-- Metrics grid: local (control-node) card first, then per-host cards -->
-    <div v-else-if="filteredMetrics.length > 0 || localVisible" class="metrics-grid" :aria-busy="refreshing || undefined">
+    <div
+      v-else-if="filteredMetrics.length > 0 || localVisible"
+      ref="metricsGridRef"
+      class="metrics-grid"
+      :class="{ 'metrics-grid--masonry': masonryLaidOut }"
+      :style="masonryLaidOut ? { height: `${masonryHeight}px` } : undefined"
+      :aria-busy="refreshing || undefined"
+    >
       <!-- 本机(控制节点)卡牌:固定置首,吃同一套筛选(见 localVisible);不参与批量命令勾选。 -->
       <ServerMetricsCard
         v-if="localVisible && localMetrics"
         :name="t('serverStatus.localName')"
         :metrics="localMetrics"
+        :data-masonry-key="LOCAL_HOST_ID"
+        :style="masonryCardStyle(LOCAL_HOST_ID)"
       >
         <template #actions>
           <AppButton
@@ -641,6 +660,8 @@ onUnmounted(() => {
         :pool="poolById.get(m.serverId)"
         :gpu="poolById.get(m.serverId)?.gpu ?? false"
         :ecs="ecsById?.get(m.serverId)"
+        :data-masonry-key="m.serverId"
+        :style="masonryCardStyle(m.serverId)"
         selectable
         :selected="selected.has(m.serverId)"
         @toggle="toggleSelect(m.serverId)"
@@ -968,8 +989,12 @@ onUnmounted(() => {
   /* 跨列判定量「网格自身宽度」:轨道数还取决于侧栏展开(62/212px)与滚动条,视口断点会误判。 */
   container-type: inline-size;
 }
-/* >3 张算力卡的机器卡跨 2 列展示;容器不足 2 个 280px 轨道(<576px)时保持单列跨度——
-   否则跨列会新增一条隐式轨道,把同一行里的普通卡挤到几十像素宽。 */
+/* 瀑布流激活后卡片按绝对定位摆放(位置/宽度由 useMasonryLayout 内联样式给出)。 */
+.metrics-grid--masonry {
+  position: relative;
+}
+/* >3 张算力卡的机器卡跨 2 列展示(JS 排版前的普通 Grid 兜底;容器不足 2 个 280px 轨道
+   (<576px)时保持单列跨度——否则跨列会新增一条隐式轨道,把同一行里的普通卡挤到几十像素宽)。 */
 @container (min-width: 576px) {
   .metrics-grid > .metrics-card--wide {
     grid-column: span 2;
