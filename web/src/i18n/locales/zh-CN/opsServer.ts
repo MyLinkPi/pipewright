@@ -187,7 +187,7 @@ export default {
     gpuCount: 'GPU({n} 卡)',
     npu: 'NPU',
     npuCount: 'NPU({n} 颗)',
-    gpuUnavailable: '不可用(未安装 nvtop / npu-smi 或未检出设备)',
+    gpuUnavailable: '不可用(未安装 nvtop / npu-smi / nvidia-smi 或未检出设备)',
     gpuUtil: '使用率',
     gpuUtilLabel: 'GPU 使用率 {n}%',
     gpuMem: '显存',

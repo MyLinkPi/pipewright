@@ -177,7 +177,7 @@ export default {
     gpuCount: 'GPU ({n} cards)',
     npu: 'NPU',
     npuCount: 'NPU ({n} chips)',
-    gpuUnavailable: 'Unavailable (nvtop / npu-smi missing or no device detected)',
+    gpuUnavailable: 'Unavailable (nvtop / npu-smi / nvidia-smi missing or no device detected)',
     gpuUtil: 'Utilization',
     gpuUtilLabel: 'GPU utilization {n}%',
     gpuMem: 'VRAM',

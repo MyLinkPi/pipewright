@@ -6,6 +6,7 @@
 ([ServerStatus.vue](file:///c:/Users/xufan/Trae/pipewright/web/src/views/ServerStatus.vue))的该台卡片
 额外展示**每张算力卡**的利用率 / 显存 / 温度 / 功耗 / 风扇 / 时钟(NVIDIA 另有编码/解码),
 数据经目标机上的 `nvtop -s`(JSON 输出,GPU)采集,**NPU 机回退 `npu-smi info`**(华为昇腾文本表),
+旧版 nvtop 不支持 `-s`(如 3.0.2)时 **GPU 再回退 `nvidia-smi --query-gpu=...`**(CSV),
 **支持多卡 / 多设备**,GPU 侧 NVIDIA 与 AMD 通用。
 
 范围边界(有意不做):GPU 指标**只实时展示**,不落库、不进异常检测规则与历史趋势
@@ -39,15 +40,17 @@
 - DTO `serverDTO.gpu`(camelCase),创建/更新请求体 `gpu` / `gpu?`(部分更新语义)。
 - 前端 `Server.gpu: boolean`、`CreateServerInput.gpu?`、`UpdateServerInput.gpu?`。
 
-### 2. 采集:合并脚本新增 `##PW:gpu` / `##PW:npu` 段(仅勾选机型)
+### 2. 采集:合并脚本新增 `##PW:gpu` / `##PW:npu` / `##PW:nvsmi` 段(仅勾选机型)
 
 `metricsCollectArgs(probePhys, gpu)` 在 `gpu == true` 时追加:
 
 ```
 echo "##PW:gpu"
-timeout 4 nvtop -s 2>/dev/null
+timeout 3 nvtop -s 2>/dev/null
 echo "##PW:npu"
-timeout 4 npu-smi info 2>/dev/null
+timeout 3 npu-smi info 2>/dev/null
+echo "##PW:nvsmi"
+timeout 2 nvidia-smi --query-gpu=name,utilization.gpu,memory.total,memory.used,memory.free,temperature.gpu,fan.speed,power.draw,clocks.current.graphics,clocks.current.memory,utilization.encoder,utilization.decoder --format=csv,noheader,nounits 2>/dev/null
 ```
 
 > **华为昇腾 NPU 扩展(2026-12)**:复用同一 `servers.gpu` 开关(设置页文案改为「GPU / NPU 机型」),
@@ -66,10 +69,16 @@ timeout 4 npu-smi info 2>/dev/null
 
 两个关键取舍:
 
-- **每段 `timeout 4` 兜底**:驱动异常时工具可能长时间卡住,不设上限会把整台机的 CPU/内存/磁盘
+- **各段 `timeout` 兜底(3+3+2)**:驱动异常时工具可能长时间卡住,不设上限会把整台机的 CPU/内存/磁盘
   一起拖进 10s 总超时(该台显示「采集超时」,丢掉全部指标);有上限则最坏只是算力卡段为空。
-  两段最坏合计 8s,仍在 10s 总预算内。`timeout` 缺失(核心工具被裁)同样只让该段为空 ——
+  三段最坏合计 8s,仍在 10s 总预算内。`timeout` 缺失(核心工具被裁)同样只让该段为空 ——
   降级为「不可用」,其余维度不受影响。
+- **旧版 nvtop 回退 nvidia-smi**:nvtop 3.x 等旧版不支持 `-s`(退出码 1,报 `getopt` 错误),
+  `##PW:gpu` 段为空 → 依次回退 `npu-smi info`、`nvidia-smi --query-gpu=...`。查询字段:
+  `name,utilization.gpu,memory.total/used/free,temperature.gpu,fan.speed,power.draw,
+  clocks.current.graphics/memory,utilization.encoder/decoder`(`--format=csv,noheader,nounits`);
+  MiB 按 1024² 换算字节,`[N/A]` 字段解析为 null,`kind` 仍为 `"gpu"`;nvidia-smi 输出按行解析,
+  名称含逗号时按右侧 11 列对齐。
 - **`metricsOutMax` 64KiB → 256KiB**:nvtop JSON 含每进程 `cmdline`(解析层不用,但远端无法剔除),
   截断会打断 JSON。磁盘/内存段在算力卡段之前,真被截断也只损失算力卡一行。
 
@@ -79,7 +88,8 @@ timeout 4 npu-smi info 2>/dev/null
 ### 3. 解析:多卡 + 双厂商 / NPU 容错
 
 - `gpuFromSections`:先 `nvtopFromSection`(JSON),为空 / `[]` / 解析失败再 `npuFromSection`
-  (`npu-smi info` 文本表);`gpuMetric.kind` 标记来源(`"gpu"` / `"npu"`)。
+  (`npu-smi info` 文本表),再不行回退 `nvidiaSMIFromSection`(CSV);`gpuMetric.kind` 标记来源
+  (`"gpu"` / `"npu"`,nvidia-smi 来源为 `"gpu"`)。
 - `parseNVTopDevices`:取**首个 `[` 到末个 `]`** 之间的片段反序列化(容忍命令夹带的提示文本);
   空 / `[]` / 解析失败 → 不可用。
 - `parseNVTopNum`(前缀数字,忽略单位后缀,`N/A`/空/负数 → null)、`parseNVTopBytes`(纯整数,AMD 空串 → null)。

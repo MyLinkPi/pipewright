@@ -99,7 +99,7 @@ export default {
   errPriorityRange: '调度优先级必须在 0..100 之间',
   fieldGpu: 'GPU / NPU 机型',
   fieldGpuCheckbox: '该机带 GPU 或华为 NPU(算力卡监控)',
-  gpuHint: '勾选后,多机状态总览会额外采集算力卡指标:GPU 运行 nvtop -s,华为昇腾 NPU 自动回退 npu-smi info(需目标机已装对应工具),展示利用率/显存/温度/功耗。纯监控开关,不参与构建/部署调度。',
+  gpuHint: '勾选后,多机状态总览会额外采集算力卡指标:GPU 优先运行 nvtop -s,旧版 nvtop 不支持时自动回退 nvidia-smi;华为昇腾 NPU 自动回退 npu-smi info(需目标机已装对应工具),展示利用率/显存/温度/功耗。纯监控开关,不参与构建/部署调度。',
   gpuBadge: 'GPU',  fieldSharedBuild: '集群共享构建机',
   fieldSharedBuildCheckbox: '共享给集群其他环境构建',
   sharedBuildHint: '勾选后,集群中经「集群」页授权的对端环境可用 peer:<环境名>(如 peer:prod)选择器把构建任务派到该机:任务进入本端构建机池同一队列,与本端任务统一排队;SSH 凭据不出本端,对端源码/产物只经临时文件中转、不进本端制品库。需先打构建机标签;本端构建/部署不受影响。',

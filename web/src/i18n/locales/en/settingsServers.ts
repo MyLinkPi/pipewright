@@ -99,7 +99,7 @@ export default {
   errPriorityRange: 'Scheduling priority must be within 0..100',
   fieldGpu: 'GPU / NPU machine',
   fieldGpuCheckbox: 'This machine has a GPU or Huawei NPU (accelerator monitoring)',
-  gpuHint: 'When checked, the status overview additionally collects accelerator metrics: nvtop -s for GPUs, automatically falling back to npu-smi info for Huawei Ascend NPUs (the matching tool must be installed on the target), showing utilization / memory / temperature / power. Monitoring only — it does not affect build or deploy scheduling.',
+  gpuHint: 'When checked, the status overview additionally collects accelerator metrics: nvtop -s for GPUs, automatically falling back to nvidia-smi when an older nvtop cannot run -s, or to npu-smi info for Huawei Ascend NPUs (the matching tool must be installed on the target), showing utilization / memory / temperature / power. Monitoring only — it does not affect build or deploy scheduling.',
   gpuBadge: 'GPU',  fieldSharedBuild: 'Cluster-shared build machine',
   fieldSharedBuildCheckbox: 'Share this machine for builds across the cluster',
   sharedBuildHint: 'When on, peer environments granted the shared-build ACL may dispatch build jobs onto this machine via a peer:<env-name> selector (e.g. peer:prod). Jobs queue in the local build pool’s FIFO alongside local ones; SSH credentials never leave this environment, and peer workspaces/artifacts only transit temp files (never the local artifact store). Requires build labels first; local build/deploy is unaffected.',

@@ -258,11 +258,12 @@ func TestMetricsCollectScript(t *testing.T) {
 		t.Fatalf("probe-only script should not contain nvtop/npu-smi:\n%s", probe[2])
 	}
 
-	// GPU/NPU 版:追加 nvtop 与 npu-smi 两段(各带 timeout 兜底),且与 dmidecode 段互不干扰。
+	// GPU/NPU 版:追加 nvtop / npu-smi / nvidia-smi 三段(各带 timeout 兜底),且与 dmidecode 段互不干扰。
 	gpuScript := metricsCollectArgs(false, true)[2]
-	if !strings.Contains(gpuScript, metricMarker+secGpu) || !strings.Contains(gpuScript, `timeout 4 nvtop -s 2>/dev/null`) ||
-		!strings.Contains(gpuScript, metricMarker+secNpu) || !strings.Contains(gpuScript, `timeout 4 npu-smi info 2>/dev/null`) {
-		t.Fatalf("gpu script missing nvtop/npu-smi sections:\n%s", gpuScript)
+	if !strings.Contains(gpuScript, metricMarker+secGpu) || !strings.Contains(gpuScript, `timeout 3 nvtop -s 2>/dev/null`) ||
+		!strings.Contains(gpuScript, metricMarker+secNpu) || !strings.Contains(gpuScript, `timeout 3 npu-smi info 2>/dev/null`) ||
+		!strings.Contains(gpuScript, metricMarker+secNvSmi) || !strings.Contains(gpuScript, `timeout 2 `+nvidiaSMIQuery+` 2>/dev/null`) {
+		t.Fatalf("gpu script missing nvtop/npu-smi/nvidia-smi sections:\n%s", gpuScript)
 	}
 	if strings.Contains(gpuScript, "dmidecode") {
 		t.Fatalf("gpu-only script should not contain dmidecode:\n%s", gpuScript)
@@ -503,6 +504,7 @@ type fakeMetricsHost struct {
 	phys    string
 	gpu     string
 	npu     string
+	nvsmi   string
 }
 
 // linuxFakeHost:全命令可用(真 Linux 形态)。df 列出所有文件系统:两块真实盘 +
@@ -550,6 +552,9 @@ func fakeMetricsStdout(script string, h fakeMetricsHost) string {
 	}
 	if strings.Contains(script, "npu-smi") {
 		sec(secNpu, h.npu)
+	}
+	if strings.Contains(script, "nvidia-smi") {
+		sec(secNvSmi, h.nvsmi)
 	}
 	b.WriteString(metricMarker + secEnd + "\n")
 	return b.String()
@@ -845,6 +850,63 @@ func TestNPUHeadRowDeviceNameWithSpaces(t *testing.T) {
 	// 纯型号仍补厂商前缀。
 	if name, _, _, _, _, ok := npuHeadRow(splitNPURow("| 1     910B4      | OK | 88.2   37   0 / 0 |")); !ok || name != "Ascend 910B4" {
 		t.Fatalf("numeric model should be prefixed with Ascend, got %q ok=%v", name, ok)
+	}
+}
+
+// nvidiaSMISample 取自 comfyui01 的真实 `nvidia-smi --query-gpu=...` 输出(单卡 RTX 2080 Ti)
+// 加一张数据中心卡(风扇 N/A)验证多卡与缺项降级。
+const nvidiaSMISample = `NVIDIA GeForce RTX 2080 Ti, 0, 22528, 160, 21841, 27, 28, 6.27, 300, 405, 0, 0
+NVIDIA A100-SXM4-80GB, 97, 81920, 71202, 10718, 61, [N/A], 95.50, 1560, 1215, 12, 0
+`
+
+func TestNvidiaSMIFromSections(t *testing.T) {
+	// 旧版 nvtop 不支持 -s(段空)+ 无 npu → 回退 nvidia-smi 成功。
+	m := gpuFromSections(map[string]string{secGpu: "", secNpu: "", secNvSmi: nvidiaSMISample})
+	if m == nil || m.Kind != "gpu" || len(m.Devices) != 2 {
+		t.Fatalf("want 2 GPU devices from nvidia-smi, got %+v", m)
+	}
+	d0 := m.Devices[0]
+	mib := int64(1024 * 1024)
+	if d0.Index != 0 || d0.Name != "NVIDIA GeForce RTX 2080 Ti" ||
+		d0.GpuUtil == nil || *d0.GpuUtil != 0 ||
+		d0.MemTotalBytes == nil || *d0.MemTotalBytes != 22528*mib ||
+		d0.MemUsedBytes == nil || *d0.MemUsedBytes != 160*mib ||
+		d0.MemFreeBytes == nil || *d0.MemFreeBytes != 21841*mib ||
+		d0.TempC == nil || *d0.TempC != 27 ||
+		d0.FanSpeedPct == nil || *d0.FanSpeedPct != 28 ||
+		d0.PowerDrawW == nil || *d0.PowerDrawW != 6.27 ||
+		d0.GpuClockMHz == nil || *d0.GpuClockMHz != 300 ||
+		d0.MemClockMHz == nil || *d0.MemClockMHz != 405 ||
+		d0.EncodeUtil == nil || *d0.EncodeUtil != 0 ||
+		d0.DecodeUtil == nil || *d0.DecodeUtil != 0 {
+		t.Fatalf("device0 fields wrong: %+v", d0)
+	}
+	if d0.MemUtil == nil || *d0.MemUtil < 0.70 || *d0.MemUtil > 0.72 {
+		t.Fatalf("device0 memUtil should be computed from used/total: %v", d0.MemUtil)
+	}
+	d1 := m.Devices[1]
+	if d1.GpuUtil == nil || *d1.GpuUtil != 97 || d1.FanSpeedPct != nil ||
+		d1.PowerDrawW == nil || *d1.PowerDrawW != 95.5 ||
+		d1.EncodeUtil == nil || *d1.EncodeUtil != 12 {
+		t.Fatalf("device1 fields wrong (fan should be null for [N/A]): %+v", d1)
+	}
+
+	// 优先级:nvtop > npu-smi > nvidia-smi。
+	if got := gpuFromSections(map[string]string{
+		secGpu: nvidiaGPUSample, secNpu: npuSMIRealSample, secNvSmi: nvidiaSMISample,
+	}); got == nil || got.Kind != "gpu" || len(got.Devices) != 2 || got.Devices[0].Name != "NVIDIA CMP 40HX" {
+		t.Fatalf("nvtop must win over npu/nvidia-smi: %+v", got)
+	}
+	if got := gpuFromSections(map[string]string{
+		secGpu: "Unhandled error in getopt missing argument", secNpu: npuSMIRealSample, secNvSmi: nvidiaSMISample,
+	}); got == nil || got.Kind != "npu" || len(got.Devices) != 2 {
+		t.Fatalf("npu-smi should win over nvidia-smi: %+v", got)
+	}
+	// 空 / 报错文本 / 非 CSV 行 → nil。
+	for _, bad := range []string{"", "  \n", "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n"} {
+		if got := gpuFromSections(map[string]string{secNvSmi: bad}); got != nil {
+			t.Fatalf("bad nvidiasmi section %q should give nil, got %+v", bad, got)
+		}
 	}
 }
 

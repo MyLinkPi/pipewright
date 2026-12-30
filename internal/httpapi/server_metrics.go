@@ -67,10 +67,12 @@ const (
 //   - physmem:`dmidecode -t 17` 物理/分配内存(SMBIOS Type 17 容量之和)。需 root;非 root /
 //     无 dmidecode / 虚拟化未暴露 SMBIOS → 段空 → 0(不展示)。静态量,经 physMem 缓存,
 //     仅缓存未命中时才把该段拼进脚本(成功值长期复用,失败 10min 冷却)。
-//   - gpu / npu:`nvtop -s`(JSON,兼容 NVIDIA/AMD)与 `npu-smi info`(华为昇腾 NPU 文本表)。
-//     **仅勾选「GPU / NPU 机型」(target.Server.Gpu)的服务器才拼进脚本**,两段分开输出;
-//     解析时 nvtop 优先、为空或不可解析时回退 npu-smi。两段各带 `timeout 4` 兜底卡死(见
-//     metricsCollectArgs);未装对应工具 / 无设备 / 输出不可解析 → 该段空 → 该维度 null。
+//   - gpu / npu / nvsmi:`nvtop -s`(JSON,兼容 NVIDIA/AMD)、`npu-smi info`(华为昇腾 NPU
+//     文本表)与 `nvidia-smi --query-gpu=...`(CSV,旧版 nvtop 不支持 `-s` 时的 GPU 回退)。
+//     **仅勾选「GPU / NPU 机型」(target.Server.Gpu)的服务器才拼进脚本**,三段分开输出;
+//     解析优先级 nvtop → npu-smi → nvidia-smi,为空或不可解析时依次回退。三段共带
+//     `timeout 3/3/2` 兜底卡死(最坏合计 8s,见 metricsCollectArgs);未装对应工具 / 无设备 /
+//     输出不可解析 → 该段空 → 该维度 null。
 //   - end:收尾标记,保证脚本恒以 0 退出(段命令失败不影响整体执行)。
 const metricMarker = "##PW:"
 
@@ -83,8 +85,14 @@ const (
 	secPhysMem = "physmem"
 	secGpu     = "gpu"
 	secNpu     = "npu"
+	secNvSmi   = "nvsmi"
 	secEnd     = "end"
 )
+
+// nvidiaSMIQuery 是 nvidia-smi 的固定查询参数(CSV 无表头无单位,每卡一行)。
+// 字段顺序:名称, GPU 利用率%, 显存总量/已用/剩余(MiB), 温度(C), 风扇%, 功耗(W),
+// 核心频率/显存频率(MHz), 编码/解码利用率%。不支持的字段输出 `[N/A]` → 解析为 null。
+const nvidiaSMIQuery = "nvidia-smi --query-gpu=name,utilization.gpu,memory.total,memory.used,memory.free,temperature.gpu,fan.speed,power.draw,clocks.current.graphics,clocks.current.memory,utilization.encoder,utilization.decoder --format=csv,noheader,nounits"
 
 // metricsCollectArgs 返回单台一次性采集命令(sh -c 脚本;sh 在 Linux/macOS 恒在,
 // 与 target.Upload / build.DetectRemoteCLI 的 sh -c 组合命令同款做法)。
@@ -108,14 +116,16 @@ func metricsCollectArgs(probePhys, gpu bool) []string {
 			`dmidecode -t 17 2>/dev/null`)
 	}
 	if gpu {
-		// 各段 `timeout 4` 兜底:驱动异常时工具可能长时间卡住,不设上限会把整台机的 CPU/内存/
-		// 磁盘采集一起拖进 10s 总超时(两段最坏合计 8s,仍在总预算内)。普通 GPU 机无 npu-smi、
-		// NPU 机无 nvtop 时命令立即失败(127),只留下空段,几乎零额外延迟。
+		// 各段 timeout 兜底:驱动异常时工具可能长时间卡住,不设上限会把整台机的 CPU/内存/
+		// 磁盘采集一起拖进 10s 总超时(三段 3+3+2=8s 最坏仍在总预算内)。普通 GPU 机无
+		// npu-smi、NPU 机无 nvtop 时命令立即失败(127),只留下空段,几乎零额外延迟。
 		parts = append(parts,
 			`echo "`+metricMarker+secGpu+`"`,
-			`timeout 4 nvtop -s 2>/dev/null`,
+			`timeout 3 nvtop -s 2>/dev/null`,
 			`echo "`+metricMarker+secNpu+`"`,
-			`timeout 4 npu-smi info 2>/dev/null`)
+			`timeout 3 npu-smi info 2>/dev/null`,
+			`echo "`+metricMarker+secNvSmi+`"`,
+			`timeout 2 `+nvidiaSMIQuery+` 2>/dev/null`)
 	}
 	parts = append(parts, `echo "`+metricMarker+secEnd+`"`)
 	return []string{"sh", "-c", strings.Join(parts, "; ")}
@@ -397,13 +407,17 @@ func parseNVTopBytes(s string) (int64, bool) {
 }
 
 // gpuFromSections 解析显卡/NPU 指标:nvtop 段(JSON)优先,空或解析失败时回退 npu 段
-// (`npu-smi info` 文本表)。两段均不可用(非 GPU/NPU 机型未拼段 / 未装工具 / 无设备 /
-// 解析失败)→ nil(卡片该行「不可用」,不报错、不影响其它维度)。
+// (`npu-smi info` 文本表),再回退 nvsmi 段(nvidia-smi CSV,覆盖旧版 nvtop 不支持 -s)。
+// 三段均不可用(非 GPU/NPU 机型未拼段 / 未装工具 / 无设备 / 解析失败)→ nil(卡片该行
+// 「不可用」,不报错、不影响其它维度)。
 func gpuFromSections(sections map[string]string) *gpuMetric {
 	if m := nvtopFromSection(sections[secGpu]); m != nil {
 		return m
 	}
-	return npuFromSection(sections[secNpu])
+	if m := npuFromSection(sections[secNpu]); m != nil {
+		return m
+	}
+	return nvidiaSMIFromSection(sections[secNvSmi])
 }
 
 func nvtopFromSection(s string) *gpuMetric {
@@ -609,6 +623,75 @@ func npuFromSection(s string) *gpuMetric {
 		return nil
 	}
 	return &gpuMetric{Kind: "npu", Devices: devices}
+}
+
+// ─── nvidia-smi 段解析(旧版 nvtop 不支持 -s 时的 GPU 回退)────────────────────
+
+// nvidiaSMIFromSection 解析 `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`
+// 输出(每卡一行,逗号分隔)。MiB 换算为字节;`[N/A]`/缺项 → 对应字段 null。
+// 空 / 无有效行 / 解析失败 → nil。
+func nvidiaSMIFromSection(s string) *gpuMetric {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	devices := make([]gpuDeviceMetric, 0)
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, ",")
+		// 12 列:名称 + 11 个数值列;名称本身若含逗号按右侧 11 列对齐,避免错位。
+		if len(parts) <= 11 {
+			continue
+		}
+		name := strings.TrimSpace(strings.Join(parts[:len(parts)-11], ","))
+		if name == "" || name == "name" {
+			continue
+		}
+		f := make([]string, 11)
+		for i, p := range parts[len(parts)-11:] {
+			f[i] = strings.TrimSpace(p)
+		}
+		num := func(i int) *float64 {
+			if v, ok := parseNVTopNum(f[i]); ok {
+				return &v
+			}
+			return nil
+		}
+		dev := gpuDeviceMetric{
+			Index:       len(devices),
+			Name:        name,
+			GpuUtil:     num(0),
+			TempC:       num(4),
+			FanSpeedPct: num(5),
+			PowerDrawW:  num(6),
+			GpuClockMHz: num(7),
+			MemClockMHz: num(8),
+			EncodeUtil:  num(9),
+			DecodeUtil:  num(10),
+		}
+		// 显存字段单位 MiB(与 npu-smi 同口径 1024²)。
+		mibBytes := func(i int) *int64 {
+			if v, ok := parseNVTopBytes(f[i]); ok {
+				b := v * npuMBBytes
+				return &b
+			}
+			return nil
+		}
+		dev.MemTotalBytes = mibBytes(1)
+		dev.MemUsedBytes = mibBytes(2)
+		dev.MemFreeBytes = mibBytes(3)
+		if dev.MemTotalBytes != nil && *dev.MemTotalBytes > 0 && dev.MemUsedBytes != nil {
+			util := float64(*dev.MemUsedBytes) * 100 / float64(*dev.MemTotalBytes)
+			dev.MemUtil = &util
+		}
+		devices = append(devices, dev)
+	}
+	if len(devices) == 0 {
+		return nil
+	}
+	return &gpuMetric{Kind: "gpu", Devices: devices}
 }
 
 // ─── 物理内存缓存 ──────────────────────────────────────────────────────────────
