@@ -440,6 +440,50 @@ func genSelfSignedWithSANs(t *testing.T, signer crypto.Signer, notAfterDays int,
 		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
 }
 
+// genCertWithIssuer 用 CA(Subject Organization/CN 指定)签发带 SAN 的叶子证书,返回 (certPEM, keyPEM)。
+func genCertWithIssuer(t *testing.T, signer crypto.Signer, issuerOrg, issuerCN string, sans ...string) (string, string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(now.UnixNano()),
+		Subject:               pkix.Name{Organization: []string{issuerOrg}, CommonName: issuerCN},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatalf("生成 CA:%v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("解析 CA:%v", err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(now.UnixNano() + 1),
+		Subject:      pkix.Name{CommonName: sans[0]},
+		DNSNames:     sans,
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(30 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, signer.Public(), caKey)
+	if err != nil {
+		t.Fatalf("签发叶子证书:%v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(signer)
+	if err != nil {
+		t.Fatalf("序列化私钥:%v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+}
+
 // TestReplaceManual:导入证书上传新证书原位替换 —— id/引用不变、密文与元数据更新、联动下发;
 // 主域护栏与不再覆盖基域清理;非 manual / 不配对 / 主域冲突 / 不存在 的拒绝路径。
 func TestReplaceManual(t *testing.T) {
@@ -571,7 +615,7 @@ func TestKeyTypeOfLeaf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, edPub, err := ed25519.GenerateKey(rand.Reader)
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,6 +632,101 @@ func TestKeyTypeOfLeaf(t *testing.T) {
 		if got := keyTypeOfLeaf(&x509.Certificate{PublicKey: tc.pub}); got != tc.want {
 			t.Fatalf("%s 应判为 %q,得 %q", tc.name, tc.want, got)
 		}
+	}
+	if got := keyAlgoOfLeaf(&x509.Certificate{PublicKey: edPub}); got != "ed25519" {
+		t.Fatalf("Ed25519 展示算法应为 ed25519,得 %q", got)
+	}
+}
+
+// TestProviderFromIssuer 证书供应商归属:Organization 优先并归一常见品牌,缺省回退 CN。
+func TestProviderFromIssuer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		org  []string
+		cn   string
+		want string
+	}{
+		{"Let's Encrypt R11", []string{"Let's Encrypt"}, "R11", "Let's Encrypt"},
+		{"DigiCert Inc", []string{"DigiCert Inc"}, "DigiCert TLS RSA SHA256 2020 CA1", "DigiCert"},
+		{"ZeroSSL", []string{"ZeroSSL"}, "ZeroSSL RSA Domain Secure Site CA", "ZeroSSL"},
+		{"fallback CN", nil, "Some CA", "Some CA"},
+		{"超长组织名按 32 字符截断", []string{strings.Repeat("A", 40)}, "", strings.Repeat("A", 32)},
+	} {
+		if got := providerFromIssuer(pkix.Name{Organization: tc.org, CommonName: tc.cn}); got != tc.want {
+			t.Fatalf("%s:供应商应为 %q,得 %q", tc.name, tc.want, got)
+		}
+	}
+	// 多字节字符按 rune 截断:不能切坏 UTF-8,也不能超过 ca 列宽(MySQL VARCHAR(32))。
+	longZh := "示例证书颁发机构组织名称用于验证超长截断与多字节字符安全性以及数据库列宽"
+	if got := providerFromIssuer(pkix.Name{Organization: []string{longZh}}); got != string([]rune(longZh)[:maxProviderLen]) {
+		t.Fatalf("超长中文组织名应截断为前 %d 个字符,得 %q", maxProviderLen, got)
+	}
+}
+
+// TestImportDerivesProviderAndAlgorithm 导入/替换证书时从叶子解析供应商与算法并落库展示。
+func TestImportDerivesProviderAndAlgorithm(t *testing.T) {
+	db := storetest.OpenDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, passSealer{}).(*service)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM := genCertWithIssuer(t, rsaKey, "Let's Encrypt", "R11", "a.example.com")
+	c, err := svc.Import(ctx, ImportInput{CertPEM: certPEM, KeyPEM: keyPEM})
+	if err != nil {
+		t.Fatalf("导入:%v", err)
+	}
+	if c.CA != "Let's Encrypt" || c.KeyType != KeyTypeRSA2048 {
+		t.Fatalf("导入证书应展示供应商/算法 Let's Encrypt / rsa-2048,得 %q / %q", c.CA, c.KeyType)
+	}
+
+	// 原位替换为新供应商/新算法 → 展示元数据随新证书更新。
+	ecKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert2, key2 := genCertWithIssuer(t, ecKey, "DigiCert Inc", "DigiCert TLS RSA SHA256 2020 CA1", "a.example.com")
+	c2, err := svc.Replace(ctx, c.ID, ImportInput{CertPEM: cert2, KeyPEM: key2})
+	if err != nil {
+		t.Fatalf("替换:%v", err)
+	}
+	if c2.CA != "DigiCert" || c2.KeyType != KeyTypeEC384 {
+		t.Fatalf("替换后应更新为 DigiCert / ec-384,得 %q / %q", c2.CA, c2.KeyType)
+	}
+}
+
+// TestRefreshManualMetaBackfillsLegacyRows 启动回填为存量导入证书补齐缺失的供应商/算法。
+func TestRefreshManualMetaBackfillsLegacyRows(t *testing.T) {
+	db := storetest.OpenDB(t)
+	ctx := context.Background()
+	svc := New(db, nil, passSealer{}).(*service)
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM := genCertWithIssuer(t, key, "ZeroSSL", "ZeroSSL ECC Domain Secure Site CA", "legacy.example.com")
+	sealedCert, _ := svc.vault.SealSecret([]byte(certPEM))
+	sealedKey, _ := svc.vault.SealSecret([]byte(keyPEM))
+	legacy := &Certificate{
+		ID: "c-legacy", PrimaryDomain: "legacy.example.com", Domains: []string{"legacy.example.com"},
+		Source: SourceManual, Validation: ValidationManual, Status: StatusIssued,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if err := svc.store.insertWithPEM(ctx, legacy, sealedCert, sealedKey); err != nil {
+		t.Fatalf("seed legacy: %v", err)
+	}
+	if _, err := svc.BackfillFromServiceReg(ctx); err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+	got, err := svc.store.get(ctx, "c-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CA != "ZeroSSL" || got.KeyType != KeyTypeEC256 {
+		t.Fatalf("存量导入证书应补齐供应商/算法 ZeroSSL / ec-256,得 %q / %q", got.CA, got.KeyType)
 	}
 }
 

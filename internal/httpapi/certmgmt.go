@@ -33,7 +33,7 @@ type certDTO struct {
 	PrimaryDomain string   `json:"primaryDomain"`
 	Domains       []string `json:"domains"`
 	Source        string   `json:"source"`     // acme | manual
-	CA            string   `json:"ca"`         // letsencrypt | zerossl | buypass(manual 为空)
+	CA            string   `json:"ca"`         // acme: letsencrypt | zerossl | buypass;manual: 证书供应商(展示用)
 	Validation    string   `json:"validation"` // dns | manual
 	DNSProviderID string   `json:"dnsProviderId"`
 	KeyType       string   `json:"keyType"`

@@ -39,10 +39,10 @@ export interface Cert {
   primaryDomain: string
   domains: string[]
   source: CertSource
-  ca: CertCA | ''
+  ca: string
   validation: CertValidation
   dnsProviderId: string
-  keyType: CertKeyType
+  keyType: string
   autoRenew: boolean
   status: CertStatus
   statusDetail: string

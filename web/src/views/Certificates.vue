@@ -577,8 +577,10 @@ async function submitImport(): Promise<void> {
                 <span class="tag" :class="r.cert.source === 'acme' ? 'tag--acme' : 'tag--manual'">
                   {{ r.cert.source === 'acme' ? t('certMgmt.sourceAcme') : t('certMgmt.sourceManual') }}
                 </span>
-                <span v-if="r.cert.ca" class="tag tag--ca">{{ r.cert.ca }}</span>
-                <span class="tag tag--key mono">{{ r.cert.keyType }}</span>
+                <span v-if="r.cert.ca || (r.cert.source === 'manual' && r.cert.issuer)" class="tag tag--ca">
+                  {{ r.cert.ca || r.cert.issuer }}
+                </span>
+                <span v-if="r.cert.keyType" class="tag tag--key mono">{{ r.cert.keyType }}</span>
               </td>
               <td class="cell-provider">{{ r.cert.validation === 'dns' ? providerName(r.cert.dnsProviderId) : '—' }}</td>
               <td>

@@ -25,9 +25,11 @@ package certmgmt
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/pem"
 	"errors"
@@ -134,6 +136,9 @@ const maxDomains = 32
 // maxPEMBytes 是单段 PEM 的大小上限(与 servicereg 一致)。
 const maxPEMBytes = 64 * 1024
 
+// maxProviderLen 是导入证书供应商展示名(写入 ca 列)的最大字符数,对齐 certificates.ca VARCHAR(32)。
+const maxProviderLen = 32
+
 // opTimeout 是单次签发/续期的总超时(ACME + DNS 传播等待)。
 const opTimeout = 10 * time.Minute
 
@@ -143,10 +148,10 @@ type Certificate struct {
 	PrimaryDomain string    // acme.sh 的证书主键(-d 第一域);导入证书 = 首个 SAN
 	Domains       []string  // 全量 SAN(含主域,小写去重)
 	Source        string    // acme | manual
-	CA            string    // letsencrypt | zerossl | buypass(manual 为空)
+	CA            string    // acme: letsencrypt | zerossl | buypass;manual: 证书供应商(叶子 Issuer,展示用)
 	Validation    string    // dns | manual
 	DNSProviderID string    // DNS-01 凭据来源(acme 必填)
-	KeyType       string    // ec-256 | ec-384 | rsa-2048 | rsa-3072 | rsa-4096
+	KeyType       string    // acme: 平台密钥类型枚举;manual: 叶子公钥算法(展示用,如 ec-256 / rsa-2048)
 	AutoRenew     bool      // 平台 Sweeper 是否自动续期(仅 acme 有意义)
 	Status        string    // pending | issued | failed
 	StatusDetail  string    // 人话:进行中说明 / 失败原因 / 下发提示
@@ -375,7 +380,9 @@ func (s *service) Import(ctx context.Context, in ImportInput) (*Certificate, err
 		PrimaryDomain: primary,
 		Domains:       domains,
 		Source:        SourceManual,
+		CA:            meta.provider,
 		Validation:    ValidationManual,
+		KeyType:       meta.keyType,
 		Status:        StatusIssued,
 		Subject:       meta.subject,
 		Issuer:        meta.issuer,
@@ -442,6 +449,8 @@ func (s *service) Replace(ctx context.Context, id string, in ImportInput) (*Cert
 		ID:            id,
 		PrimaryDomain: primary,
 		Domains:       domains,
+		CA:            meta.provider,
+		KeyType:       meta.keyType,
 		Subject:       meta.subject,
 		Issuer:        meta.issuer,
 		NotBefore:     meta.notBefore,
@@ -1073,9 +1082,65 @@ func (s *service) SweepOnce(ctx context.Context) (int, error) {
 
 // BackfillFromServiceReg 幂等回填 servicereg 存量孤儿证书(source=manual;失败仅记日志不阻断
 // 启动)。先清理历史版本回填出的冻结副本,再回填 —— 顺序保证清掉的副本不会被再次搬回来。
+// 回填后顺手为存量导入证书补齐供应商/算法元数据(老版本导入时未解析)。
 func (s *service) BackfillFromServiceReg(ctx context.Context) (int, error) {
 	s.cleanupBackfillCopies(ctx)
-	return s.store.BackfillFromServiceReg(ctx)
+	n, err := s.store.BackfillFromServiceReg(ctx)
+	if err != nil {
+		return n, err
+	}
+	if m := s.refreshManualMeta(ctx); m > 0 {
+		s.logf("[certmgmt] 已为 %d 张导入证书补齐供应商/算法信息", m)
+	}
+	return n, nil
+}
+
+// refreshManualMeta 为存量导入证书补齐缺失的供应商(ca)与算法(key_type):解密库内证书,
+// 从叶子 Issuer/公钥重新解析落库。幂等;单行失败跳过不阻断启动。
+func (s *service) refreshManualMeta(ctx context.Context) int {
+	if s.vault == nil {
+		return 0
+	}
+	certs, err := s.store.list(ctx)
+	if err != nil {
+		s.logf("[certmgmt] 导入证书元数据补齐跳过(列证书失败):%v", err)
+		return 0
+	}
+	n := 0
+	for i := range certs {
+		c := certs[i]
+		if c.Source != SourceManual || (c.CA != "" && c.KeyType != "") {
+			continue
+		}
+		sealed, _, ok, err := s.store.getSealed(ctx, c.ID)
+		if err != nil || !ok {
+			continue
+		}
+		certPEM, err := s.vault.OpenSecret(sealed)
+		if err != nil {
+			continue
+		}
+		leaf := leafFromPEM(string(certPEM))
+		if leaf == nil {
+			continue
+		}
+		meta := leafMeta(leaf)
+		ca, keyType := meta.provider, meta.keyType
+		if ca == "" {
+			ca = c.CA
+		}
+		if keyType == "" {
+			keyType = c.KeyType
+		}
+		if ca == c.CA && keyType == c.KeyType {
+			continue
+		}
+		if err := s.store.setManualMeta(ctx, c.ID, ca, keyType); err != nil {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // cleanupBackfillCopies 删除历史版本回填产生的冻结副本行(status_detail 带回填标记,且
@@ -1315,6 +1380,8 @@ func dnsEnvFor(providerType, apiID, secret string) [][2]string {
 type certMeta struct {
 	subject   string
 	issuer    string
+	provider  string // 证书供应商(展示用,来自 Issuer Organization/CN)
+	keyType   string // 公钥算法(展示用;平台白名单外的算法返回原始描述)
 	notBefore time.Time
 	notAfter  time.Time
 }
@@ -1386,6 +1453,77 @@ func keyTypeOrUnknown(keyType string) string {
 	return keyType
 }
 
+// keyAlgoOfLeaf 推导叶子证书公钥算法的展示名:平台密钥类型枚举优先,白名单外
+// (Ed25519 / 非标准 RSA 位数等)返回可读描述而非空串。
+func keyAlgoOfLeaf(leaf *x509.Certificate) string {
+	if kt := keyTypeOfLeaf(leaf); kt != "" {
+		return kt
+	}
+	switch pub := leaf.PublicKey.(type) {
+	case ed25519.PublicKey:
+		return "ed25519"
+	case *rsa.PublicKey:
+		if pub.N != nil {
+			return fmt.Sprintf("rsa-%d", pub.N.BitLen())
+		}
+	case *ecdsa.PublicKey:
+		if pub.Curve != nil {
+			name := strings.ToLower(pub.Curve.Params().Name)
+			if strings.HasPrefix(name, "p-") {
+				name = "ec-" + strings.TrimPrefix(name, "p-")
+			}
+			return name
+		}
+	}
+	return ""
+}
+
+// providerFromIssuer 从叶子 Issuer 推导证书供应商(展示用):Organization 优先
+// (Let's Encrypt / DigiCert Inc / ZeroSSL...),缺省回退 CommonName;常见品牌归一为短名。
+func providerFromIssuer(issuer pkix.Name) string {
+	raw := ""
+	for _, o := range issuer.Organization {
+		if s := strings.TrimSpace(o); s != "" {
+			raw = s
+			break
+		}
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(issuer.CommonName)
+	}
+	if raw == "" {
+		return ""
+	}
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "let's encrypt") || strings.Contains(lower, "letsencrypt"):
+		return "Let's Encrypt"
+	case strings.Contains(lower, "zerossl"):
+		return "ZeroSSL"
+	case strings.Contains(lower, "buypass"):
+		return "BuyPass"
+	case strings.Contains(lower, "digicert"):
+		return "DigiCert"
+	case strings.Contains(lower, "google trust services"):
+		return "Google Trust Services"
+	case strings.Contains(lower, "globalsign"):
+		return "GlobalSign"
+	case strings.Contains(lower, "sectigo") || strings.Contains(lower, "comodo"):
+		return "Sectigo"
+	case strings.Contains(lower, "ssl.com"):
+		return "SSL.com"
+	case strings.Contains(lower, "entrust"):
+		return "Entrust"
+	case strings.Contains(lower, "amazon"):
+		return "Amazon Trust Services"
+	}
+	// ca 列在 MySQL 为 VARCHAR(32)(按字符计数):按 rune 截断,避免超长或切坏多字节字符。
+	if rs := []rune(raw); len(rs) > maxProviderLen {
+		return string(rs[:maxProviderLen])
+	}
+	return raw
+}
+
 // storedFacts 是库内密文证书的实况快照:签发/续期判据是「库列(key_type/domains)为目标
 // 值,密文证书为实况」,两者不一致(切换加密算法、追加域名)即全新签发。
 type storedFacts struct {
@@ -1419,6 +1557,8 @@ func leafMeta(leaf *x509.Certificate) certMeta {
 	m := certMeta{
 		subject:   strings.TrimSpace(leaf.Subject.String()),
 		issuer:    strings.TrimSpace(leaf.Issuer.CommonName),
+		provider:  providerFromIssuer(leaf.Issuer),
+		keyType:   keyAlgoOfLeaf(leaf),
 		notBefore: leaf.NotBefore.UTC(),
 		notAfter:  leaf.NotAfter.UTC(),
 	}

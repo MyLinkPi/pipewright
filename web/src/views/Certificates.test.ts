@@ -205,3 +205,22 @@ describe('Certificates — 单域名证书升级双域名', () => {
     expect(wrapper.find('.modal').exists()).toBe(true)
   })
 })
+
+describe('Certificates — 导入证书供应商与算法展示', () => {
+  it('manual 证书展示供应商 ca 与公钥算法 keyType;ca 缺失时回退 issuer,未知算法不显示标签', async () => {
+    const withMeta = { ...makeCert('c-meta', 'manual', 'meta.example.com'), ca: 'DigiCert', keyType: 'rsa-2048' }
+    const legacy = { ...makeCert('c-legacy', 'manual', 'legacy.example.com'), ca: '', keyType: '', issuer: 'Legacy CA' }
+    const acme = makeCert('c-acme', 'acme', 'a.example.com')
+    const wrapper = await mountPage([withMeta, legacy, acme])
+    const rows = wrapper.findAll('tbody tr.datarow')
+
+    expect(rows[0]!.find('.tag--ca').text()).toBe('DigiCert')
+    expect(rows[0]!.find('.tag--key').text()).toBe('rsa-2048')
+    // 老存量行尚无 ca/keyType:供应商回退展示 issuer CN,算法无值则不渲染标签。
+    expect(rows[1]!.find('.tag--ca').text()).toBe('Legacy CA')
+    expect(rows[1]!.find('.tag--key').exists()).toBe(false)
+    // acme 证书语义不变:ca 为平台枚举,keyType 为平台算法枚举。
+    expect(rows[2]!.find('.tag--ca').text()).toBe('letsencrypt')
+    expect(rows[2]!.find('.tag--key').text()).toBe('ec-256')
+  })
+})

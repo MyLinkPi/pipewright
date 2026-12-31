@@ -107,11 +107,12 @@ func (s *Store) updateWithPEM(ctx context.Context, c *Certificate, sealedCert, s
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE certificates
-		 SET primary_domain = ?, domains = ?, cert_pem_sealed = ?, key_pem_sealed = ?,
+		 SET primary_domain = ?, domains = ?, ca = ?, key_type = ?,
+		     cert_pem_sealed = ?, key_pem_sealed = ?,
 		     subject = ?, issuer = ?, not_before = ?, not_after = ?, last_issued_at = ?,
 		     status = ?, status_detail = ?, updated_at = ?
 		 WHERE id = ?`,
-		c.PrimaryDomain, joinDomains(c.Domains), sealedCert, sealedKey,
+		c.PrimaryDomain, joinDomains(c.Domains), c.CA, c.KeyType, sealedCert, sealedKey,
 		c.Subject, c.Issuer, fmtTime(c.NotBefore), fmtTime(c.NotAfter), now,
 		StatusIssued, truncate(detail, 2000), now, c.ID,
 	)
@@ -232,6 +233,20 @@ func (s *Store) setKeyType(ctx context.Context, id, keyType string) error {
 		keyType, time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
 		return fmt.Errorf("certmgmt: set key type: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// setManualMeta 仅更新导入证书的展示元数据(供应商 ca / 公钥算法 key_type)。
+func (s *Store) setManualMeta(ctx context.Context, id, ca, keyType string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE certificates SET ca = ?, key_type = ?, updated_at = ? WHERE id = ?`,
+		ca, keyType, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return fmt.Errorf("certmgmt: set manual meta: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
@@ -364,9 +379,9 @@ func (s *Store) BackfillFromServiceReg(ctx context.Context) (int, error) {
 		now := time.Now().UTC().Format(time.RFC3339)
 		if _, ierr := s.db.ExecContext(ctx,
 			`INSERT INTO certificates
-			   (id, primary_domain, domains, source, validation, auto_renew, status, status_detail,
+			   (id, primary_domain, domains, source, ca, key_type, validation, auto_renew, status, status_detail,
 			    cert_pem_sealed, key_pem_sealed, subject, not_after, last_issued_at, created_at, updated_at)
-			 VALUES (?, ?, ?, 'manual', 'manual', 0, 'issued', ?,
+			 VALUES (?, ?, ?, 'manual', '', '', 'manual', 0, 'issued', ?,
 			         ?, ?, ?, ?, ?, ?, ?)`,
 			newID(), base, base, backfillDetail, v.certSealed, v.keySealed, truncate(v.subject, 1000), v.expires,
 			v.created, coalesceTime(v.created), now,
