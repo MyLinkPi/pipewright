@@ -191,7 +191,7 @@ func TestSyncCertPEMs(t *testing.T) {
 }
 
 func TestMirrorURLAndDaemonJSONTLS(t *testing.T) {
-	tlsCfg := &Config{ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001, TLSCertID: "cert-1"}
+	tlsCfg := &Config{Enabled: true, ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001, TLSCertID: "cert-1"}
 	if got := mirrorURL(tlsCfg); got != "https://ctrl:5001" {
 		t.Fatalf("TLS mirror url = %q", got)
 	}

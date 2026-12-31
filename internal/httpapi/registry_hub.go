@@ -50,6 +50,7 @@ type registryHubConfigDTO struct {
 	ExternalAddr             string  `json:"externalAddr"`
 	SuggestedAddr            string  `json:"suggestedAddr"`
 	UpstreamURL              string  `json:"upstreamUrl"`
+	ProxyURL                 string  `json:"proxyUrl"`
 	ArtifactPort             int     `json:"artifactPort"`
 	CachePort                int     `json:"cachePort"`
 	ArtifactDataDir          string  `json:"artifactDataDir"`
@@ -71,6 +72,7 @@ func toRegistryHubConfigDTO(c *registryhub.Config, svc registryHubService) regis
 		ExternalAddr:             c.ExternalAddr,
 		SuggestedAddr:            registryhub.DetectOutboundAddr(),
 		UpstreamURL:              c.UpstreamURL,
+		ProxyURL:                 c.ProxyURL,
 		ArtifactPort:             c.ArtifactPort,
 		CachePort:                c.CachePort,
 		ArtifactDataDir:          c.ArtifactDataDir,
@@ -97,6 +99,8 @@ func writeRegistryHubError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_addr", "外部地址非法:须为纯 host/IP(不含协议/端口),启用时必填")
 	case errors.Is(err, registryhub.ErrInvalidUpstream):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_upstream", "上游地址非法:须为 http/https 且含主机名")
+	case errors.Is(err, registryhub.ErrInvalidProxy):
+		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_proxy", "上游 registry 代理地址非法:须为 http/https 且含主机名(不含凭据/查询参数)")
 	case errors.Is(err, registryhub.ErrInvalidPort):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_port", "端口非法:须为 1-65535,且制品/缓存端口不得相同")
 	case errors.Is(err, registryhub.ErrInvalidDataDir):
@@ -104,7 +108,7 @@ func writeRegistryHubError(w http.ResponseWriter, err error) {
 	case errors.Is(err, registryhub.ErrInvalidTLSCert):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_tls", "TLS 证书非法:证书不存在,或其域名未覆盖外部地址(须公共可信,客户端才能零配置直连)")
 	case errors.Is(err, registryhub.ErrDisabled):
-		writeError(w, http.StatusUnprocessableEntity, "registry_disabled", "内置 registry 未启用:先在设置中开启并保存")
+		writeError(w, http.StatusUnprocessableEntity, "registry_disabled", "内置 registry 未启用且未配置上游 Registry 代理:先开启内置 registry,或填写上游 Registry 代理并保存")
 	case errors.Is(err, registryhub.ErrNoLocalDocker):
 		writeError(w, http.StatusUnprocessableEntity, "no_local_docker", "控制机本机未检测到 docker / docker compose")
 	case errors.Is(err, target.ErrNotFound):
@@ -144,6 +148,7 @@ func makeSaveRegistryHubHandler(svc registryHubService) http.HandlerFunc {
 			Enabled         bool   `json:"enabled"`
 			ExternalAddr    string `json:"externalAddr"`
 			UpstreamURL     string `json:"upstreamUrl"`
+			ProxyURL        string `json:"proxyUrl"`
 			ArtifactPort    int    `json:"artifactPort"`
 			CachePort       int    `json:"cachePort"`
 			ArtifactDataDir string `json:"artifactDataDir"`
@@ -160,6 +165,7 @@ func makeSaveRegistryHubHandler(svc registryHubService) http.HandlerFunc {
 			Enabled:         req.Enabled,
 			ExternalAddr:    req.ExternalAddr,
 			UpstreamURL:     req.UpstreamURL,
+			ProxyURL:        req.ProxyURL,
 			ArtifactPort:    req.ArtifactPort,
 			CachePort:       req.CachePort,
 			ArtifactDataDir: req.ArtifactDataDir,

@@ -91,7 +91,10 @@ func TestRegistryHubPutRequiresCSRF(t *testing.T) {
 }
 
 // applyLocalMachine 是 daemon-apply 成功路径的 fake 本机目标。
-type applyLocalMachine struct{ uploads map[string]string }
+type applyLocalMachine struct {
+	uploads map[string]string
+	mirror  string // docker info 返回的镜像源 JSON(空 → 默认内置 registry 地址)
+}
 
 func (m *applyLocalMachine) Exec(_ context.Context, cmd []string) (string, string, int, error) {
 	joined := strings.Join(cmd, " ")
@@ -104,6 +107,9 @@ func (m *applyLocalMachine) Exec(_ context.Context, cmd []string) (string, strin
 	case strings.Contains(joined, "systemctl restart docker"):
 		return "", "", 0, nil
 	case strings.Contains(joined, "docker info --format"):
+		if m.mirror != "" {
+			return m.mirror, "", 0, nil
+		}
 		return `["http://192.168.1.10:5001"]`, "", 0, nil
 	default:
 		return "", "", 0, nil
@@ -183,6 +189,47 @@ func TestRegistryHubDaemonApplyDisabled(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("未启用应 422, got %d", resp.StatusCode)
+	}
+}
+
+func TestRegistryHubProxyConfigAndApplyWhileDisabled(t *testing.T) {
+	// 未启用内置 registry 时配置上游代理 → 仍可下发 daemon.json。
+	machine := &applyLocalMachine{mirror: `["https://docker.m.daocloud.io"]`}
+	srv, client, csrf := setupRegistryHubServer(t, registryhub.Options{LocalMachine: machine})
+	// 非法代理 → 422。
+	resp := doJSON(t, client, http.MethodPut, srv.URL+"/api/settings/registry", csrf,
+		`{"enabled":false,"proxyUrl":"docker.m.daocloud.io"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("非法代理应 422, got %d", resp.StatusCode)
+	}
+	// 合法保存并回显 proxyUrl。
+	resp = doJSON(t, client, http.MethodPut, srv.URL+"/api/settings/registry", csrf,
+		`{"enabled":false,"proxyUrl":"https://docker.m.daocloud.io/"}`)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("保存代理应 200, got %d body=%s", resp.StatusCode, raw)
+	}
+	var dto map[string]any
+	_ = json.Unmarshal(raw, &dto)
+	if dto["proxyUrl"] != "https://docker.m.daocloud.io" {
+		t.Fatalf("proxyUrl 应归一化回显: %s", raw)
+	}
+	// 未启用仍可下发。
+	resp = doJSON(t, client, http.MethodPost, srv.URL+"/api/registry/daemon-apply", csrf,
+		`{"serverIds":[],"includeLocal":true}`)
+	raw, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("配置代理后下发应 200, got %d body=%s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("本机下发应成功: %s", raw)
+	}
+	uploaded := machine.uploads["/etc/docker/daemon.json.tmp.pipewright"]
+	if !strings.Contains(uploaded, "https://docker.m.daocloud.io") {
+		t.Fatalf("上传内容应指向代理: %q", uploaded)
 	}
 }
 

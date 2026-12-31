@@ -144,6 +144,9 @@ func TestConfigSaveValidation(t *testing.T) {
 		{"未启用空地址合法", SaveInput{Enabled: false, ExternalAddr: ""}, nil},
 		{"上游缺scheme", SaveInput{Enabled: true, ExternalAddr: "h1", UpstreamURL: "1.2.3.4"}, ErrInvalidUpstream},
 		{"上游非法scheme", SaveInput{Enabled: true, ExternalAddr: "h1", UpstreamURL: "ftp://x"}, ErrInvalidUpstream},
+		{"代理缺scheme", SaveInput{ProxyURL: "registry.example.com"}, ErrInvalidProxy},
+		{"代理带凭据", SaveInput{ProxyURL: "https://u:p@registry.example.com"}, ErrInvalidProxy},
+		{"代理合法", SaveInput{ProxyURL: "https://registry.example.com"}, nil},
 		{"端口越界", SaveInput{Enabled: true, ExternalAddr: "h1", ArtifactPort: 70000}, ErrInvalidPort},
 		{"端口相同", SaveInput{Enabled: true, ExternalAddr: "h1", ArtifactPort: 5000, CachePort: 5000}, ErrInvalidPort},
 		{"合法自定义端口", SaveInput{Enabled: true, ExternalAddr: "h1", ArtifactPort: 6000, CachePort: 6001}, nil},
@@ -166,7 +169,7 @@ func TestConfigSaveValidation(t *testing.T) {
 }
 
 func TestAddrHelpers(t *testing.T) {
-	cfg := &Config{ExternalAddr: "10.0.0.5", ArtifactPort: 5000, CachePort: 5001}
+	cfg := &Config{Enabled: true, ExternalAddr: "10.0.0.5", ArtifactPort: 5000, CachePort: 5001}
 	if got := cfg.ArtifactAddr(); got != "10.0.0.5:5000" {
 		t.Fatalf("artifact addr = %q", got)
 	}
@@ -179,7 +182,7 @@ func TestAddrHelpers(t *testing.T) {
 }
 
 func TestDaemonJSONContent(t *testing.T) {
-	cfg := &Config{ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001}
+	cfg := &Config{Enabled: true, ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001}
 	got := string(daemonJSONContent(cfg))
 	want := `{
   "insecure-registries": [
@@ -192,6 +195,71 @@ func TestDaemonJSONContent(t *testing.T) {
 }`
 	if got != want+"\n" {
 		t.Fatalf("daemon.json 内容不符:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestDaemonJSONContentProxyMode(t *testing.T) {
+	// 未启用内置 registry + https 代理:只写 registry-mirrors。
+	cfg := &Config{Enabled: false, ProxyURL: "https://docker.m.daocloud.io"}
+	if got := mirrorURL(cfg); got != "https://docker.m.daocloud.io" {
+		t.Fatalf("proxy mirror url = %q", got)
+	}
+	got := string(daemonJSONContent(cfg))
+	want := `{
+  "registry-mirrors": [
+    "https://docker.m.daocloud.io"
+  ]
+}`
+	if got != want+"\n" {
+		t.Fatalf("https 代理 daemon.json 内容不符:\n%s\nwant:\n%s", got, want)
+	}
+	// 未启用内置 registry + http 代理:额外写入对应 insecure-registries。
+	cfgHTTP := &Config{Enabled: false, ProxyURL: "http://proxy.local:5000"}
+	got = string(daemonJSONContent(cfgHTTP))
+	wantHTTP := `{
+  "insecure-registries": [
+    "proxy.local:5000"
+  ],
+  "registry-mirrors": [
+    "http://proxy.local:5000"
+  ]
+}`
+	if got != wantHTTP+"\n" {
+		t.Fatalf("http 代理 daemon.json 内容不符:\n%s\nwant:\n%s", got, wantHTTP)
+	}
+	// 启用内置 registry 时缓存 registry 优先,代理不生效。
+	enabled := &Config{Enabled: true, ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001, ProxyURL: "https://docker.m.daocloud.io"}
+	if got := mirrorURL(enabled); got != "http://ctrl:5001" {
+		t.Fatalf("启用时应由缓存 registry 接管, got %q", got)
+	}
+}
+
+func TestConfigProxyURLRoundtripAndValidation(t *testing.T) {
+	h := newTestHub(t, Options{})
+	cfg, err := h.Save(context.Background(), SaveInput{Enabled: false, ProxyURL: " https://docker.m.daocloud.io/ "})
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if cfg.ProxyURL != "https://docker.m.daocloud.io" || cfg.Enabled {
+		t.Fatalf("代理归一化不符: %+v", cfg)
+	}
+	reloaded, err := h.Get(context.Background())
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if reloaded.ProxyURL != "https://docker.m.daocloud.io" {
+		t.Fatalf("代理未持久化: %+v", reloaded)
+	}
+	bad := []string{"docker.m.daocloud.io", "ftp://x", "https://user:pass@x", "https://x?a=1", "https://x#f"}
+	for _, raw := range bad {
+		if _, err := h.Save(context.Background(), SaveInput{Enabled: false, ProxyURL: raw}); err == nil || err != ErrInvalidProxy {
+			t.Fatalf("代理 %q 应 ErrInvalidProxy, got %v", raw, err)
+		}
+	}
+	// 清除代理恢复为空,不再允许下发。
+	cleared, err := h.Save(context.Background(), SaveInput{Enabled: false, ProxyURL: ""})
+	if err != nil || cleared.ProxyURL != "" {
+		t.Fatalf("清除代理失败: %+v %v", cleared, err)
 	}
 }
 
@@ -265,7 +333,7 @@ func TestApplyDaemonLocalHappyPath(t *testing.T) {
 		t.Fatalf("应记录备份路径")
 	}
 	// 上传的临时文件内容即生成的 daemon.json。
-	if got := machine.uploads["/etc/docker/daemon.json.tmp.pipewright"]; got != string(daemonJSONContent(&Config{ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001})) {
+	if got := machine.uploads["/etc/docker/daemon.json.tmp.pipewright"]; got != string(daemonJSONContent(&Config{Enabled: true, ExternalAddr: "ctrl", ArtifactPort: 5000, CachePort: 5001})) {
 		t.Fatalf("上传内容不符: %q", got)
 	}
 	// 关键命令齐备:重启 + 验证。
@@ -360,6 +428,35 @@ func TestApplyDaemonDisabled(t *testing.T) {
 	h := newTestHub(t, Options{})
 	if _, err := h.ApplyDaemon(context.Background(), nil, true); err == nil || err != ErrDisabled {
 		t.Fatalf("未启用应 ErrDisabled, got %v", err)
+	}
+}
+
+func TestApplyDaemonDisabledWithProxy(t *testing.T) {
+	machine := &fakeLocalMachine{responses: []fakeResp{
+		{},                  // 探测 docker
+		{},                  // 备份
+		{uploadFirst: true}, // 上传临时文件
+		{},                  // chmod
+		{},                  // dockerd --validate
+		{},                  // mv
+		{},                  // systemctl restart docker
+		{stdout: `["https://docker.m.daocloud.io"]`}, // docker info 验证
+	}}
+	h := newTestHub(t, Options{LocalMachine: machine})
+	if _, err := h.Save(context.Background(), SaveInput{Enabled: false, ProxyURL: "https://docker.m.daocloud.io"}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	results, err := h.ApplyDaemon(context.Background(), nil, true)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(results) != 1 || !results[0].OK || results[0].Error != "" {
+		t.Fatalf("未启用但配置代理时应成功: %+v", results)
+	}
+	got := machine.uploads["/etc/docker/daemon.json.tmp.pipewright"]
+	want := string(daemonJSONContent(&Config{Enabled: false, ProxyURL: "https://docker.m.daocloud.io"}))
+	if got != want || !strings.Contains(got, "https://docker.m.daocloud.io") || strings.Contains(got, "insecure-registries") {
+		t.Fatalf("上传内容不符: %q", got)
 	}
 }
 

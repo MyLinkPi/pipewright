@@ -21,6 +21,8 @@ export interface RegistryHubConfig {
   suggestedAddr: string
   /** 缓存 registry 上游(registry API 地址;切换只影响缓存容器)。 */
   upstreamUrl: string
+  /** 上游 registry 代理(未启用内置镜像仓库时统一下发到各机 daemon.json registry-mirrors)。 */
+  proxyUrl: string
   artifactPort: number
   cachePort: number
   /** 制品/缓存存储目录(配置值;空 = 服务端默认)。 */
@@ -43,6 +45,7 @@ export interface SaveRegistryHubInput {
   enabled: boolean
   externalAddr: string
   upstreamUrl: string
+  proxyUrl: string
   artifactPort: number
   cachePort: number
   artifactDataDir: string

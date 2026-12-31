@@ -9,7 +9,8 @@
 //
 // 各机 daemon.json 只需配一次(registry-mirrors/insecure-registries 指向本 registry 地址),
 // 由设置页手动勾选机器显式下发(唯一触发方式;保存配置不触碰任何机器),覆盖前备份原文件、
-// 自动重启 docker 并验证生效。
+// 自动重启 docker 并验证生效。未启用内置 registry 时可配置「上游 Registry 代理」统一充当
+// 各机 registry-mirrors(明文 http 代理同时写 insecure-registries;启用内置后由缓存接管)。
 //
 // TLS 可选:配置引用「证书管理」的公共可信证书(certID 软引用,PEM 仅进程内解密落盘挂载),
 // 双服务以 HTTPS 服务;此时 daemon.json 只写 https mirrors、不再写 insecure-registries
@@ -18,7 +19,8 @@
 // 设计原则:
 //   - 命令一律 array []string,绝不拼 shell(AC-SEC-02);远端经 target.Service(SSH),
 //     本机经注入的 LocalRunner(os/exec)——两者共用同一 Apply 流程。
-//   - 未 enabled → 一切优雅关闭:构建保持旧行为(本地 tag 不推送)、不部署栈、不下发 daemon.json。
+//   - 未 enabled → 构建/部署/清理优雅关闭(构建保持旧行为:本地 tag 不推送);仅当配置了
+//     上游 Registry 代理时 daemon.json 下发仍可用(镜像源指向该代理)。
 //   - 无 init 副作用、无包级重对象;底层执行器全部可注入(fake 单测不触网/不碰真 docker)。
 package registryhub
 
@@ -64,6 +66,8 @@ var (
 	ErrInvalidDataDir = errors.New("registryhub: invalid data dir")
 	// ErrInvalidTLSCert 表示 tls_cert_id 非法,或所指证书不存在/域名未覆盖外部地址。
 	ErrInvalidTLSCert = errors.New("registryhub: invalid tls cert")
+	// ErrInvalidProxy 表示 proxy_url 非法(非 http(s) 绝对地址或缺主机名)。
+	ErrInvalidProxy = errors.New("registryhub: invalid proxy url")
 )
 
 // reHostAddr 校验 external_addr:纯 host/IPv4(hostname 字符集),不含 scheme/路径/端口
@@ -75,6 +79,7 @@ type Config struct {
 	Enabled         bool
 	ExternalAddr    string // 其他机器可达的控制机地址(host/IP;enabled 时必填)
 	UpstreamURL     string // 缓存 registry 上游(registry API 地址)
+	ProxyURL        string // 上游 registry 代理(未启用内置时下发到各机 daemon.json registry-mirrors;空 = 未配置)
 	ArtifactPort    int
 	CachePort       int
 	ArtifactDataDir string // 制品 registry 存储目录(空 = <BaseDir>/data 默认)
@@ -118,6 +123,7 @@ type SaveInput struct {
 	Enabled         bool
 	ExternalAddr    string
 	UpstreamURL     string
+	ProxyURL        string
 	ArtifactPort    int
 	CachePort       int
 	ArtifactDataDir string
@@ -137,15 +143,15 @@ type configService struct {
 // Get 读取单例配置行;无行返回惰性默认(不写库,与 ai.Config 惰性语义一致)。
 func (s *configService) Get(ctx context.Context) (*Config, error) {
 	var (
-		enabled, artifactPort, cachePort, keep, age   int
-		externalAddr, upstream, artifactDir, cacheDir string
-		tlsCertID                                     string
-		createdStr, updatedStr                        string
+		enabled, artifactPort, cachePort, keep, age int
+		externalAddr, upstream, proxyURL            string
+		artifactDir, cacheDir, tlsCertID            string
+		createdStr, updatedStr                      string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT enabled, external_addr, upstream_url, artifact_port, cache_port, artifact_data_dir, cache_data_dir, tls_cert_id, keep_per_project, max_age_days, created_at, updated_at
+		`SELECT enabled, external_addr, upstream_url, proxy_url, artifact_port, cache_port, artifact_data_dir, cache_data_dir, tls_cert_id, keep_per_project, max_age_days, created_at, updated_at
 		 FROM registry_hub_config WHERE id = 1`,
-	).Scan(&enabled, &externalAddr, &upstream, &artifactPort, &cachePort, &artifactDir, &cacheDir, &tlsCertID, &keep, &age, &createdStr, &updatedStr)
+	).Scan(&enabled, &externalAddr, &upstream, &proxyURL, &artifactPort, &cachePort, &artifactDir, &cacheDir, &tlsCertID, &keep, &age, &createdStr, &updatedStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return &Config{
@@ -161,6 +167,7 @@ func (s *configService) Get(ctx context.Context) (*Config, error) {
 		Enabled:         enabled != 0,
 		ExternalAddr:    strings.TrimSpace(externalAddr),
 		UpstreamURL:     strings.TrimSpace(upstream),
+		ProxyURL:        strings.TrimSpace(proxyURL),
 		ArtifactPort:    artifactPort,
 		CachePort:       cachePort,
 		ArtifactDataDir: strings.TrimSpace(artifactDir),
@@ -206,11 +213,11 @@ func (s *configService) Save(ctx context.Context, in SaveInput) (*Config, error)
 	// 单例 upsert:首存 INSERT(id=1),已存 ON CONFLICT 更新(created_at 保留)。
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO registry_hub_config
-		   (id, enabled, external_addr, upstream_url, artifact_port, cache_port, artifact_data_dir, cache_data_dir, tls_cert_id, keep_per_project, max_age_days, created_at, updated_at)
-		 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) `+
+		   (id, enabled, external_addr, upstream_url, proxy_url, artifact_port, cache_port, artifact_data_dir, cache_data_dir, tls_cert_id, keep_per_project, max_age_days, created_at, updated_at)
+		 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) `+
 			store.UpsertSuffix(store.DialectOf(s.db), []string{"id"},
-				[]string{"enabled", "external_addr", "upstream_url", "artifact_port", "cache_port", "artifact_data_dir", "cache_data_dir", "tls_cert_id", "keep_per_project", "max_age_days", "updated_at"}),
-		enabled, cfg.ExternalAddr, cfg.UpstreamURL, cfg.ArtifactPort, cfg.CachePort, cfg.ArtifactDataDir, cfg.CacheDataDir, cfg.TLSCertID, cfg.KeepPerProject, cfg.MaxAgeDays, nowStr, nowStr,
+				[]string{"enabled", "external_addr", "upstream_url", "proxy_url", "artifact_port", "cache_port", "artifact_data_dir", "cache_data_dir", "tls_cert_id", "keep_per_project", "max_age_days", "updated_at"}),
+		enabled, cfg.ExternalAddr, cfg.UpstreamURL, cfg.ProxyURL, cfg.ArtifactPort, cfg.CachePort, cfg.ArtifactDataDir, cfg.CacheDataDir, cfg.TLSCertID, cfg.KeepPerProject, cfg.MaxAgeDays, nowStr, nowStr,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("registryhub: upsert config: %w", err)
@@ -243,6 +250,7 @@ func NormalizeConfig(in SaveInput, baseDir string) (*Config, error) {
 		Enabled:         in.Enabled,
 		ExternalAddr:    strings.TrimSpace(in.ExternalAddr),
 		UpstreamURL:     strings.TrimSpace(in.UpstreamURL),
+		ProxyURL:        strings.TrimSpace(in.ProxyURL),
 		ArtifactPort:    in.ArtifactPort,
 		CachePort:       in.CachePort,
 		ArtifactDataDir: strings.TrimSpace(in.ArtifactDataDir),
@@ -285,6 +293,16 @@ func NormalizeConfig(in SaveInput, baseDir string) (*Config, error) {
 	}
 	if u, err := url.Parse(cfg.UpstreamURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, ErrInvalidUpstream
+	}
+	if cfg.ProxyURL != "" {
+		if len(cfg.ProxyURL) > 512 {
+			return nil, ErrInvalidProxy
+		}
+		u, err := url.Parse(cfg.ProxyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, ErrInvalidProxy
+		}
+		cfg.ProxyURL = strings.TrimRight(cfg.ProxyURL, "/")
 	}
 	if cfg.ArtifactPort < 1 || cfg.ArtifactPort > 65535 || cfg.CachePort < 1 || cfg.CachePort > 65535 {
 		return nil, ErrInvalidPort

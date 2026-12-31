@@ -107,6 +107,13 @@ function certLabel(c: Cert): string {
 
 const mirrorScheme = computed(() => (cfg.value?.tlsCertId ? 'https' : 'http'))
 
+/** 当前生效的镜像源:启用内置时指向缓存 registry,未启用时指向配置的上游 registry 代理。 */
+const activeMirror = computed(() => {
+  if (!cfg.value) return ''
+  if (cfg.value.enabled) return `${mirrorScheme.value}://${cfg.value.cacheAddr}`
+  return cfg.value.proxyUrl.trim()
+})
+
 async function loadCerts(): Promise<void> {
   try {
     certs.value = (await listCerts()).items
@@ -127,6 +134,7 @@ async function saveConfig(): Promise<void> {
       enabled: cfg.value.enabled,
       externalAddr: cfg.value.externalAddr.trim(),
       upstreamUrl: (isCustomUpstream.value ? upstreamCustom.value : cfg.value.upstreamUrl).trim(),
+      proxyUrl: cfg.value.proxyUrl.trim(),
       artifactPort: Math.floor(Number(cfg.value.artifactPort) || 0),
       cachePort: Math.floor(Number(cfg.value.cachePort) || 0),
       artifactDataDir: cfg.value.artifactDataDir.trim(),
@@ -254,7 +262,10 @@ const inspecting = ref<string>('')
 const inspect = ref<Record<string, RegistryDaemonInspect>>({})
 
 const checkedCount = computed(() => checked.value.size + (includeLocal.value ? 1 : 0))
-const canApply = computed(() => !applying.value && checkedCount.value > 0 && !!cfg.value?.enabled && !!cfg.value.externalAddr)
+const canApply = computed(() => {
+  if (applying.value || checkedCount.value === 0 || !cfg.value) return false
+  return cfg.value.enabled ? !!cfg.value.externalAddr : !!cfg.value.proxyUrl.trim()
+})
 
 function toggleServer(id: string): void {
   const next = new Set(checked.value)
@@ -290,7 +301,7 @@ async function apply(): Promise<void> {
   ]
   const ok = await confirm.open({
     title: t('settingsRegistry.applyConfirmTitle'),
-    body: t('settingsRegistry.applyConfirmBody', { targets: names.join('、'), mirror: `${mirrorScheme.value}://${cfg.value.cacheAddr}` }),
+    body: t('settingsRegistry.applyConfirmBody', { targets: names.join('、'), mirror: activeMirror.value }),
     confirmLabel: t('settingsRegistry.applyConfirmLabel'),
     variant: 'danger',
   })
@@ -350,6 +361,18 @@ onMounted(() => {
           </button>
         </div>
       </div>
+
+      <label v-if="cfg" class="reg-field reg-field--wide">
+        <span class="reg-label">{{ t('settingsRegistry.upstreamProxy') }}</span>
+        <input
+          class="reg-input mono"
+          v-model="cfg.proxyUrl"
+          :disabled="loading"
+          placeholder="https://docker.m.daocloud.io"
+          spellcheck="false"
+        />
+        <span class="reg-hint">{{ t('settingsRegistry.upstreamProxyHint') }}</span>
+      </label>
 
       <div v-if="cfg" class="reg-grid" :class="{ 'reg-grid--off': !cfg.enabled }">
         <label class="reg-field reg-field--wide">
@@ -505,8 +528,9 @@ onMounted(() => {
         </AppButton>
       </div>
 
-      <p v-if="cfg?.enabled && cfg?.tlsCertId" class="reg-warn reg-warn--danger">{{ t('settingsRegistry.applyWarnTls', { mirror: `${mirrorScheme}://${cfg.cacheAddr}` }) }}</p>
-      <p v-else-if="cfg?.enabled" class="reg-warn reg-warn--danger">{{ t('settingsRegistry.applyWarn', { mirror: `${mirrorScheme}://${cfg.cacheAddr}` }) }}</p>
+      <p v-if="cfg?.enabled && cfg?.tlsCertId" class="reg-warn reg-warn--danger">{{ t('settingsRegistry.applyWarnTls', { mirror: activeMirror }) }}</p>
+      <p v-else-if="cfg?.enabled" class="reg-warn reg-warn--danger">{{ t('settingsRegistry.applyWarn', { mirror: activeMirror }) }}</p>
+      <p v-else-if="cfg?.proxyUrl.trim()" class="reg-warn reg-warn--danger">{{ t('settingsRegistry.applyWarnProxy', { mirror: activeMirror }) }}</p>
       <p v-else class="reg-warn">{{ t('settingsRegistry.disabledHint') }}</p>
       <p v-if="serversError" class="reg-err" role="alert">{{ serversError }}</p>
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,9 +28,12 @@ const (
 	LocalTargetID = "local"
 )
 
-// mirrorURL 返回写入 daemon.json 的 registry-mirrors 值(指向缓存 registry;TLS 栈为
-// https,明文栈为 http)。
+// mirrorURL 返回写入 daemon.json 的 registry-mirrors 值:启用内置 registry 时指向缓存
+// registry(TLS 栈为 https,明文栈为 http);未启用时回退到统一配置的上游 registry 代理。
 func mirrorURL(cfg *Config) string {
+	if !cfg.Enabled {
+		return cfg.ProxyURL
+	}
 	scheme := "http"
 	if cfg.TLSEnabled() {
 		scheme = "https"
@@ -37,16 +41,40 @@ func mirrorURL(cfg *Config) string {
 	return scheme + "://" + cfg.CacheAddr()
 }
 
-// daemonJSONContent 生成目标机 /etc/docker/daemon.json 的完整内容(整文件覆盖)。
-// 明文栈:registry-mirrors(明文 HTTP 指向缓存 registry)+ insecure-registries(制品/缓存
-// 地址)。TLS 栈(证书公共可信):只写 https mirrors,**不写 insecure-registries** ——
-// 客户端零配置直连;要求各机构建/部署机信任该证书(ACME 签发即满足)。
-func daemonJSONContent(cfg *Config) []byte {
-	doc := map[string]any{
-		"registry-mirrors": []string{mirrorURL(cfg)},
+// proxyInsecureHost 返回 http 上游代理需要豁免 TLS 的 host:port(https 代理返回空)。
+func proxyInsecureHost(cfg *Config) string {
+	if cfg.ProxyURL == "" {
+		return ""
 	}
-	if !cfg.TLSEnabled() {
-		doc["insecure-registries"] = []string{cfg.ArtifactAddr(), cfg.CacheAddr()}
+	u, err := url.Parse(cfg.ProxyURL)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return ""
+	}
+	return u.Host
+}
+
+// daemonJSONContent 生成目标机 /etc/docker/daemon.json 的完整内容(整文件覆盖)。
+// 启用内置 registry 时:明文栈 registry-mirrors(明文 HTTP 指向缓存 registry)+
+// insecure-registries(制品/缓存地址);TLS 栈(证书公共可信)只写 https mirrors,
+// **不写 insecure-registries**。未启用内置 registry 但配置了上游 registry 代理时:
+// registry-mirrors 指向该代理,http 代理同时写入对应 insecure-registries。
+func daemonJSONContent(cfg *Config) []byte {
+	mirror := mirrorURL(cfg)
+	doc := map[string]any{}
+	if mirror != "" {
+		doc["registry-mirrors"] = []string{mirror}
+	}
+	var insecure []string
+	switch {
+	case cfg.Enabled && !cfg.TLSEnabled():
+		insecure = []string{cfg.ArtifactAddr(), cfg.CacheAddr()}
+	case !cfg.Enabled:
+		if host := proxyInsecureHost(cfg); host != "" {
+			insecure = []string{host}
+		}
+	}
+	if len(insecure) > 0 {
+		doc["insecure-registries"] = insecure
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -120,13 +148,13 @@ type daemonTarget struct {
 // 勾选并确认;本方法绝不自行扩大目标范围)。逐台执行:探测 docker → 备份原文件 → 写临时
 // 文件 → dockerd --validate(可用时)→ 原子替换 → systemctl restart docker → 轮询
 // docker info 验证镜像源生效。批量并发上限 opts.ApplyConcurrency;单目标超时 applyTimeout。
-// 未 enabled → ErrDisabled(镜像源内容依赖本 registry 地址)。
+// 未启用且未配置上游 registry 代理 → ErrDisabled(无镜像源可下发)。
 func (h *Hub) ApplyDaemon(ctx context.Context, serverIDs []string, includeLocal bool) ([]DaemonApplyResult, error) {
 	cfg, err := h.Get(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !cfg.Enabled {
+	if !cfg.Enabled && cfg.ProxyURL == "" {
 		return nil, ErrDisabled
 	}
 
