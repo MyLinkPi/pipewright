@@ -32,6 +32,9 @@ const (
 // ErrInvalidQuery 是查询参数不合法(view 越界 / 区间越界)。
 var ErrInvalidQuery = errors.New("ssar: invalid query")
 
+// ErrQueryFailed 是查询执行失败(机器不可达 / ssar 不可用 / 输出解析失败)。
+var ErrQueryFailed = errors.New("ssar: query failed")
+
 // viewSpec 描述一个白名单视图的命令形态。
 type viewSpec struct {
 	// sub 为 true 表示子命令形态(load5s:无 -i/-P)。
@@ -118,7 +121,7 @@ func (s *service) Query(ctx context.Context, serverID, view string, minutes, ste
 	res, err := s.runner.RunPlain(qctx, serverID, queryArgs(view, minutes, stepMinutes))
 	if err != nil {
 		if res == nil {
-			return nil, fmt.Errorf("查询失败:机器不可达或 ssar 不可用(%v)", err)
+			return nil, fmt.Errorf("%w: %v", ErrQueryFailed, err)
 		}
 		// ssar 查询失败走非零退出码(如无数据目录)—— 无数据视作空结果而非错误。
 		if strings.Contains(res.Stdout, "Exception") || strings.TrimSpace(res.Stdout) == "" {

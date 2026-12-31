@@ -141,7 +141,8 @@ func makeBatchCommandHandler(svc *servercmd.Service, aud audit.Recorder) http.Ha
 		})
 		if err != nil {
 			if errors.Is(err, servercmd.ErrInvalidInput) {
-				writeError(w, http.StatusBadRequest, "invalid_command_request", "批量命令请求非法:命令或目标机列表不合规")
+				writeError(w, http.StatusBadRequest, "invalid_command_request",
+					withErrDetail("批量命令请求非法", err, servercmd.ErrInvalidInput))
 				return
 			}
 			if errors.Is(err, servercmd.ErrUninitialized) {

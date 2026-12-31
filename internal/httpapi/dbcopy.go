@@ -33,7 +33,8 @@ func writeDBCopyError(w http.ResponseWriter, err error) {
 	case errors.Is(err, dbcopy.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, "dbcopy_invalid_input", err.Error())
 	case errors.Is(err, dbcopy.ErrEngineMismatch):
-		writeError(w, http.StatusBadRequest, "dbcopy_engine_mismatch", "源与目标实例引擎不同,无法复制")
+		writeError(w, http.StatusBadRequest, "dbcopy_engine_mismatch",
+			withErrDetail("源与目标实例引擎不同,无法复制", err, dbcopy.ErrEngineMismatch))
 	case errors.Is(err, dbcopy.ErrTargetExists):
 		writeError(w, http.StatusConflict, "dbcopy_target_exists", "目标库已存在(可确认后覆盖)")
 	case errors.Is(err, dbcopy.ErrNotFound):

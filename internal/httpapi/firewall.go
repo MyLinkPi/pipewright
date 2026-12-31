@@ -133,7 +133,8 @@ func writeFirewallError(w http.ResponseWriter, err error) {
 	case errors.Is(err, firewall.ErrIPNotAllowed):
 		writeError(w, http.StatusForbidden, "firewall_ip_not_allowed", "请从本机或 mesh 网络访问平台后再确认固化(当前来源不在放行集)")
 	case errors.Is(err, firewall.ErrApply):
-		writeError(w, http.StatusBadGateway, "firewall_apply_failed", "应用/清理防火墙规则失败(详情见错误信息与设置页状态)")
+		writeError(w, http.StatusBadGateway, "firewall_apply_failed",
+			withErrDetail("应用/清理防火墙规则失败", err, firewall.ErrApply))
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}

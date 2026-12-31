@@ -82,7 +82,8 @@ func writeAptCacheError(w http.ResponseWriter, err error) {
 	case errors.Is(err, aptcacherng.ErrInvalidDataDir):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_apt_data_dir", "缓存目录非法:须为控制机上的绝对路径,且不得罩住栈基目录")
 	case errors.Is(err, aptcacherng.ErrInvalidTLSCert):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_apt_tls", "TLS 证书非法:证书不存在,或其域名未覆盖外部地址(须公共可信,apt 客户端才能零配置直连)")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_apt_tls",
+			withErrDetail("TLS 证书非法(须公共可信,apt 客户端才能零配置直连)", err, aptcacherng.ErrInvalidTLSCert))
 	case errors.Is(err, aptcacherng.ErrDisabled):
 		writeError(w, http.StatusUnprocessableEntity, "apt_cache_disabled", "内置 apt 缓存未启用:先在设置中开启并保存")
 	case errors.Is(err, aptcacherng.ErrNoLocalDocker):

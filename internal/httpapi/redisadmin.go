@@ -112,11 +112,13 @@ func writeRedisAdminError(w http.ResponseWriter, err error) {
 	case errors.Is(err, redisadmin.ErrVaultUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "vault_unconfigured", "保险库未配置 master key,无法存取连接密码")
 	case errors.Is(err, redisadmin.ErrConnectFailed):
-		writeError(w, http.StatusBadGateway, "redis_connect_failed", "连接 Redis 失败:地址不可达或密码错误")
+		msg := withErrDetail("连接 Redis 失败", err, redisadmin.ErrConnectFailed)
+		writeError(w, http.StatusBadGateway, "redis_connect_failed", msg)
 	case errors.Is(err, redisadmin.ErrKeyNotFound):
-		writeError(w, http.StatusNotFound, "redis_key_not_found", "键不存在(可能已被移除)")
+		writeError(w, http.StatusNotFound, "redis_key_not_found", "键不存在或已被移除")
 	case errors.Is(err, redisadmin.ErrInvalidInput):
-		writeError(w, http.StatusBadRequest, "invalid_redis_input", "入参非法")
+		msg := withErrDetail("入参非法", err, redisadmin.ErrInvalidInput)
+		writeError(w, http.StatusBadRequest, "invalid_redis_input", msg)
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}

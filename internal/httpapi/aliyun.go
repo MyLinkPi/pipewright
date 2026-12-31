@@ -118,7 +118,8 @@ func writeAliyunError(w http.ResponseWriter, err error) {
 	case errors.Is(err, aliyunecs.ErrServerNotLinked):
 		writeError(w, http.StatusNotFound, "server_not_linked", "该服务器不是导入的阿里云 ECS,无法开关机")
 	case errors.Is(err, aliyunecs.ErrPowerFailed):
-		writeError(w, http.StatusBadGateway, "aliyun_power_failed", "阿里云 ECS 开关机失败:凭据无效、网络不可达或实例状态不允许")
+		writeError(w, http.StatusBadGateway, "aliyun_power_failed",
+			withAliyunDetail("阿里云 ECS 开关机失败", err))
 	case errors.Is(err, vault.ErrVaultUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "vault_unconfigured", "保险库未配置 master key,无法存取凭据")
 	case errors.Is(err, vault.ErrEmptySecret), errors.Is(err, vault.ErrEmptyName):

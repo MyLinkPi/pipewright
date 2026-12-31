@@ -122,6 +122,16 @@ func T(locale, msg string) string {
 		}
 		return msg
 	}
+	// Messages built as "<base>。具体原因:<detail>": translate the fixed base and
+	// preserve the detail verbatim.
+	if base, detail, ok := strings.Cut(msg, "。具体原因:"); ok {
+		if t := T(locale, base); t != base {
+			if strings.HasPrefix(locale, "zh") {
+				return t + "。具体原因:" + detail
+			}
+			return t + ": " + detail
+		}
+	}
 	// Longest-prefix match for concatenated messages.
 	bestKey := ""
 	for key := range prefixCatalog {

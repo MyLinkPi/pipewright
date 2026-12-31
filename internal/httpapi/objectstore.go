@@ -81,17 +81,27 @@ func writeObjectStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, objectstore.ErrVaultUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "vault_unconfigured", "保险库未配置 master key,无法存取 AccessKeySecret")
 	case errors.Is(err, objectstore.ErrTestFailed):
-		writeError(w, http.StatusBadGateway, "object_store_test_failed", "对象存储连接测试失败:凭据无效、桶不存在或 Endpoint 不可达")
+		msg := withErrDetail("对象存储连接测试失败", err, objectstore.ErrTestFailed)
+		writeError(w, http.StatusBadGateway, "object_store_test_failed", msg)
 	case errors.Is(err, objectstore.ErrUploadFailed):
-		writeError(w, http.StatusBadGateway, "object_store_upload_failed", "上传失败:请确认凭据有该桶的写权限")
+		msg := withErrDetail("上传失败:请确认凭据有该桶的写权限", err, objectstore.ErrUploadFailed)
+		writeError(w, http.StatusBadGateway, "object_store_upload_failed", msg)
+	case errors.Is(err, objectstore.ErrObjectNotFound):
+		writeError(w, http.StatusNotFound, "object_store_object_not_found", "对象不存在")
+	case errors.Is(err, objectstore.ErrDownloadFailed):
+		msg := withErrDetail("下载失败", err, objectstore.ErrDownloadFailed)
+		writeError(w, http.StatusBadGateway, "object_store_download_failed", msg)
 	case errors.Is(err, objectstore.ErrBrowseFailed):
-		writeError(w, http.StatusBadGateway, "object_store_browse_failed", "浏览失败:请确认凭据有该桶的读权限")
+		msg := withErrDetail("浏览失败:请确认凭据有该桶的读权限", err, objectstore.ErrBrowseFailed)
+		writeError(w, http.StatusBadGateway, "object_store_browse_failed", msg)
 	case errors.Is(err, objectstore.ErrInvalidBucket):
 		writeError(w, http.StatusBadRequest, "invalid_object_store", "桶名需为 3-63 位小写字母/数字/连字符,且以字母或数字开头结尾")
 	case errors.Is(err, objectstore.ErrBucketCreateFailed):
-		writeError(w, http.StatusBadGateway, "object_store_bucket_create_failed", "建桶失败:桶名已被占用或凭据无建桶权限")
+		msg := withErrDetail("建桶失败", err, objectstore.ErrBucketCreateFailed)
+		writeError(w, http.StatusBadGateway, "object_store_bucket_create_failed", msg)
 	case errors.Is(err, objectstore.ErrListBucketsFailed):
-		writeError(w, http.StatusBadGateway, "object_store_list_buckets_failed", "获取桶列表失败:凭据无效或 Endpoint 不可达")
+		msg := withErrDetail("获取桶列表失败", err, objectstore.ErrListBucketsFailed)
+		writeError(w, http.StatusBadGateway, "object_store_list_buckets_failed", msg)
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusBadGateway, "object_store_unreachable", "连接对象存储超时")
 	default:

@@ -1021,7 +1021,7 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 		in.UpstreamPort = 0
 		in.UpstreamPath = ""
 		if in.PeerNodeID == "" || in.PeerServiceID == "" {
-			return nil, ErrInvalidForwardPeer
+			return nil, fmt.Errorf("%w:须选择对端节点与对端服务", ErrInvalidForwardPeer)
 		}
 		var peerSvc *mesh.CatalogService
 		cat, cerr := s.peerCatalog(ctx, in.PeerNodeID)
@@ -1033,8 +1033,16 @@ func (s *service) prepareService(ctx context.Context, selfID string, prevEdgeHTT
 				}
 			}
 		}
-		if peerSvc == nil || peerSvc.Protocol != in.Protocol {
-			return nil, ErrInvalidForwardPeer
+		if peerSvc == nil {
+			if cerr != nil {
+				return nil, fmt.Errorf("%w:无法获取对端服务目录(对端未授权、未启用集群转发或节点不可达):%v",
+					ErrInvalidForwardPeer, cerr)
+			}
+			return nil, fmt.Errorf("%w:对端服务不存在", ErrInvalidForwardPeer)
+		}
+		if peerSvc.Protocol != in.Protocol {
+			return nil, fmt.Errorf("%w:对端服务协议(%s)与本端声明(%s)不一致",
+				ErrInvalidForwardPeer, peerSvc.Protocol, in.Protocol)
 		}
 		if in.Protocol == ProtocolTCP {
 			if in.TCPListenPort < 1 || in.TCPListenPort > 65535 {

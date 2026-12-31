@@ -81,9 +81,11 @@ func writeDNSProviderError(w http.ResponseWriter, err error) {
 	case errors.Is(err, dnsprovider.ErrNoBaseDomains):
 		writeError(w, http.StatusBadRequest, "invalid_dns_provider", "请至少填写一个根域(如 example.com)")
 	case errors.Is(err, dnsprovider.ErrInvalidBaseDomain):
-		writeError(w, http.StatusBadRequest, "invalid_dns_provider", "根域格式非法(或已存在),请填写有效的域名(如 example.com)")
+		msg := withErrDetail("根域非法,请填写有效的域名(如 example.com)", err, dnsprovider.ErrInvalidBaseDomain)
+		writeError(w, http.StatusBadRequest, "invalid_dns_provider", msg)
 	case errors.Is(err, dnsprovider.ErrZoneNotFound):
-		writeError(w, http.StatusNotFound, "dns_zone_not_found", "根区不存在或不属于该提供商")
+		msg := withErrDetail("根区不存在或不属于该提供商", err, dnsprovider.ErrZoneNotFound)
+		writeError(w, http.StatusNotFound, "dns_zone_not_found", msg)
 	case errors.Is(err, dnsprovider.ErrInvalidAPIID):
 		writeError(w, http.StatusBadRequest, "invalid_dns_provider", "API ID 与提供商类型不匹配:DNSPod 填 SecretId、阿里云填 AccessKeyId;Cloudflare 无需填写")
 	case errors.Is(err, dnsprovider.ErrCredentialNotFound):
@@ -91,15 +93,24 @@ func writeDNSProviderError(w http.ResponseWriter, err error) {
 	case errors.Is(err, dnsprovider.ErrVaultUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "vault_unconfigured", "保险库未配置 master key,无法取 DNS 凭据")
 	case errors.Is(err, dnsprovider.ErrInvalidCredential):
-		writeError(w, http.StatusBadRequest, "invalid_dns_credential", "DNS 凭据非法:请确认 API ID 与 Secret 均已正确填写")
+		msg := withErrDetail("DNS 凭据非法:请确认 API ID 与 Secret 均已正确填写", err, dnsprovider.ErrInvalidCredential)
+		writeError(w, http.StatusBadRequest, "invalid_dns_credential", msg)
 	case errors.Is(err, dnsprovider.ErrProviderNotImplemented):
-		writeError(w, http.StatusNotImplemented, "not_implemented", "该提供商暂未实现自动建 A 记录(DNS-01 证书签发仍可用,请手动添加解析)")
+		msg := withErrDetail("该提供商暂未实现自动建 A 记录(DNS-01 证书签发仍可用,请手动添加解析)",
+			err, dnsprovider.ErrProviderNotImplemented)
+		writeError(w, http.StatusNotImplemented, "not_implemented", msg)
 	case errors.Is(err, dnsprovider.ErrVerifyFailed):
-		writeError(w, http.StatusBadGateway, "dns_verify_failed", "DNS 校验失败:凭据无效、无该域权限或 API 不可达")
+		msg := withErrDetail("DNS 校验失败", err, dnsprovider.ErrVerifyFailed)
+		writeError(w, http.StatusBadGateway, "dns_verify_failed", msg)
 	case errors.Is(err, dnsprovider.ErrEnsureRecord):
-		writeError(w, http.StatusBadGateway, "dns_record_failed", "建立 A 记录失败,请确认凭据有该域 DNS 编辑权限")
+		msg := withErrDetail("建立 A 记录失败", err, dnsprovider.ErrEnsureRecord)
+		writeError(w, http.StatusBadGateway, "dns_record_failed", msg)
+	case errors.Is(err, dnsprovider.ErrDeleteRecord):
+		msg := withErrDetail("删除 A 记录失败", err, dnsprovider.ErrDeleteRecord)
+		writeError(w, http.StatusBadGateway, "dns_record_failed", msg)
 	case errors.Is(err, dnsprovider.ErrAllocate):
-		writeError(w, http.StatusBadGateway, "subdomain_alloc_failed", "子域名分配失败,请稍后重试")
+		msg := withErrDetail("子域名分配失败", err, dnsprovider.ErrAllocate)
+		writeError(w, http.StatusBadGateway, "subdomain_alloc_failed", msg)
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusBadGateway, "dns_unreachable", "连接 DNS API 超时")
 	// target(SSH)层错误:复用语义映射。
@@ -400,7 +411,11 @@ func makeVerifyDNSProviderHandler(svc dnsprovider.Service, rec audit.Recorder) h
 			item := zoneVerifyDTO{ID: res.ZoneID, BaseDomain: res.BaseDomain, OK: res.Err == nil}
 			if res.Err != nil {
 				allOK = false
-				item.Error = res.Err.Error() // 客户端错误为人话,绝不含凭据
+				item.Error = errDetailTail(res.Err,
+					dnsprovider.ErrVerifyFailed, dnsprovider.ErrInvalidCredential, dnsprovider.ErrProviderNotImplemented)
+				if item.Error == "" {
+					item.Error = "DNS 校验失败"
+				}
 			}
 			out = append(out, item)
 		}

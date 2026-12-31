@@ -3,6 +3,7 @@ package project
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -90,9 +91,9 @@ func validateRepoURL(repoURL string) error {
 func classifyAuthErr(err error) error {
 	switch {
 	case errors.Is(err, gitauth.ErrInvalidSSHKey):
-		return ErrInvalidCredential
+		return fmt.Errorf("%w:SSH 私钥内容无法解析(请确认私钥完整且未设置 passphrase)", ErrInvalidCredential)
 	case errors.Is(err, gitauth.ErrSchemeMismatch):
-		return ErrCredentialError
+		return fmt.Errorf("%w:凭据类型与仓库地址协议不匹配(如 SSH 密钥搭配了 http 地址)", ErrCredentialError)
 	default:
 		return ErrRepoUnreachable
 	}
@@ -111,11 +112,11 @@ func classifyProbeErr(err error) error {
 	case errors.Is(err, transport.ErrAuthenticationRequired),
 		errors.Is(err, transport.ErrAuthorizationFailed),
 		errors.Is(err, transport.ErrInvalidAuthMethod):
-		return ErrCredentialError
+		return fmt.Errorf("%w:远端拒绝认证(凭据无效或无该仓库权限)", ErrCredentialError)
 	}
 	if strings.Contains(err.Error(), "unable to authenticate") {
 		// x/crypto/ssh 认证被拒(公钥未在平台登记 / 密钥不匹配 / 用户名错误)。
-		return ErrCredentialError
+		return fmt.Errorf("%w:SSH 认证被远端拒绝(公钥未登记、密钥不匹配或用户名错误)", ErrCredentialError)
 	}
 	return ErrRepoUnreachable
 }

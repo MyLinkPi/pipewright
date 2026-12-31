@@ -77,11 +77,14 @@ func writeTemplateError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_template", err.Error())
 	// 模板应用走 pipeline.Save,可能透出 pipeline 校验错误。
 	case errors.Is(err, pipeline.ErrInvalidStage):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_stage", "模板阶段非法(阶段名空 / kind 非枚举 / 须恰一个源阶段)")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_stage",
+			withErrDetail("模板阶段非法(阶段名空 / kind 非枚举 / 须恰一个源阶段)", err, pipeline.ErrInvalidStage))
 	case errors.Is(err, pipeline.ErrInvalidJob):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_job", "模板任务名与类型不能为空")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_job",
+			withErrDetail("模板任务名与类型不能为空", err, pipeline.ErrInvalidJob))
 	case errors.Is(err, pipeline.ErrDuplicateID):
-		writeError(w, http.StatusUnprocessableEntity, "duplicate_id", "模板阶段或任务 id 重复")
+		writeError(w, http.StatusUnprocessableEntity, "duplicate_id",
+			withErrDetail("模板阶段或任务 id 重复", err, pipeline.ErrDuplicateID))
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}

@@ -161,11 +161,14 @@ func writeSettingsError(w http.ResponseWriter, err error) {
 	case errors.Is(err, pipeline.ErrCredentialNotFound):
 		writeError(w, http.StatusUnprocessableEntity, "credential_not_found", "引用的保险库凭据不存在")
 	case errors.Is(err, pipeline.ErrInvalidBuild):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_build", "构建模型必须为 dockerfile/toolchain,产物类型必须为 image/jar/dist")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_build",
+			withErrDetail("构建模型必须为 dockerfile/toolchain,产物类型必须为 image/jar/dist", err, pipeline.ErrInvalidBuild))
 	case errors.Is(err, pipeline.ErrInvalidVar):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_var", "变量键不能为空且同作用域内不可重复,secret 项须指定保险库凭据")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_var",
+			withErrDetail("变量键不能为空且同作用域内不可重复,secret 项须指定保险库凭据", err, pipeline.ErrInvalidVar))
 	case errors.Is(err, pipeline.ErrInvalidStep):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_step", "脚本步骤名不能为空,type 须为 script,且必须指定 image 与至少一条命令")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_step",
+			withErrDetail("脚本步骤名不能为空,type 须为 script,且必须指定 image 与至少一条命令", err, pipeline.ErrInvalidStep))
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}

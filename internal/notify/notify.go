@@ -625,21 +625,34 @@ func validateConfig(t string, c Config) error {
 	switch t {
 	case TypeWebhook:
 		if c.URL == "" {
-			return ErrInvalidConfig
+			return fmt.Errorf("%w:webhook 渠道须填写 URL", ErrInvalidConfig)
 		}
 		if !validWebhookURL(c.URL) {
 			return ErrSSRFBlocked
 		}
 		return nil
 	case TypeEmail:
-		if c.SMTPHost == "" || c.SMTPPort <= 0 || c.From == "" || c.To == "" {
-			return ErrInvalidConfig
+		var missing []string
+		if c.SMTPHost == "" {
+			missing = append(missing, "smtpHost")
+		}
+		if c.SMTPPort <= 0 {
+			missing = append(missing, "smtpPort")
+		}
+		if c.From == "" {
+			missing = append(missing, "from")
+		}
+		if c.To == "" {
+			missing = append(missing, "to")
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("%w:email 渠道缺少必填项:%s", ErrInvalidConfig, strings.Join(missing, "、"))
 		}
 		return nil
 	case TypeFeishu, TypeWecom, TypeDingtalk:
 		// 飞书 / 企业微信 / 钉钉机器人 webhook 地址必填,且过同一套 SSRF 收口(拒云元数据/链路本地)。
 		if c.URL == "" {
-			return ErrInvalidConfig
+			return fmt.Errorf("%w:%s 渠道须填写 Webhook URL", ErrInvalidConfig, t)
 		}
 		if !validWebhookURL(c.URL) {
 			return ErrSSRFBlocked

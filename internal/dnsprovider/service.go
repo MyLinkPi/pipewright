@@ -308,7 +308,7 @@ func (s *service) ResolveCredential(ctx context.Context, providerID string) (str
 		case errors.Is(err, vault.ErrNotFound):
 			return "", "", "", false, ErrCredentialNotFound
 		default:
-			return "", "", "", false, ErrVerifyFailed
+			return "", "", "", false, fmt.Errorf("%w:DNS 凭据解密失败(请检查保险库 master key)", ErrVerifyFailed)
 		}
 	}
 	return p.Type, p.APIID, secret, true, nil
@@ -327,8 +327,8 @@ func (s *service) clientFor(p *Provider) (DNSClient, error) {
 		case errors.Is(err, vault.ErrNotFound):
 			return nil, ErrCredentialNotFound
 		default:
-			// 解密等内部错误:不泄漏细节。
-			return nil, ErrVerifyFailed
+			// 解密等内部错误:给出明确原因但不泄漏底层细节。
+			return nil, fmt.Errorf("%w:DNS 凭据解密失败(请检查保险库 master key)", ErrVerifyFailed)
 		}
 	}
 	client := s.dial(p.Type, p.APIID, secret)

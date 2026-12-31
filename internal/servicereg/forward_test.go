@@ -5,6 +5,7 @@ package servicereg
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -140,7 +141,7 @@ func TestPrepareForwardServiceValidation(t *testing.T) {
 		if _, err := svc.CreateService(ctx, CreateServiceInput{
 			DomainID: dom.ID, Name: "api", Protocol: ProtocolHTTP,
 			UpstreamKind: UpstreamKindForward, PeerNodeID: "peerA", PeerServiceID: "ps1",
-		}); err != ErrForwardUnavailable && err != ErrInvalidForwardPeer {
+		}); !errors.Is(err, ErrInvalidForwardPeer) {
 			t.Fatalf("未装配 mesh 时应拒绝,得 %v", err)
 		}
 		svc.SetMeshForward(nil, fetch)
@@ -149,21 +150,21 @@ func TestPrepareForwardServiceValidation(t *testing.T) {
 		if _, err := svc.CreateService(ctx, CreateServiceInput{
 			DomainID: dom.ID, Name: "bad", Protocol: ProtocolHTTP,
 			UpstreamKind: UpstreamKindForward, PeerNodeID: "peerA", PeerServiceID: "ps2",
-		}); err != ErrInvalidForwardPeer {
+		}); !errors.Is(err, ErrInvalidForwardPeer) {
 			t.Fatalf("协议不匹配应拒绝,得 %v", err)
 		}
 		// 对端服务不存在 → 拒绝。
 		if _, err := svc.CreateService(ctx, CreateServiceInput{
 			DomainID: dom.ID, Name: "bad2", Protocol: ProtocolHTTP,
 			UpstreamKind: UpstreamKindForward, PeerNodeID: "peerA", PeerServiceID: "gone",
-		}); err != ErrInvalidForwardPeer {
+		}); !errors.Is(err, ErrInvalidForwardPeer) {
 			t.Fatalf("不存在的对端服务应拒绝,得 %v", err)
 		}
 		// 未授权节点 → 拒绝。
 		if _, err := svc.CreateService(ctx, CreateServiceInput{
 			DomainID: dom.ID, Name: "bad3", Protocol: ProtocolHTTP,
 			UpstreamKind: UpstreamKindForward, PeerNodeID: "peerB", PeerServiceID: "ps1",
-		}); err != ErrInvalidForwardPeer {
+		}); !errors.Is(err, ErrInvalidForwardPeer) {
 			t.Fatalf("未授权节点应拒绝,得 %v", err)
 		}
 		// http 转发成功(有证书对端)。

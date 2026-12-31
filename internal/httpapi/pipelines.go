@@ -177,11 +177,14 @@ func writePipelineError(w http.ResponseWriter, err error) {
 	case errors.Is(err, pipeline.ErrProjectNotFound):
 		writeError(w, http.StatusNotFound, "project_not_found", "项目不存在")
 	case errors.Is(err, pipeline.ErrInvalidStage):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_stage", "阶段名不能为空且 kind 必须为 source/build/deploy/notify/custom 之一")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_stage",
+			withErrDetail("阶段名不能为空且 kind 必须为 source/build/deploy/notify/custom 之一", err, pipeline.ErrInvalidStage))
 	case errors.Is(err, pipeline.ErrInvalidJob):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_job", "任务名与类型不能为空")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_job",
+			withErrDetail("任务名与类型不能为空", err, pipeline.ErrInvalidJob))
 	case errors.Is(err, pipeline.ErrDuplicateID):
-		writeError(w, http.StatusUnprocessableEntity, "duplicate_id", "阶段或任务 id 重复")
+		writeError(w, http.StatusUnprocessableEntity, "duplicate_id",
+			withErrDetail("阶段或任务 id 重复", err, pipeline.ErrDuplicateID))
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}

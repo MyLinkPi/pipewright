@@ -170,7 +170,8 @@ func makeSsarQueryHandler(svc ssar.Service) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, "bad_request", qerr.Error())
 				return
 			}
-			writeError(w, http.StatusBadGateway, "ssar_query_failed", "查询失败:机器不可达或 ssar 不可用")
+			writeError(w, http.StatusBadGateway, "ssar_query_failed",
+				withErrDetail("查询失败", qerr, ssar.ErrQueryFailed))
 			return
 		}
 		writeJSON(w, http.StatusOK, out)

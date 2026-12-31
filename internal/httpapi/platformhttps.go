@@ -74,15 +74,18 @@ func writePlatformHTTPSError(w http.ResponseWriter, err error) {
 	case errors.Is(err, platformhttps.ErrCertSourceMissing):
 		writeError(w, http.StatusServiceUnavailable, "cert_source_missing", "证书管理模块未接入,无法校验或下发证书")
 	case errors.Is(err, platformhttps.ErrCertNotReady):
-		writeError(w, http.StatusBadRequest, "https_cert_not_ready", "所选证书不存在或尚未签发完成")
+		writeError(w, http.StatusBadRequest, "https_cert_not_ready",
+			withErrDetail("所选证书不存在或尚未签发完成", err, platformhttps.ErrCertNotReady))
 	case errors.Is(err, platformhttps.ErrCertNotCover):
-		writeError(w, http.StatusBadRequest, "https_cert_not_cover", "所选证书的 SAN 不覆盖访问域名(通配符证书须覆盖该子域)")
+		writeError(w, http.StatusBadRequest, "https_cert_not_cover",
+			withErrDetail("所选证书的 SAN 不覆盖访问域名(通配符证书须覆盖该子域)", err, platformhttps.ErrCertNotCover))
 	case errors.Is(err, platformhttps.ErrNoNginx):
 		writeError(w, http.StatusBadRequest, "nginx_not_installed", "本机未安装 nginx(或不在 PATH),请先安装宿主 nginx")
 	case errors.Is(err, platformhttps.ErrNoPrivilege):
 		writeError(w, http.StatusBadRequest, "no_privilege", "平台运行用户非 root 且无免密 sudo:请以 root 运行平台,或为该用户配置免密 sudo")
 	case errors.Is(err, platformhttps.ErrApply):
-		writeError(w, http.StatusBadGateway, "https_apply_failed", "应用 HTTPS 配置失败(详情见错误信息/设置页状态)")
+		writeError(w, http.StatusBadGateway, "https_apply_failed",
+			withErrDetail("应用 HTTPS 配置失败", err, platformhttps.ErrApply))
 	case errors.Is(err, platformhttps.ErrAppliedChange):
 		writeError(w, http.StatusConflict, "https_applied_change", "配置已应用:变更域名前请先「禁用并清理」,避免旧域名证书残留")
 	default:

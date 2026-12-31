@@ -97,9 +97,11 @@ func writeCertMgmtError(w http.ResponseWriter, err error) {
 	case errors.Is(err, certmgmt.ErrNoDNSProvider):
 		writeError(w, http.StatusBadRequest, "dns_provider_required", "ACME 签发走 DNS-01,必须选择一个已绑定的 DNS 提供商")
 	case errors.Is(err, certmgmt.ErrInvalidDNSProvider):
-		writeError(w, http.StatusBadRequest, "invalid_dns_provider", "DNS 提供商不存在、类型不支持或凭据缺失")
+		msg := withErrDetail("DNS 提供商不存在、类型不支持或凭据缺失", err, certmgmt.ErrInvalidDNSProvider)
+		writeError(w, http.StatusBadRequest, "invalid_dns_provider", msg)
 	case errors.Is(err, certmgmt.ErrZoneUncovered):
-		writeError(w, http.StatusBadRequest, "zone_uncovered", "有域名不在所选 DNS 提供商托管的根区下,无法完成 DNS-01 挑战")
+		msg := withErrDetail("有域名不在所选 DNS 提供商托管的根区下,无法完成 DNS-01 挑战", err, certmgmt.ErrZoneUncovered)
+		writeError(w, http.StatusBadRequest, "zone_uncovered", msg)
 	case errors.Is(err, certmgmt.ErrInvalidCA):
 		writeError(w, http.StatusBadRequest, "invalid_cert_input", "CA 只支持 letsencrypt / zerossl / buypass")
 	case errors.Is(err, certmgmt.ErrInvalidKeyType):
@@ -115,13 +117,17 @@ func writeCertMgmtError(w http.ResponseWriter, err error) {
 	case errors.Is(err, certmgmt.ErrBusy):
 		writeError(w, http.StatusConflict, "cert_busy", "该证书已有签发/续期操作进行中,请稍候")
 	case errors.Is(err, certmgmt.ErrCertInUse):
-		writeError(w, http.StatusConflict, "cert_in_use", "证书正被平台 HTTPS 使用,请先在「设置 → HTTPS 访问」中更换或关闭")
+		msg := withErrDetail("证书正被使用,无法操作", err, certmgmt.ErrCertInUse)
+		writeError(w, http.StatusConflict, "cert_in_use", msg)
 	case errors.Is(err, certmgmt.ErrAcmeshStart):
-		writeError(w, http.StatusBadGateway, "cert_engine_start_failed", "安装 acme.sh 签发引擎失败,请确认控制机已安装 sh / curl / openssl(引擎在控制机本地运行,须为 Linux/POSIX 环境)")
+		msg := withErrDetail("安装 acme.sh 签发引擎失败", err, certmgmt.ErrAcmeshStart)
+		writeError(w, http.StatusBadGateway, "cert_engine_start_failed", msg)
 	case errors.Is(err, certmgmt.ErrIssue):
-		writeError(w, http.StatusBadGateway, "acme_failed", "acme.sh 签发/续期失败(详情见错误信息;也可在证书列表查看)")
+		msg := withErrDetail("acme.sh 签发/续期失败", err, certmgmt.ErrIssue)
+		writeError(w, http.StatusBadGateway, "acme_failed", msg)
 	case errors.Is(err, certmgmt.ErrReadBack):
-		writeError(w, http.StatusBadGateway, "cert_readback_failed", "证书文件读取/校验失败")
+		msg := withErrDetail("证书文件读取/校验失败", err, certmgmt.ErrReadBack)
+		writeError(w, http.StatusBadGateway, "cert_readback_failed", msg)
 	// target(SSH)层错误:复用语义映射。
 	case errors.Is(err, target.ErrVaultUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "vault_unconfigured", "保险库未配置 master key,无法加密证书或取 SSH 凭据")

@@ -2,6 +2,7 @@ package notify
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -133,7 +134,7 @@ func TestFeishuRejectedHTTP200ButCodeNonZero(t *testing.T) {
 // 飞书 webhook 地址必填。
 func TestFeishuRequiresURL(t *testing.T) {
 	s, _, _ := newSvc(t, http.DefaultClient)
-	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeFeishu, Enabled: true}); err != ErrInvalidConfig {
+	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeFeishu, Enabled: true}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("飞书缺 URL 应 ErrInvalidConfig,得: %v", err)
 	}
 }

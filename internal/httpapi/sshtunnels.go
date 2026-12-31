@@ -108,7 +108,8 @@ func writeTunnelError(w http.ResponseWriter, err error) {
 	case errors.Is(err, target.ErrVaultUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "vault_unconfigured", "保险库未配置 master key,无法取 SSH 凭据")
 	case errors.Is(err, sshtunnel.ErrInvalidInput):
-		writeError(w, http.StatusBadRequest, "invalid_tunnel", "隧道配置非法:请检查名称、模式、连接方式(绑定服务器或直连主机二选一)、监听与目标端口")
+		writeError(w, http.StatusBadRequest, "invalid_tunnel",
+			withErrDetail("隧道配置非法", err, sshtunnel.ErrInvalidInput))
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", "服务器内部错误")
 	}

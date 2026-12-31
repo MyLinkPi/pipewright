@@ -121,12 +121,18 @@ func (s *Service) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		return nil, ErrUninitialized
 	}
 	command := strings.TrimSpace(in.Command)
-	if command == "" || len(command) > MaxCommandLen {
-		return nil, ErrInvalidInput
+	if command == "" {
+		return nil, fmt.Errorf("%w:命令不能为空", ErrInvalidInput)
+	}
+	if len(command) > MaxCommandLen {
+		return nil, fmt.Errorf("%w:命令过长(上限 %d 字节)", ErrInvalidInput, MaxCommandLen)
 	}
 	ids := dedupeIDs(in.ServerIDs)
-	if len(ids) == 0 || len(ids) > MaxServers {
-		return nil, ErrInvalidInput
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("%w:目标机列表不能为空", ErrInvalidInput)
+	}
+	if len(ids) > MaxServers {
+		return nil, fmt.Errorf("%w:目标机数超过上限(最多 %d 台)", ErrInvalidInput, MaxServers)
 	}
 	timeoutSec := ClampTimeoutSec(in.TimeoutSec)
 

@@ -2,6 +2,7 @@ package notify
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -99,7 +100,7 @@ func TestWecomRejectedHTTP200ButErrcodeNonZero(t *testing.T) {
 // 企微 webhook 地址必填。
 func TestWecomRequiresURL(t *testing.T) {
 	s, _, _ := newSvc(t, http.DefaultClient)
-	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeWecom, Enabled: true}); err != ErrInvalidConfig {
+	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeWecom, Enabled: true}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("企微缺 URL 应 ErrInvalidConfig,得: %v", err)
 	}
 }

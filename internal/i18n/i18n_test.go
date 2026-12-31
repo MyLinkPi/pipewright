@@ -1,6 +1,9 @@
 package i18n
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalize(t *testing.T) {
 	cases := map[string]string{
@@ -50,5 +53,16 @@ func TestTranslate(t *testing.T) {
 	// Prefix match preserves the appended detail.
 	if got := T("en", "镜像引用非法:foo/bar:@@"); got != "Invalid image reference: foo/bar:@@" {
 		t.Errorf("prefix: got %q", got)
+	}
+	// "<base>。具体原因:<detail>" translates the catalogued base and keeps detail verbatim.
+	got := T("en", "任务名与类型不能为空。具体原因:job-1")
+	if strings.Contains(got, "具体原因") || !strings.HasSuffix(got, ": job-1") {
+		t.Errorf("reason suffix en: got %q", got)
+	}
+	if got := T("zh-HK", "任務名與類型不能為空"); got != "任務名與類型不能為空" {
+		t.Errorf("zh-HK base passthrough: %q", got)
+	}
+	if got := T("zh-CN", "任务名与类型不能为空。具体原因:foo"); got != "任务名与类型不能为空。具体原因:foo" {
+		t.Errorf("reason suffix zh-CN passthrough: %q", got)
 	}
 }

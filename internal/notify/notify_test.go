@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -382,10 +383,10 @@ func TestCreateValidationErrors(t *testing.T) {
 	if _, err := s.Create(ctx(), CreateInput{Name: "", Type: TypeWebhook, Config: Config{URL: "http://10.0.0.1"}}); err != ErrEmptyName {
 		t.Fatalf("空名应拒: %v", err)
 	}
-	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeWebhook}); err != ErrInvalidConfig {
+	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeWebhook}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("webhook 缺 url 应拒: %v", err)
 	}
-	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeEmail, Config: Config{SMTPHost: "h"}}); err != ErrInvalidConfig {
+	if _, err := s.Create(ctx(), CreateInput{Name: "x", Type: TypeEmail, Config: Config{SMTPHost: "h"}}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("email 缺字段应拒: %v", err)
 	}
 }

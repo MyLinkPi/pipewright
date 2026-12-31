@@ -106,7 +106,8 @@ func writeNotifyError(w http.ResponseWriter, err error) {
 	case errors.Is(err, notify.ErrEmptyName):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_channel", "渠道名称不能为空")
 	case errors.Is(err, notify.ErrInvalidConfig):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_config", "渠道配置不完整或非法")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_config",
+			withErrDetail("渠道配置不完整或非法", err, notify.ErrInvalidConfig))
 	case errors.Is(err, notify.ErrSSRFBlocked):
 		writeError(w, http.StatusUnprocessableEntity, "url_not_allowed", "webhook 地址不被允许:不可指向云元数据或链路本地地址")
 	case errors.Is(err, notify.ErrVaultUnconfigured):

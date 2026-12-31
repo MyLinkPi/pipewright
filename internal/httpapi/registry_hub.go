@@ -106,7 +106,8 @@ func writeRegistryHubError(w http.ResponseWriter, err error) {
 	case errors.Is(err, registryhub.ErrInvalidDataDir):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_data_dir", "存储目录非法:须为控制机上的绝对路径,制品/缓存目录不得相同或互为嵌套,也不得罩住栈基目录")
 	case errors.Is(err, registryhub.ErrInvalidTLSCert):
-		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_tls", "TLS 证书非法:证书不存在,或其域名未覆盖外部地址(须公共可信,客户端才能零配置直连)")
+		writeError(w, http.StatusUnprocessableEntity, "invalid_registry_tls",
+			withErrDetail("TLS 证书非法(须公共可信,客户端才能零配置直连)", err, registryhub.ErrInvalidTLSCert))
 	case errors.Is(err, registryhub.ErrDisabled):
 		writeError(w, http.StatusUnprocessableEntity, "registry_disabled", "内置 registry 未启用且未配置上游 Registry 代理:先开启内置 registry,或填写上游 Registry 代理并保存")
 	case errors.Is(err, registryhub.ErrNoLocalDocker):

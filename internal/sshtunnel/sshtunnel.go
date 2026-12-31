@@ -487,17 +487,17 @@ func (s *Service) normalizeAndValidate(ctx context.Context, in Input, excludeID 
 		Port:         in.Port,
 	}
 	if t.Name == "" {
-		return nil, ErrInvalidInput
+		return nil, fmt.Errorf("%w:请填写隧道名称", ErrInvalidInput)
 	}
 	switch t.Mode {
 	case ModeLocal, ModeRemote, ModeDynamic, ModeVPN:
 	default:
-		return nil, ErrInvalidInput
+		return nil, fmt.Errorf("%w:模式非法(仅支持 local / remote / dynamic / vpn)", ErrInvalidInput)
 	}
 	// 连接方式互斥:绑服务器则直连字段必须全空;直连则 host/user/凭据必填。
 	if t.ServerID != "" {
 		if t.Host != "" || t.User != "" || t.CredentialID != "" {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:绑定服务器与直连主机/用户/凭据不能同时填写", ErrInvalidInput)
 		}
 		if s.targets == nil {
 			return nil, ErrUninitialized
@@ -507,13 +507,13 @@ func (s *Service) normalizeAndValidate(ctx context.Context, in Input, excludeID 
 		}
 	} else {
 		if t.Host == "" || t.User == "" || t.CredentialID == "" {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:直连模式须填写主机、用户名与 SSH 凭据", ErrInvalidInput)
 		}
 		if t.Port <= 0 {
 			t.Port = target.DefaultPort
 		}
 		if t.Port < 1 || t.Port > 65535 {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:SSH 端口须在 1..65535", ErrInvalidInput)
 		}
 		if err := s.validateCredentialType(ctx, t.CredentialID); err != nil {
 			return nil, err
@@ -523,30 +523,30 @@ func (s *Service) normalizeAndValidate(ctx context.Context, in Input, excludeID 
 		t.BindHost = "127.0.0.1" // 安全默认:本机回环(防 -D 代理裸奔;vpn 模式必须显式给本端隧道 IP)
 	}
 	if t.BindPort < 0 || t.BindPort > 65535 {
-		return nil, ErrInvalidInput
+		return nil, fmt.Errorf("%w:本地监听端口须在 0..65535", ErrInvalidInput)
 	}
 	switch t.Mode {
 	case ModeDynamic:
 		if t.DestHost != "" || t.DestPort != 0 {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:dynamic 模式不需要目标主机/端口", ErrInvalidInput)
 		}
 	case ModeVPN:
 		// vpn(-w):两端隧道 IP 须为合法 IPv4 且同一 /30;tun 序号 0-255。
 		localIP := net.ParseIP(t.BindHost)
 		remoteIP := net.ParseIP(t.DestHost)
 		if localIP == nil || localIP.To4() == nil || remoteIP == nil || remoteIP.To4() == nil {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:vpn 模式的本地/对端隧道地址须为合法 IPv4", ErrInvalidInput)
 		}
 		mask := net.CIDRMask(30, 32)
 		if !localIP.To4().Mask(mask).Equal(remoteIP.To4().Mask(mask)) {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:vpn 模式两端隧道 IP 须在同一 /30 网段", ErrInvalidInput)
 		}
 		if t.BindPort < 0 || t.BindPort > 255 || t.DestPort < 0 || t.DestPort > 255 {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:vpn 模式的 tun 序号须在 0..255", ErrInvalidInput)
 		}
 	default: // local | remote
 		if t.DestHost == "" || t.DestPort < 1 || t.DestPort > 65535 {
-			return nil, ErrInvalidInput
+			return nil, fmt.Errorf("%w:须填写目标主机与目标端口(1..65535)", ErrInvalidInput)
 		}
 	}
 	if err := s.checkBindConflict(ctx, t, excludeID); err != nil {

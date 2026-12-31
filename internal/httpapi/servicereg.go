@@ -248,7 +248,8 @@ func writeServiceRegError(w http.ResponseWriter, err error) {
 	case errors.Is(err, servicereg.ErrEdgeHTTPSNoCert):
 		writeError(w, http.StatusBadRequest, "invalid_service_reg", "对外 HTTPS 需要 HTTP 服务且基域已配置证书:请先在证书管理为该基域签发/上传证书,或改选 HTTP")
 	case errors.Is(err, servicereg.ErrInvalidForwardPeer):
-		writeError(w, http.StatusBadRequest, "invalid_forward_peer", "转发入参非法:对端节点未登记/未授权(需对端在集群 ACL 勾选允许转发)、目录不可达,或对端服务不存在/协议不匹配")
+		msg := withErrDetail("转发入参非法", err, servicereg.ErrInvalidForwardPeer)
+		writeError(w, http.StatusBadRequest, "invalid_forward_peer", msg)
 	case errors.Is(err, servicereg.ErrForwardService):
 		writeError(w, http.StatusConflict, "forward_service", "转发服务不支持实例等本地上游操作(成员来自对端服务目录)")
 	case errors.Is(err, servicereg.ErrInvalidPort):
@@ -271,11 +272,14 @@ func writeServiceRegError(w http.ResponseWriter, err error) {
 	case errors.Is(err, servicereg.ErrInvalidSetting):
 		writeError(w, http.StatusBadRequest, "invalid_setting", "网关设置非法(端口/镜像/网络/容器名/卷名)")
 	case errors.Is(err, servicereg.ErrNginxStart):
-		writeError(w, http.StatusBadGateway, "gateway_start_failed", "启动网关容器失败,请确认目标主机已安装 docker 且有权限")
+		msg := withErrDetail("启动网关容器失败,请确认目标主机已安装 docker 且有权限", err, servicereg.ErrNginxStart)
+		writeError(w, http.StatusBadGateway, "gateway_start_failed", msg)
 	case errors.Is(err, servicereg.ErrPortConflict):
-		writeError(w, http.StatusConflict, "port_conflict", "网关主机 HTTP/HTTPS 端口被占用,无法启动网关容器")
+		msg := withErrDetail("网关主机 HTTP/HTTPS 端口被占用,无法启动网关容器", err, servicereg.ErrPortConflict)
+		writeError(w, http.StatusConflict, "port_conflict", msg)
 	case errors.Is(err, servicereg.ErrUpstreamConnect):
-		writeError(w, http.StatusBadGateway, "upstream_connect_failed", "上游容器接入网关网络失败,请确认容器名正确且正在运行")
+		msg := withErrDetail("上游容器接入网关网络失败,请确认容器名正确且正在运行", err, servicereg.ErrUpstreamConnect)
+		writeError(w, http.StatusBadGateway, "upstream_connect_failed", msg)
 	case errors.Is(err, servicereg.ErrApply):
 		// 领域层恒以 ErrApply:逐台详情 包装(见 applyFull/removeNginx 等);拼进响应,
 		// 否则前端只有「详情见错误信息」却无处可看。

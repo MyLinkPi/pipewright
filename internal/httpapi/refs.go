@@ -67,8 +67,9 @@ func makeListRefsHandler(projects project.Service, v vault.Vault, lister RefsLis
 
 		refs, lerr := lister.ListRefs(r.Context(), proj.RepoURL, cred)
 		if lerr != nil {
-			// 错误体不含凭据明文(repocache 错误为干净领域错误)。
-			writeError(w, http.StatusBadGateway, "refs_unavailable", "无法读取仓库分支(仓库不可达或凭据无效)")
+			// 错误体已脱敏 URL userinfo(见 errDetailTail),不外泄明文。
+			writeError(w, http.StatusBadGateway, "refs_unavailable",
+				withErrDetail("无法读取仓库分支(仓库不可达或凭据无效)", lerr))
 			return
 		}
 
@@ -128,7 +129,8 @@ func makeListCommitsHandler(projects project.Service, v vault.Vault, lister Refs
 		}
 		commits, lerr := lister.ListCommits(r.Context(), proj.RepoURL, cred, ref, limit)
 		if lerr != nil {
-			writeError(w, http.StatusBadGateway, "commits_unavailable", "无法读取仓库提交(仓库不可达或凭据无效)")
+			writeError(w, http.StatusBadGateway, "commits_unavailable",
+				withErrDetail("无法读取仓库提交(仓库不可达或凭据无效)", lerr))
 			return
 		}
 		out := make([]commitDTO, 0, len(commits))
